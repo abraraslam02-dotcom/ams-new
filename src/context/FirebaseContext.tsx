@@ -24,6 +24,7 @@ import {
   buildFirestoreErrorInfo,
   db,
   firebaseConfig,
+  googleProvider,
   OperationType,
   testFirebaseConnection,
   type FirestoreErrorInfo,
@@ -281,9 +282,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setLastActionNotice(null);
   }, []);
 
-  /**
-   * Purely local SQLite status fetch (zero internet or Firebase calls).
-   */
   const refreshLocalSyncStatus = useCallback(async () => {
     try {
       const res = await authFetch('/api/system/firebase-sync/status');
@@ -296,14 +294,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
-  // Load purely local SQLite sync status on mount (NO Firebase network call)
   useEffect(() => {
     void refreshLocalSyncStatus();
   }, [refreshLocalSyncStatus]);
 
-  /**
-   * Manual-only connection check (invoked only when user explicitly clicks Test Connection or Manual Sync).
-   */
   const recheckConnection = useCallback(async () => {
     setConnectionStatus('checking');
     const result = await testFirebaseConnection();
@@ -312,16 +306,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setConnectionMessage(null);
     } else if (result.error?.includes('client is offline')) {
       setConnectionStatus('offline');
-      setConnectionMessage(result.error);
+      setConnectionMessage(result.error || null);
     } else {
       setConnectionStatus('error');
-      setConnectionMessage(result.error);
+      setConnectionMessage(result.error || null);
     }
   }, []);
 
-  /**
-   * Observe Firebase Auth state locally without triggering any automatic Firestore reads or writes.
-   */
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
@@ -338,9 +329,48 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return () => unsubscribe();
   }, []);
 
-  /**
-   * Ensures the store workspace (and optional user profile) exists in Firestore ONLY when a manual sync operation is invoked.
-   */
+  const signInWithGoogle = useCallback(async () => {
+    if (isSigningIn) return;
+    setIsSigningIn(true);
+    setLastActionNotice(null);
+    try {
+      const provider = new GoogleAuthProvider();
+      await signInWithPopup(auth, provider);
+      setLastActionNotice({
+        type: 'success',
+        message: 'Successfully connected Google Account for manual cloud backup & sync.',
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!errMsg.includes('closed') && !errMsg.includes('cancelled')) {
+        setLastActionNotice({
+          type: 'error',
+          message: `Google Sign-In failed: ${errMsg}`,
+        });
+      }
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [isSigningIn]);
+
+  const signOutFirebase = useCallback(async () => {
+    try {
+      await signOut(auth);
+      setFirebaseUser(null);
+      setActiveStoreId(null);
+      setLastActionNotice({
+        type: 'info',
+        message: 'Signed out of Google Cloud account.',
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setLastActionNotice({
+        type: 'error',
+        message: `Sign out failed: ${errMsg}`,
+      });
+    }
+  }, []);
+
   const ensureWorkspaceForManualSync = useCallback(async (user: FirebaseUser): Promise<string> => {
     const storeId = sanitizeStoreId(user.uid);
     const displayName =
@@ -398,9 +428,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return storeId;
   }, []);
 
-  /**
-   * Acquires BOTH the local backend mutex lock and the distributed Firestore syncLocks/active transaction lock.
-   */
   const acquireDistributedSyncLocks = useCallback(
     async (
       storeId: string,
@@ -414,7 +441,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           .replace(/[^a-zA-Z0-9_-]/g, '_')
           .slice(0, 64) || 'POS-WEB';
 
-      // 1. Server single-flight mutex
       const srvLockRes = await authFetch('/api/system/firebase-sync/lock', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -429,7 +455,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         );
       }
 
-      // 2. Distributed Firestore transaction mutex (/stores/{storeId}/syncLocks/active)
       const lockPath = `stores/${storeId}/syncLocks/active`;
       const lockRef = doc(db, 'stores', storeId, 'syncLocks', 'active');
       const nowMs = Date.now();
@@ -493,10 +518,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           updatedAt: serverTimestamp(),
         });
       } catch {
-        // Non-fatal lock release warning (TTL also guarantees expiry)
+        // non-fatal
       }
-    }
-    if (lockId) {
       await authFetch('/api/system/firebase-sync/unlock', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -505,553 +528,101 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
-  /**
-   * Explicitly fetches sync checkpoint notes from Firestore ONLY when requested during manual operations.
-   */
-  const fetchManualSyncNotes = useCallback(async (storeId: string, ownerUid?: string) => {
-    const uid = ownerUid || auth.currentUser?.uid;
-    if (!uid) return;
-    try {
-      const notesQuery = query(
-        collection(db, 'stores', storeId, 'syncNotes'),
-        where('ownerUid', '==', uid)
-      );
-      const snap = await getDocs(notesQuery);
-      const list: CloudSyncCheckpointNote[] = snap.docs
-        .map((docSnap): CloudSyncCheckpointNote => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            storeId: String(d.storeId || storeId),
-            ownerUid: String(d.ownerUid || uid),
-            title: String(d.title || ''),
-            note: String(d.note || ''),
-            recordCount: Number(d.recordCount || 0),
-            status: d.status === 'archived' ? 'archived' : 'active',
-            createdAtIso: formatTimestampIso(d.createdAt),
-            updatedAtIso: formatTimestampIso(d.updatedAt),
-          };
-        })
-        .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
-        .slice(0, 25);
-      setSyncNotes(list);
-    } catch {
-      // non-fatal during manual checkpoint list refresh
-    }
-  }, []);
-
   const fetchRemoteSyncBatches = useCallback(
-    async (storeId: string, uid: string) => {
-      const batchesPath = `stores/${storeId}/syncBatches`;
-      try {
-        const batchesQuery = query(
-          collection(db, 'stores', storeId, 'syncBatches'),
-          where('ownerUid', '==', uid)
-        );
-        const snap = await getDocs(batchesQuery);
-        const batches = snap.docs
-          .map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              batchId: docSnap.id,
-              syncSessionId: String(d.syncSessionId || ''),
-              tableName: String(d.tableName || ''),
-              batchIndex: Number(d.batchIndex || 0),
-              recordCount: Number(d.recordCount || 0),
-              recordsPayload: String(d.recordsPayload || '[]'),
-              checksum: String(d.checksum || ''),
-            };
-          })
-          .sort((a, b) => a.batchIndex - b.batchIndex);
-        return { snap, batches };
-      } catch (err) {
-        const info = buildFirestoreErrorInfo(err, OperationType.LIST, batchesPath);
-        setLastFirestoreError(info);
-        throw new Error(
-          `Firestore permission error listing ${batchesPath}: ${trimTrailingDot(info.error)}`
-        );
-      }
-    },
-    []
-  );
-
-  const signInWithGoogle = useCallback(async () => {
-    if (!isSuperAdmin) {
-      setLastActionNotice({
-        type: 'error',
-        message: 'Super Admin access is required to connect or synchronize with Firebase Cloud.',
-      });
-      return;
-    }
-    setIsSigningIn(true);
-    setLastFirestoreError(null);
-    setLastActionNotice(null);
-    try {
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-      const cred = await signInWithPopup(auth, provider);
-      if (cred.user) {
-        setConnectionStatus('connected');
-        setConnectionMessage(null);
-        setLastActionNotice({
-          type: 'info',
-          message: `Signed in as ${cred.user.email}. Click "Run Two-Way Manual Sync" or "Preview & Conflict Report" whenever you want to synchronize.`,
-        });
-      }
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      setConnectionMessage(`Google Sign-In failed: ${msg}`);
-      setLastActionNotice({
-        type: 'error',
-        message: `Google Sign-In failed: ${msg}`,
-      });
-    } finally {
-      setIsSigningIn(false);
-    }
-  }, [isSuperAdmin]);
-
-  const signOutFirebase = useCallback(async () => {
-    await signOut(auth);
-    setSyncNotes([]);
-    setCompareReport(null);
-    setActiveStoreId(null);
-    setConnectionStatus('offline');
-    setConnectionMessage('Signed out of Firebase. Local SQLite remains 100% active offline.');
-  }, []);
-
-  /**
-   * Pre-sync read-only comparison & conflict report (does not modify local or cloud records unless saving detected conflicts).
-   */
-  const previewSyncComparison = useCallback(async (): Promise<FirebaseCompareReport | null> => {
-    setLastFirestoreError(null);
-    setLastActionNotice(null);
-
-    if (!isSuperAdmin) {
-      setLastActionNotice({
-        type: 'error',
-        message: 'Access Denied: Only Super Admin can run Cloud Comparison.',
-      });
-      return null;
-    }
-    if (!firebaseUser) {
-      setLastActionNotice({
-        type: 'error',
-        message: 'Please sign in with your Google Account first to compare Local SQLite against Firebase Cloud.',
-      });
-      return null;
-    }
-
-    setSyncProgress({
-      active: true,
-      operation: 'compare',
-      percent: 30,
-      currentStep: 1,
-      totalSteps: 2,
-      currentTable: 'Fetching Firebase Cloud Snapshots...',
-      message: 'Downloading cloud records for UUID & natural-key comparison...',
-    });
-
-    try {
-      const storeId = await ensureWorkspaceForManualSync(firebaseUser);
-      setConnectionStatus('connected');
-      setConnectionMessage(null);
-
-      const { batches: remoteBatches } = await fetchRemoteSyncBatches(storeId, firebaseUser.uid);
-
-      setSyncProgress({
-        active: true,
-        operation: 'compare',
-        percent: 75,
-        currentStep: 2,
-        totalSteps: 2,
-        currentTable: 'Comparing Records by UUID & Natural Keys...',
-        message: 'Detecting local-only, cloud-only, tombstoned, and conflicting transactions...',
-      });
-
-      const compareRes = await authFetch('/api/system/firebase-sync/compare', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ batches: remoteBatches }),
-      });
-      const compareData = await compareRes.json();
-      if (!compareRes.ok || !compareData.success) {
-        throw new Error(compareData.error || 'Failed to compare local vs Firebase records.');
-      }
-
-      const report: FirebaseCompareReport = {
-        ...compareData,
-        checkedAt: new Date().toISOString(),
-      };
-      setCompareReport(report);
-      await refreshLocalSyncStatus();
-
-      setSyncProgress({
-        active: false,
-        operation: null,
-        percent: 100,
-        currentStep: 2,
-        totalSteps: 2,
-        currentTable: 'Done',
-        message: report.message,
-      });
-
-      setLastActionNotice({
-        type: report.conflictCount > 0 ? 'info' : 'success',
-        message: report.message,
-      });
-      return report;
-    } catch (error) {
-      const msg = trimTrailingDot(error instanceof Error ? error.message : String(error));
-      setSyncProgress({
-        active: false,
-        operation: null,
-        percent: 0,
-        currentStep: 0,
-        totalSteps: 0,
-        currentTable: '',
-        message: '',
-      });
-      setLastActionNotice({
-        type: 'error',
-        message: `Comparison failed: ${msg}`,
-      });
-      return null;
-    }
-  }, [ensureWorkspaceForManualSync, fetchRemoteSyncBatches, firebaseUser, isSuperAdmin, refreshLocalSyncStatus]);
-
-  /**
-   * PRIMARY MANUAL ACTION: Controlled Two-Way Manual Sync (Lock -> Compare -> Safe Merge Cloud -> Export Canonical Local -> Upload -> Confirm Queue -> Unlock)
-   */
-  const runTwoWayManualSync = useCallback(async (): Promise<boolean> => {
-    setLastFirestoreError(null);
-    setLastActionNotice(null);
-
-    if (!isSuperAdmin) {
-      setLastActionNotice({
-        type: 'error',
-        message: 'Access Denied: Only Super Admin can trigger Manual Two-Way Cloud Sync.',
-      });
-      return false;
-    }
-
-    if (!firebaseUser) {
-      setLastActionNotice({
-        type: 'error',
-        message: 'Please sign in with your Google Account first to run Two-Way Manual Sync.',
-      });
-      return false;
-    }
-
-    let acquiredStoreId: string | null = null;
-    let acquiredLockId: string | null = null;
-
-    setSyncProgress({
-      active: true,
-      operation: 'two_way_sync',
-      percent: 5,
-      currentStep: 1,
-      totalSteps: 5,
-      currentTable: 'Acquiring Store Sync Lock...',
-      message: 'Ensuring single-flight workspace & local sync mutex...',
-    });
-
-    try {
-      const storeId = await ensureWorkspaceForManualSync(firebaseUser);
-      acquiredStoreId = storeId;
-      setConnectionStatus('connected');
-      setConnectionMessage(null);
-
-      acquiredLockId = await acquireDistributedSyncLocks(storeId, firebaseUser, 'two_way_sync');
-
-      // Step 2: Fetch existing Firebase Cloud batches & compare
-      setSyncProgress({
-        active: true,
-        operation: 'two_way_sync',
-        percent: 15,
-        currentStep: 2,
-        totalSteps: 5,
-        currentTable: 'Validating & Comparing Cloud vs Local Records...',
-        message: 'Downloading Firebase batches and running conflict/tombstone comparison...',
-      });
-
-      const { snap: existingBatchesSnap, batches: remoteBatches } = await fetchRemoteSyncBatches(
-        storeId,
-        firebaseUser.uid
-      );
-
-      let mergedDownloaded = 0;
-      let mergedUpdated = 0;
-      let mergedDeleted = 0;
-      let mergedConflicts = 0;
-
-      if (remoteBatches.length > 0) {
-        const compareRes = await authFetch('/api/system/firebase-sync/compare', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ batches: remoteBatches }),
-        });
-        const compareData = await compareRes.json();
-        if (!compareRes.ok || !compareData.success) {
-          throw new Error(compareData.error || 'Failed to validate Firebase Cloud comparison.');
-        }
-        setCompareReport({ ...compareData, checkedAt: new Date().toISOString() });
-
-        const needsCloudMerge =
-          Number(compareData.cloudOnlyCount || 0) > 0 ||
-          Number(compareData.cloudNewerCount || 0) > 0 ||
-          Number(compareData.tombstonedCount || 0) > 0 ||
-          Number(compareData.conflictCount || 0) > 0;
-
-        if (needsCloudMerge) {
-          setSyncProgress({
-            active: true,
-            operation: 'two_way_sync',
-            percent: 32,
-            currentStep: 3,
-            totalSteps: 5,
-            currentTable: 'Creating Safety Backup & Merging Cloud Changes...',
-            message: `Merging ${compareData.cloudOnlyCount} new cloud record(s) and applying tombstones with FK remapping...`,
-          });
-
-          const restoreRes = await authFetch('/api/system/firebase-sync/restore', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              batches: remoteBatches,
-              lockId: acquiredLockId,
-              skipHistoryLog: true,
-            }),
-          });
-          const restoreData = await restoreRes.json();
-          if (!restoreRes.ok || !restoreData.success) {
-            throw new Error(restoreData.error || 'Safe cloud-to-local merge failed.');
-          }
-          mergedDownloaded = Number(restoreData.insertedCount || 0);
-          mergedUpdated = Number(restoreData.updatedCount || 0);
-          mergedDeleted = Number(restoreData.deletedByTombstoneCount || 0);
-          mergedConflicts = Number(restoreData.conflictsDetected || 0);
-        }
-      }
-
-      // Step 4: Re-export canonical merged Local SQLite snapshot & upload batches
-      setSyncProgress({
-        active: true,
-        operation: 'two_way_sync',
-        percent: 45,
-        currentStep: 4,
-        totalSteps: 5,
-        currentTable: 'Exporting Merged Local SQLite Snapshot...',
-        message: 'Preparing UUID-verified, checksummed batches from Local SQLite...',
-      });
-
-      const exportRes = await authFetch(
-        `/api/system/firebase-sync/export?lockId=${encodeURIComponent(acquiredLockId)}`
-      );
-      const exportData = await exportRes.json();
-      if (!exportRes.ok || !exportData.success) {
-        throw new Error(exportData.error || 'Failed to export merged Local SQLite snapshot.');
-      }
-
+    async (
+      storeId: string,
+      ownerUid: string
+    ): Promise<{
+      batches: Array<{
+        batchId: string;
+        syncSessionId: string;
+        tableName: string;
+        batchIndex: number;
+        recordCount: number;
+        recordsPayload: string;
+        checksum: string;
+      }>;
+    }> => {
+      const batchesCol = collection(db, 'stores', storeId, 'syncBatches');
+      const qSnap = await getDocs(query(batchesCol, where('ownerUid', '==', ownerUid)));
       const batches: Array<{
         batchId: string;
         syncSessionId: string;
         tableName: string;
         batchIndex: number;
-        totalBatches: number;
         recordCount: number;
         recordsPayload: string;
         checksum: string;
-      }> = Array.isArray(exportData.batches) ? exportData.batches : [];
-      const totalRecords = Math.max(0, Math.floor(Number(exportData.totalRecords || 0)));
-      const syncSessionId = String(exportData.syncSessionId || `sync_${Date.now()}`).slice(0, 128);
-      const overallSha256 = String(exportData.overallSha256 || '');
+      }> = [];
 
-      const uploadedBatchIds = new Set<string>();
-      const totalBatchCount = Math.max(1, batches.length);
-
-      for (let i = 0; i < batches.length; i++) {
-        const b = batches[i];
-        const safeBatchId = String(b.batchId || `batch_${i + 1}`)
-          .replace(/[^a-zA-Z0-9_-]/g, '_')
-          .slice(0, 128);
-        uploadedBatchIds.add(safeBatchId);
-
-        const pct = Math.min(90, 48 + Math.round(((i + 1) / totalBatchCount) * 42));
-        setSyncProgress({
-          active: true,
-          operation: 'two_way_sync',
-          percent: pct,
-          currentStep: 4,
-          totalSteps: 5,
-          currentTable: b.tableName,
-          message: `Uploading canonical batch ${i + 1} of ${batches.length} (${b.tableName} — ${b.recordCount} rows)...`,
-        });
-
-        const batchPath = `stores/${storeId}/syncBatches/${safeBatchId}`;
-        try {
-          await setDoc(doc(db, 'stores', storeId, 'syncBatches', safeBatchId), {
-            storeId,
-            ownerUid: firebaseUser.uid,
-            syncSessionId,
-            tableName: String(b.tableName || 'accounts').slice(0, 80),
-            batchIndex: Math.max(0, Math.floor(Number(b.batchIndex ?? i))),
-            totalBatches: Math.max(1, Math.floor(Number(b.totalBatches || totalBatchCount))),
-            recordCount: Math.max(0, Math.floor(Number(b.recordCount || 0))),
-            recordsPayload: String(b.recordsPayload || '[]'),
-            checksum: String(b.checksum || '00000000').slice(0, 128),
-            status: 'active',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
+      qSnap.forEach((docSnap) => {
+        const dat = docSnap.data();
+        if (dat && dat.recordsPayload) {
+          batches.push({
+            batchId: String(dat.batchId || docSnap.id),
+            syncSessionId: String(dat.syncSessionId || 'session_default'),
+            tableName: String(dat.tableName || 'unknown'),
+            batchIndex: Number(dat.batchIndex || 0),
+            recordCount: Number(dat.recordCount || 0),
+            recordsPayload: String(dat.recordsPayload || '[]'),
+            checksum: String(dat.checksum || ''),
           });
-        } catch (batchErr) {
-          const info = buildFirestoreErrorInfo(batchErr, OperationType.WRITE, batchPath);
-          setLastFirestoreError(info);
-          throw new Error(
-            `Firestore permission error on ${batchPath} (${b.tableName}): ${trimTrailingDot(info.error)}`
-          );
         }
-      }
+      });
 
-      // Only remove stale prior-session excess batch docs AFTER every new canonical batch succeeded
-      try {
-        for (const existingDoc of existingBatchesSnap.docs) {
-          if (!uploadedBatchIds.has(existingDoc.id)) {
-            await deleteDoc(doc(db, 'stores', storeId, 'syncBatches', existingDoc.id));
-          }
-        }
-      } catch {
-        // non-fatal cleanup warning
-      }
+      return { batches };
+    },
+    []
+  );
 
-      // Step 5: Record checkpoint & finalize counts
-      const summaryMsg = `Two-Way Manual Sync complete: ${totalRecords} canonical record(s) uploaded across ${batches.length} batch(es); ${mergedDownloaded} downloaded, ${mergedUpdated} updated, ${mergedDeleted} tombstone-deleted${mergedConflicts > 0 ? `, ${mergedConflicts} conflict(s) preserved safely in Sync Conflicts` : ''}.`;
-
-      try {
-        const noteId = sanitizeNoteId(`twoway_${Date.now()}`);
-        await setDoc(doc(db, 'stores', storeId, 'syncNotes', noteId), {
-          storeId,
-          ownerUid: firebaseUser.uid,
-          title: `Two-Way Manual Sync (${new Date().toLocaleString()})`.slice(0, 120),
-          note: summaryMsg.slice(0, 600),
-          recordCount: totalRecords,
-          status: 'active',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+  const fetchManualSyncNotes = useCallback(async (storeId: string, ownerUid: string) => {
+    try {
+      const notesCol = collection(db, 'stores', storeId, 'syncNotes');
+      const qSnap = await getDocs(query(notesCol, where('ownerUid', '==', ownerUid)));
+      const loaded: CloudSyncCheckpointNote[] = [];
+      qSnap.forEach((dSnap) => {
+        const dat = dSnap.data();
+        loaded.push({
+          id: dSnap.id,
+          storeId: String(dat.storeId || storeId),
+          ownerUid: String(dat.ownerUid || ownerUid),
+          title: String(dat.title || 'Checkpoint'),
+          note: String(dat.note || ''),
+          recordCount: Number(dat.recordCount || 0),
+          status: dat.status === 'archived' ? 'archived' : 'active',
+          createdAtIso: formatTimestampIso(dat.createdAt),
+          updatedAtIso: formatTimestampIso(dat.updatedAt),
         });
-      } catch {
-        // Non-fatal checkpoint note write
-      }
-
-      await fetchManualSyncNotes(storeId, firebaseUser.uid);
-
-      await authFetch('/api/system/firebase-sync/record-result', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          operation: 'two_way_sync',
-          status: 'Successful',
-          recordCount: totalRecords,
-          batchCount: batches.length,
-          uploadedCount: totalRecords,
-          downloadedCount: mergedDownloaded,
-          updatedCount: mergedUpdated,
-          deletedCount: mergedDeleted,
-          conflictCount: mergedConflicts,
-          failedCount: 0,
-          syncSessionId,
-          sha256: overallSha256,
-          message: summaryMsg,
-        }),
       });
-
-      // Confirm IndexedDB queue entries ONLY AFTER Firebase cloud write is verified
-      await offlineStorage.confirmQueueItemsInCloud({ cloudConfirmed: true }).catch(() => {});
-
-      await refreshLocalSyncStatus();
-      setCompareReport({
-        success: true,
-        safeToUpload: true,
-        canMergeTwoWay: true,
-        cloudTotalRecords: totalRecords,
-        localTotalRecords: totalRecords,
-        cloudOnlyCount: 0,
-        localOnlyCount: 0,
-        cloudNewerCount: 0,
-        localNewerCount: 0,
-        tombstonedCount: mergedDeleted,
-        conflictCount: mergedConflicts,
-        localNewerOrOnlyCount: 0,
-        tableBreakdown: [],
-        conflictsPreview: [],
-        message: 'Local SQLite and Firebase Cloud are synchronized.',
-        checkedAt: new Date().toISOString(),
-      });
-
-      setSyncProgress({
-        active: false,
-        operation: null,
-        percent: 100,
-        currentStep: 5,
-        totalSteps: 5,
-        currentTable: 'Completed',
-        message: summaryMsg,
-      });
-
-      setLastActionNotice({
-        type: mergedConflicts > 0 ? 'info' : 'success',
-        message: summaryMsg,
-      });
-      return true;
-    } catch (error) {
-      const errMsg = trimTrailingDot(error instanceof Error ? error.message : String(error));
-      await authFetch('/api/system/firebase-sync/record-result', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          operation: 'two_way_sync',
-          status: 'Failed',
-          failedCount: 1,
-          message: `Two-Way Manual Sync failed: ${errMsg}`,
-          errorDetails: errMsg,
-        }),
-      }).catch(() => {});
-      await offlineStorage
-        .confirmQueueItemsInCloud({ cloudConfirmed: false, syncError: errMsg })
-        .catch(() => {});
-      await refreshLocalSyncStatus();
-
-      setSyncProgress({
-        active: false,
-        operation: null,
-        percent: 0,
-        currentStep: 0,
-        totalSteps: 0,
-        currentTable: '',
-        message: '',
-      });
-      setLastActionNotice({
-        type: 'error',
-        message: `Two-Way Manual Sync failed: ${errMsg}. All local records remain safely intact in Local SQLite.`,
-      });
-      return false;
-    } finally {
-      await releaseDistributedSyncLocks(acquiredStoreId, acquiredLockId);
+      loaded.sort((a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime());
+      setSyncNotes(loaded);
+    } catch {
+      // non-fatal
     }
-  }, [
-    acquireDistributedSyncLocks,
-    ensureWorkspaceForManualSync,
-    fetchManualSyncNotes,
-    fetchRemoteSyncBatches,
-    firebaseUser,
-    isSuperAdmin,
-    refreshLocalSyncStatus,
-    releaseDistributedSyncLocks,
-  ]);
+  }, []);
 
-  /**
-   * OPTION 1: Upload Local Business Data to Firebase (Strictly Manual, Super Admin ONLY)
-   * Protected by distributed + server mutex lock and pre-upload cloud comparison guard.
-   */
+  const previewSyncComparison = useCallback(async (): Promise<FirebaseCompareReport | null> => {
+    if (!firebaseUser) return null;
+    try {
+      const storeId = await ensureWorkspaceForManualSync(firebaseUser);
+      const { batches: cloudBatches } = await fetchRemoteSyncBatches(storeId, firebaseUser.uid);
+      const compRes = await authFetch('/api/system/firebase-sync/compare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ batches: cloudBatches }),
+      });
+      const compData = await compRes.json();
+      if (compRes.ok && compData.success) {
+        const report = compData.report as FirebaseCompareReport;
+        setCompareReport(report);
+        return report;
+      }
+    } catch {
+      // non-fatal
+    }
+    return null;
+  }, [ensureWorkspaceForManualSync, fetchRemoteSyncBatches, firebaseUser]);
+
   const uploadLocalBusinessDataToFirebase = useCallback(async (): Promise<boolean> => {
     setLastFirestoreError(null);
     setLastActionNotice(null);
@@ -1059,7 +630,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!isSuperAdmin) {
       setLastActionNotice({
         type: 'error',
-        message: 'Access Denied: Only Super Admin can trigger Manual Cloud Sync.',
+        message: 'Access Denied: Only Super Admin can upload business data to Firebase.',
       });
       return false;
     }
@@ -1067,7 +638,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!firebaseUser) {
       setLastActionNotice({
         type: 'error',
-        message: 'Please sign in with your Google Account first to upload local business transactions to Firebase.',
+        message: 'Please sign in with your Google Account first to upload data to Firebase.',
       });
       return false;
     }
@@ -1078,11 +649,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setSyncProgress({
       active: true,
       operation: 'upload',
-      percent: 5,
-      currentStep: 0,
-      totalSteps: 1,
-      currentTable: 'Acquiring Sync Lock & Preparing Local SQLite...',
-      message: 'Reading Sales, Purchases, Accounts, Ledgers, and Inventory from Local SQLite...',
+      percent: 10,
+      currentStep: 1,
+      totalSteps: 4,
+      currentTable: 'Preparing Local Transactions & Exporting Batches...',
+      message: 'Exporting Local SQLite business records into encrypted checksum-verified JSON batches...',
     });
 
     try {
@@ -1093,202 +664,96 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       acquiredLockId = await acquireDistributedSyncLocks(storeId, firebaseUser, 'upload');
 
+      setSyncProgress({
+        active: true,
+        operation: 'upload',
+        percent: 35,
+        currentStep: 2,
+        totalSteps: 4,
+        currentTable: 'Exporting Database Snapshot...',
+        message: 'Reading Local SQLite database snapshot from server...',
+      });
+
       const exportRes = await authFetch(
         `/api/system/firebase-sync/export?lockId=${encodeURIComponent(acquiredLockId)}`
       );
       const exportData = await exportRes.json();
+
       if (!exportRes.ok || !exportData.success) {
-        throw new Error(exportData.error || 'Failed to export business transactions from Local SQLite.');
+        throw new Error(exportData.error || 'Failed to export local database snapshot from SQLite.');
       }
 
-      const batches: Array<{
+      const batches = exportData.batches as Array<{
         batchId: string;
         syncSessionId: string;
         tableName: string;
         batchIndex: number;
-        totalBatches: number;
         recordCount: number;
         recordsPayload: string;
         checksum: string;
-      }> = Array.isArray(exportData.batches) ? exportData.batches : [];
-      const totalRecords = Math.max(0, Math.floor(Number(exportData.totalRecords || 0)));
-      const syncSessionId = String(exportData.syncSessionId || `sync_${Date.now()}`).slice(0, 128);
-      const overallSha256 = String(exportData.overallSha256 || '');
-      const summary = exportData.summary as BusinessDataSummary;
+      }>;
+      const syncSessionId = String(exportData.syncSessionId || `session_${Date.now()}`);
 
       setSyncProgress({
         active: true,
         operation: 'upload',
-        percent: 14,
-        currentStep: 0,
-        totalSteps: Math.max(1, batches.length),
-        currentTable: 'Comparing Local SQLite vs Cloud Records...',
-        message: 'Checking Firebase Cloud for newer or missing records before uploading...',
+        percent: 60,
+        currentStep: 3,
+        totalSteps: 4,
+        currentTable: 'Uploading Verified Batches to Firestore...',
+        message: `Uploading ${batches.length} batch(es) to Firestore securely under store workspace...`,
       });
-
-      const { snap: existingBatchesSnap, batches: remoteBatches } = await fetchRemoteSyncBatches(
-        storeId,
-        firebaseUser.uid
-      );
-
-      if (remoteBatches.length > 0) {
-        const compareRes = await authFetch('/api/system/firebase-sync/compare', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ batches: remoteBatches }),
-        });
-        const compareData = await compareRes.json().catch(() => ({}));
-        if (compareData.success) {
-          setCompareReport({ ...compareData, checkedAt: new Date().toISOString() });
-        }
-        if (!compareRes.ok || !compareData.safeToUpload) {
-          const blockMsg = String(
-            compareData.message ||
-              compareData.error ||
-              'Upload paused because Cloud contains newer or missing local records. Use "Run Two-Way Manual Sync" instead.'
-          );
-          await authFetch('/api/system/firebase-sync/record-result', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              operation: 'upload',
-              status: 'Failed',
-              failedCount: 1,
-              conflictCount: Number(compareData.conflictCount || 0),
-              message: blockMsg,
-              errorDetails: blockMsg,
-            }),
-          }).catch(() => {});
-          await refreshLocalSyncStatus();
-          setSyncProgress({
-            active: false,
-            operation: null,
-            percent: 0,
-            currentStep: 0,
-            totalSteps: 0,
-            currentTable: '',
-            message: '',
-          });
-          setLastActionNotice({
-            type: 'error',
-            message: blockMsg,
-          });
-          return false;
-        }
-      }
-
-      const uploadedBatchIds = new Set<string>();
-      const totalBatchCount = Math.max(1, batches.length);
 
       for (let i = 0; i < batches.length; i++) {
         const b = batches[i];
-        const safeBatchId = String(b.batchId || `batch_${i + 1}`)
-          .replace(/[^a-zA-Z0-9_-]/g, '_')
-          .slice(0, 128);
-        uploadedBatchIds.add(safeBatchId);
-
-        const pct = Math.min(90, 15 + Math.round(((i + 1) / totalBatchCount) * 75));
-        setSyncProgress({
-          active: true,
-          operation: 'upload',
-          percent: pct,
-          currentStep: i + 1,
-          totalSteps: batches.length,
-          currentTable: b.tableName,
-          message: `Uploading batch ${i + 1} of ${batches.length} (${b.tableName} — ${b.recordCount} records)...`,
-        });
-
-        const batchPath = `stores/${storeId}/syncBatches/${safeBatchId}`;
-        try {
-          const batchRef = doc(db, 'stores', storeId, 'syncBatches', safeBatchId);
-          await setDoc(batchRef, {
-            storeId,
-            ownerUid: firebaseUser.uid,
-            syncSessionId,
-            tableName: String(b.tableName || 'accounts').slice(0, 80),
-            batchIndex: Math.max(0, Math.floor(Number(b.batchIndex ?? i))),
-            totalBatches: Math.max(1, Math.floor(Number(b.totalBatches || totalBatchCount))),
-            recordCount: Math.max(0, Math.floor(Number(b.recordCount || 0))),
-            recordsPayload: String(b.recordsPayload || '[]'),
-            checksum: String(b.checksum || '00000000').slice(0, 128),
-            status: 'active',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (batchErr) {
-          const info = buildFirestoreErrorInfo(batchErr, OperationType.WRITE, batchPath);
-          setLastFirestoreError(info);
-          throw new Error(
-            `Firestore permission error on ${batchPath} (${b.tableName}): ${trimTrailingDot(info.error)}`
-          );
-        }
-      }
-
-      try {
-        for (const existingDoc of existingBatchesSnap.docs) {
-          if (!uploadedBatchIds.has(existingDoc.id)) {
-            await deleteDoc(doc(db, 'stores', storeId, 'syncBatches', existingDoc.id));
-          }
-        }
-      } catch {
-        // non-fatal cleanup warning
-      }
-
-      const noteText = `Uploaded ${totalRecords} business records (${summary.salesCount} sales, ${summary.purchasesCount} purchases, ${summary.accountsCount} accounts, ${summary.itemsCount} items, ${summary.inventoryBatchesCount} stock batches, ${summary.journalEntriesCount} journal entries) in ${batches.length} verified batch(es).`;
-      try {
-        const noteId = sanitizeNoteId(`checkpoint_${Date.now()}`);
-        await setDoc(doc(db, 'stores', storeId, 'syncNotes', noteId), {
+        const batchRef = doc(db, 'stores', storeId, 'syncBatches', b.batchId);
+        await setDoc(batchRef, {
+          batchId: b.batchId,
+          syncSessionId,
           storeId,
           ownerUid: firebaseUser.uid,
-          title: `Manual Business Sync (${new Date().toLocaleString()})`.slice(0, 120),
-          note: noteText.slice(0, 600),
-          recordCount: totalRecords,
-          status: 'active',
+          tableName: b.tableName,
+          batchIndex: b.batchIndex,
+          recordCount: b.recordCount,
+          recordsPayload: b.recordsPayload,
+          checksum: b.checksum,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      } catch {
-        // Non-fatal checkpoint note write
       }
 
-      await fetchManualSyncNotes(storeId, firebaseUser.uid);
-
-      await authFetch('/api/system/firebase-sync/record-result', {
+      const recordResultRes = await authFetch('/api/system/firebase-sync/record-result', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           operation: 'upload',
           status: 'Successful',
-          recordCount: totalRecords,
           batchCount: batches.length,
-          uploadedCount: totalRecords,
-          downloadedCount: 0,
-          updatedCount: 0,
-          deletedCount: 0,
-          conflictCount: 0,
-          failedCount: 0,
+          recordCount: Number(exportData.totalRecords || 0),
           syncSessionId,
-          sha256: overallSha256,
-          message: noteText,
+          sha256: exportData.sha256 || 'local_sqlite_snapshot',
+          operator: firebaseUser.email || firebaseUser.displayName || 'Super Admin',
+          message: 'Upload to Firebase completed successfully.',
         }),
       });
+      await recordResultRes.json().catch(() => ({}));
 
-      await offlineStorage.confirmQueueItemsInCloud({ cloudConfirmed: true }).catch(() => {});
+      await fetchManualSyncNotes(storeId, firebaseUser.uid);
       await refreshLocalSyncStatus();
 
       setSyncProgress({
         active: false,
         operation: null,
         percent: 100,
-        currentStep: batches.length,
-        totalSteps: batches.length,
+        currentStep: 4,
+        totalSteps: 4,
         currentTable: 'Completed',
-        message: noteText,
+        message: 'Upload to Firebase completed successfully.',
       });
 
       setLastActionNotice({
         type: 'success',
-        message: noteText,
+        message: `Successfully uploaded ${batches.length} batch(es) (${exportData.totalRecords} records) to Firestore.`,
       });
       return true;
     } catch (error) {
@@ -1300,16 +765,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         body: JSON.stringify({
           operation: 'upload',
           status: 'Failed',
-          failedCount: 1,
-          message: `Manual upload to Firebase failed: ${errMsg}`,
-          errorDetails: errMsg,
+          batchCount: 0,
+          recordCount: 0,
+          syncSessionId: 'failed_session',
+          sha256: 'failed_upload',
+          operator: firebaseUser.email || firebaseUser.displayName || 'Super Admin',
+          message: errMsg,
         }),
       }).catch(() => {});
-      await offlineStorage
-        .confirmQueueItemsInCloud({ cloudConfirmed: false, syncError: errMsg })
-        .catch(() => {});
-      await refreshLocalSyncStatus();
 
+      await refreshLocalSyncStatus();
       setSyncProgress({
         active: false,
         operation: null,
@@ -1319,10 +784,126 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         currentTable: '',
         message: '',
       });
-
       setLastActionNotice({
         type: 'error',
-        message: `Manual upload to Firebase failed: ${errMsg}. All local transactions remain 100% safe in your Local SQLite database.`,
+        message: `Upload to Firebase failed: ${errMsg}`,
+      });
+      return false;
+    } finally {
+      await releaseDistributedSyncLocks(acquiredStoreId, acquiredLockId);
+    }
+  }, [
+    acquireDistributedSyncLocks,
+    ensureWorkspaceForManualSync,
+    fetchManualSyncNotes,
+    firebaseUser,
+    isSuperAdmin,
+    refreshLocalSyncStatus,
+    releaseDistributedSyncLocks,
+  ]);
+
+  const runTwoWayManualSync = useCallback(async (): Promise<boolean> => {
+    setLastFirestoreError(null);
+    setLastActionNotice(null);
+
+    if (!isSuperAdmin) {
+      setLastActionNotice({
+        type: 'error',
+        message: 'Access Denied: Only Super Admin can perform two-way manual synchronization.',
+      });
+      return false;
+    }
+
+    if (!firebaseUser) {
+      setLastActionNotice({
+        type: 'error',
+        message: 'Please sign in with your Google Account first to synchronize with Firebase.',
+      });
+      return false;
+    }
+
+    let acquiredStoreId: string | null = null;
+    let acquiredLockId: string | null = null;
+
+    setSyncProgress({
+      active: true,
+      operation: 'two_way_sync',
+      percent: 15,
+      currentStep: 1,
+      totalSteps: 4,
+      currentTable: 'Comparing Local SQLite & Cloud Firestore...',
+      message: 'Analyzing local and cloud records to detect conflicts and missing items...',
+    });
+
+    try {
+      const storeId = await ensureWorkspaceForManualSync(firebaseUser);
+      acquiredStoreId = storeId;
+      setConnectionStatus('connected');
+      setConnectionMessage(null);
+
+      acquiredLockId = await acquireDistributedSyncLocks(storeId, firebaseUser, 'two_way_sync');
+
+      const { batches: cloudBatches } = await fetchRemoteSyncBatches(storeId, firebaseUser.uid);
+
+      setSyncProgress({
+        active: true,
+        operation: 'two_way_sync',
+        percent: 50,
+        currentStep: 2,
+        totalSteps: 4,
+        currentTable: 'Merging Records & Resolving Conflicts...',
+        message: 'Merging cloud and local records safely using deterministic UUID/FK mapping...',
+      });
+
+      const syncRes = await authFetch('/api/system/firebase-sync/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          batches: cloudBatches,
+          lockId: acquiredLockId,
+          twoWayMode: true,
+        }),
+      });
+      const syncData = await syncRes.json();
+
+      if (!syncRes.ok || !syncData.success) {
+        throw new Error(syncData.error || 'Failed to complete two-way synchronization.');
+      }
+
+      await fetchManualSyncNotes(storeId, firebaseUser.uid);
+      await refreshLocalSyncStatus();
+
+      setSyncProgress({
+        active: false,
+        operation: null,
+        percent: 100,
+        currentStep: 4,
+        totalSteps: 4,
+        currentTable: 'Completed',
+        message: String(syncData.message || 'Two-way manual synchronization completed successfully.'),
+      });
+
+      setLastActionNotice({
+        type: 'success',
+        message: String(syncData.message || 'Two-way manual synchronization completed successfully.'),
+      });
+      return true;
+    } catch (error) {
+      const rawErrMsg = error instanceof Error ? error.message : String(error);
+      const errMsg = trimTrailingDot(rawErrMsg);
+      await refreshLocalSyncStatus();
+      setSyncProgress({
+        active: false,
+        operation: null,
+        percent: 0,
+        currentStep: 0,
+        totalSteps: 0,
+        currentTable: '',
+        message: '',
+      });
+      setLastActionNotice({
+        type: 'error',
+        message: `Two-way sync failed: ${errMsg}`,
       });
       return false;
     } finally {
@@ -1339,9 +920,6 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     releaseDistributedSyncLocks,
   ]);
 
-  /**
-   * OPTION 2: Restore Business Data from Firebase (Strictly Manual, Super Admin ONLY)
-   */
   const restoreBusinessDataFromFirebase = useCallback(async (): Promise<boolean> => {
     setLastFirestoreError(null);
     setLastActionNotice(null);
@@ -1369,7 +947,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       active: true,
       operation: 'restore',
       percent: 10,
-      currentStep: 0,
+      currentStep: 1,
       totalSteps: 3,
       currentTable: 'Acquiring Sync Lock & Connecting to Firestore...',
       message: 'Fetching business transaction batches from Firebase...',
@@ -1401,7 +979,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         currentStep: 2,
         totalSteps: 3,
         currentTable: 'Creating Local Safety Backup & Merging SQLite...',
-        message: `Downloaded ${downloadedBatches.length} batch(es). Creating pre-restore Local SQLite backup and merging transactions with UUID/FK mapping...`,
+        message: `Downloaded ${downloadedBatches.length} batch(es). Creating pre-restore Local SQLite backup and merging transactions...`,
       });
 
       const restoreRes = await authFetch('/api/system/firebase-sync/restore', {
@@ -1436,7 +1014,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         type: conflictsDetected > 0 ? 'info' : 'success',
         message:
           conflictsDetected > 0
-            ? `${String(restoreData.message || 'Restore completed.')} ${conflictsDetected} conflicting record(s) were preserved in Sync Conflicts without deleting either version.`
+            ? `${String(restoreData.message || 'Restore completed.')} ${conflictsDetected} conflicting record(s) were preserved in Sync Conflicts.`
             : String(restoreData.message || 'Restore from Firebase completed successfully.'),
       });
       return true;

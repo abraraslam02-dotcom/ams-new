@@ -1084,6 +1084,7 @@ function AppContent() {
           />
         )}
 
+
         {/* Non-blocking Manual Cloud Backup Prompt Banner */}
         {!isFullScreenInvoice &&
           firebaseAuthReady &&
@@ -1096,7 +1097,7 @@ function AppContent() {
                   {localSyncStatus &&
                   localSyncStatus.businessDataSummary.salesCount === 0 &&
                   localSyncStatus.businessDataSummary.purchasesCount === 0 &&
-                  localSyncStatus.businessDataSummary.itemsCount === 0
+                  localSyncStatus.businessDataSummary.itemsCount == 0
                     ? 'Fresh database detected with 0 transactions. Connect your Google Account if you want to manually restore saved Firestore transactions.'
                     : 'Manual Firestore Cloud Backup is disconnected. Connect your Google Account when you want to manually upload or restore data.'}
                 </span>
