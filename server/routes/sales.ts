@@ -919,7 +919,7 @@ salesRouter.get('/', (req: Request, res: Response) => {
       } else if (['held', 'on_hold', 'on hold', 'hold'].includes(normStatus)) {
         whereSql += " AND LOWER(TRIM(COALESCE(s.status, ''))) IN ('held', 'on_hold', 'on hold', 'hold') ";
       } else if (normStatus === 'register') {
-        whereSql += " AND LOWER(TRIM(COALESCE(s.status, ''))) IN ('completed', 'posted', 'cancelled') ";
+        whereSql += " AND LOWER(TRIM(COALESCE(s.status, 'completed'))) NOT IN ('draft', 'held', 'on_hold', 'on hold', 'hold') ";
       } else {
         whereSql += " AND LOWER(TRIM(COALESCE(s.status, ''))) = ? ";
         params.push(normStatus);

@@ -1734,13 +1734,13 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
       } else if (['held', 'on_hold', 'on hold', 'hold'].includes(normStatus)) {
         conditions.push("LOWER(TRIM(COALESCE(p.status, ''))) IN ('held', 'on_hold', 'on hold', 'hold')");
       } else if (normStatus === 'register') {
-        conditions.push("LOWER(TRIM(COALESCE(p.status, ''))) IN ('completed', 'posted', 'cancelled')");
+        conditions.push("LOWER(TRIM(COALESCE(p.status, 'completed'))) NOT IN ('draft', 'held', 'on_hold', 'on hold', 'hold')");
       } else {
         conditions.push("LOWER(TRIM(COALESCE(p.status, ''))) = ?");
         params.push(normStatus);
       }
     } else {
-      conditions.push("LOWER(TRIM(COALESCE(p.status, ''))) IN ('completed', 'posted', 'cancelled')");
+      conditions.push("LOWER(TRIM(COALESCE(p.status, 'completed'))) NOT IN ('draft', 'held', 'on_hold', 'on hold', 'hold')");
     }
     if (startDate && typeof startDate === 'string') {
       conditions.push('DATE(p.bill_date) >= DATE(?)');
