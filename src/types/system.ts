@@ -241,6 +241,10 @@ export interface OperatingModeStatus {
   lastBackupSizeBytes: number;
   lastBackupSha256: string | null;
   lastBackupError: string | null;
+  lastRestoreAt: string | null;
+  lastRestoreFilename: string | null;
+  lastRestoreStatus: LocalBackupStatus;
+  lastRestoreMessage: string | null;
   dDriveBackupStatus?: DDriveBackupStatus;
   dDriveBackupPath?: string | null;
   dDriveBackupError?: string | null;

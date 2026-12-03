@@ -23,6 +23,8 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
+  AlertCircle,
+  RefreshCw,
 } from 'lucide-react';
 
 interface SalesRegisterViewProps {
@@ -51,6 +53,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const pageSize = 25;
 
   const [loading, setLoading] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<boolean>(false);
   const [customExportOpen, setCustomExportOpen] = useState<boolean>(false);
   const [customExportRecords, setCustomExportRecords] = useState<SalesInvoiceRecord[]>([]);
@@ -63,7 +66,8 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const fetchRegister = useCallback(async () => {
     try {
       setLoading(true);
-      const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'completed';
+      setLoadError(null);
+      const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'register';
       const [salesRes, accRes] = await Promise.all([
         api.getSales({
           q,
@@ -75,24 +79,24 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
           page,
           pageSize,
         }),
-        api.getAccounts({ status: 'Active' }),
+        api.getAccounts({ status: 'Active' }).catch(() => ({ accounts: [], data: [] })),
       ]);
 
-      const rows = Array.isArray(salesRes.data)
+      const rows = Array.isArray(salesRes?.data)
         ? salesRes.data
-        : Array.isArray(salesRes.sales)
+        : Array.isArray(salesRes?.sales)
         ? salesRes.sales
         : [];
       setInvoices(rows);
-      setSummary(salesRes.summary || {});
-      setTotalCount(Number(salesRes.totalCount ?? rows.length));
+      setSummary(salesRes?.summary || {});
+      setTotalCount(Number(salesRes?.totalCount ?? rows.length));
 
-      const custs = (accRes.accounts || accRes.data || []).filter((a: any) =>
+      const custs = (accRes?.accounts || accRes?.data || []).filter((a: any) =>
         ['Customer', 'Customer & Supplier'].includes(a.account_group)
       );
       setCustomers(custs);
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load sales register.');
     } finally {
       setLoading(false);
     }
@@ -167,7 +171,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const handleExportExcel = async () => {
     try {
       setExporting(true);
-      const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'completed';
+      const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'register';
       const res = await api.getSales({
         q,
         customerId,
@@ -208,7 +212,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
         setCustomExportOpen(true);
         return;
       }
-      const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'completed';
+      const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'register';
       const res = await api.getSales({
         q,
         customerId,
@@ -234,6 +238,23 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   return (
     <div className="space-y-4">
       <SimpleSyncStatusBar onSyncCompleted={fetchRegister} />
+
+      {loadError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={fetchRegister}
+            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3 h-3" />
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Summary KPI Strip */}
       <div className="grid grid-cols-5 gap-3">

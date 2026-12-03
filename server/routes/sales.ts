@@ -926,49 +926,51 @@ salesRouter.get('/', (req: Request, res: Response) => {
       }
     }
 
-    if (customerId && customerId !== 'All') {
+    const isAllParam = (v: unknown) => !v || String(v).trim().toLowerCase() === 'all';
+
+    if (!isAllParam(customerId)) {
       whereSql += ' AND s.customer_account_id = ? ';
       params.push(Number(customerId));
     }
 
-    if (paymentMode && paymentMode !== 'All') {
-      whereSql += ' AND s.payment_mode = ? ';
+    if (!isAllParam(paymentMode)) {
+      whereSql += ' AND LOWER(TRIM(COALESCE(s.payment_mode, \'\'))) = LOWER(TRIM(?)) ';
       params.push(String(paymentMode));
     }
 
-    if (invoiceType && invoiceType !== 'All') {
-      whereSql += ' AND s.invoice_type = ? ';
+    if (!isAllParam(invoiceType)) {
+      whereSql += ' AND LOWER(TRIM(COALESCE(s.invoice_type, \'\'))) = LOWER(TRIM(?)) ';
       params.push(String(invoiceType));
     }
 
-    if (salesman && salesman !== 'All') {
+    if (!isAllParam(salesman)) {
       whereSql += ' AND s.salesman LIKE ? ';
       params.push(`%${String(salesman).trim()}%`);
     }
 
-    if (salesmanId && salesmanId !== 'All') {
+    if (!isAllParam(salesmanId)) {
       whereSql += ' AND s.salesman_id = ? ';
       params.push(Number(salesmanId));
     }
 
-    if (deliverymanId && deliverymanId !== 'All') {
+    if (!isAllParam(deliverymanId)) {
       whereSql += ' AND s.deliveryman_id = ? ';
       params.push(Number(deliverymanId));
     }
 
-    if (deliveryStatus && deliveryStatus !== 'All') {
-      whereSql += ' AND s.delivery_status = ? ';
+    if (!isAllParam(deliveryStatus)) {
+      whereSql += ' AND LOWER(TRIM(COALESCE(s.delivery_status, \'\'))) = LOWER(TRIM(?)) ';
       params.push(String(deliveryStatus));
     }
 
-    if (startDate) {
-      whereSql += ' AND s.invoice_date >= ? ';
-      params.push(String(startDate));
+    if (startDate && String(startDate).trim()) {
+      whereSql += ' AND DATE(s.invoice_date) >= DATE(?) ';
+      params.push(String(startDate).trim());
     }
 
-    if (endDate) {
-      whereSql += ' AND s.invoice_date <= ? ';
-      params.push(String(endDate));
+    if (endDate && String(endDate).trim()) {
+      whereSql += ' AND DATE(s.invoice_date) <= DATE(?) ';
+      params.push(String(endDate).trim());
     }
 
     if (q && String(q).trim() !== '') {
@@ -984,16 +986,19 @@ salesRouter.get('/', (req: Request, res: Response) => {
       params.push(term, term, term, term, term, term);
     }
 
+    const postedSaleStatusSql =
+      "LOWER(TRIM(COALESCE(s.status, 'completed'))) NOT IN ('draft', 'held', 'on_hold', 'on hold', 'hold', 'cancelled', 'canceled', 'void', 'voided', 'preview')";
+
     const countRow = db
       .prepare(`
         SELECT COUNT(*) as totalCount,
-               COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.gross_total ELSE 0 END), 0) as totalGross,
-               COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.discount_amount ELSE 0 END), 0) as totalDiscount,
-               COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.tax_amount ELSE 0 END), 0) as totalTax,
-               COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.advance_tax_amount ELSE 0 END), 0) as totalAdvanceTax,
-               COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.net_total ELSE 0 END), 0) as totalNet,
-               COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.paid_amount ELSE 0 END), 0) as totalPaid,
-               COALESCE(SUM(CASE WHEN s.status = 'completed' THEN s.balance_amount ELSE 0 END), 0) as totalBalance
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.gross_total ELSE 0 END), 0) as totalGross,
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.discount_amount ELSE 0 END), 0) as totalDiscount,
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.tax_amount ELSE 0 END), 0) as totalTax,
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.advance_tax_amount ELSE 0 END), 0) as totalAdvanceTax,
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.net_total ELSE 0 END), 0) as totalNet,
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.paid_amount ELSE 0 END), 0) as totalPaid,
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.balance_amount ELSE 0 END), 0) as totalBalance
         FROM sales s
         LEFT JOIN accounts a ON s.customer_account_id = a.id
         ${whereSql}

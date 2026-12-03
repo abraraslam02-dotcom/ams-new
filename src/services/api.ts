@@ -1365,7 +1365,6 @@ export const api = {
     if (params?.sortOrder) query.append('sortOrder', params.sortOrder);
 
     try {
-      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/items?${query.toString()}`);
       if (res.ok) {
         const data = await res.json();
@@ -2180,8 +2179,8 @@ export const api = {
     if (params?.sortBy) query.append('sortBy', params.sortBy);
     if (params?.sortOrder) query.append('sortOrder', params.sortOrder);
 
+    const isAllVal = (v?: string) => !v || String(v).trim().toLowerCase() === 'all';
     try {
-      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/accounts?${query.toString()}`);
       if (res.ok) {
         const data = await res.json();
@@ -2205,26 +2204,34 @@ export const api = {
         }
         return data;
       }
-    } catch {
-      // Offline fallback: serve directly from latest synchronized IndexedDB
+      if (res.status === 401 || res.status === 403) {
+        const errData = await parseJsonSafe(res).catch(() => ({}));
+        throw new Error(errData?.error || `Failed to load accounts (HTTP ${res.status})`);
+      }
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('Access denied')) {
+        throw err;
+      }
+      // Offline / transient fallback: serve directly from latest synchronized IndexedDB
     }
     let localAccounts = await offlineSyncManager.searchLocalAccounts(params?.q || '', 0);
-    if (params?.mainGroup && params.mainGroup !== 'all') {
-      localAccounts = localAccounts.filter((a) => String(a.main_group || '') === params.mainGroup);
+    if (!isAllVal(params?.mainGroup)) {
+      localAccounts = localAccounts.filter((a) => String(a.main_group || '') === params!.mainGroup);
     }
-    if (params?.accountGroup && params.accountGroup !== 'all') {
+    if (!isAllVal(params?.accountGroup)) {
       localAccounts = localAccounts.filter(
-        (a) => String(a.account_group || '') === params.accountGroup
+        (a) => String(a.account_group || '') === params!.accountGroup
       );
     }
-    if (params?.parentAccountId && params.parentAccountId !== 'all') {
+    if (!isAllVal(params?.parentAccountId)) {
       localAccounts = localAccounts.filter(
-        (a) => String(a.parent_account_id || '') === String(params.parentAccountId)
+        (a) => String(a.parent_account_id || '') === String(params!.parentAccountId)
       );
     }
-    if (params?.status && params.status !== 'all') {
+    if (!isAllVal(params?.status)) {
       localAccounts = localAccounts.filter(
-        (a) => String(a.status || 'Active').toLowerCase() === params.status!.toLowerCase()
+        (a) => String(a.status || 'Active').toLowerCase() === params!.status!.toLowerCase()
       );
     }
     if (params?.ledgerView === 'customer') {
@@ -2242,20 +2249,20 @@ export const api = {
           Number(a.enable_supplier_ledger) === 1
       );
     }
-    if (params?.townId && params.townId !== 'all') {
-      localAccounts = localAccounts.filter((a) => String(a.town_id || '') === String(params.townId));
+    if (!isAllVal(params?.townId)) {
+      localAccounts = localAccounts.filter((a) => String(a.town_id || '') === String(params!.townId));
     }
-    if (params?.town && params.town !== 'all') {
+    if (!isAllVal(params?.town)) {
       localAccounts = localAccounts.filter(
-        (a) => String(a.town_name || a.city || '').toLowerCase() === params.town!.toLowerCase()
+        (a) => String(a.town_name || a.city || '').toLowerCase() === params!.town!.toLowerCase()
       );
     }
-    if (params?.areaId && params.areaId !== 'all') {
-      localAccounts = localAccounts.filter((a) => String(a.area_id || '') === String(params.areaId));
+    if (!isAllVal(params?.areaId)) {
+      localAccounts = localAccounts.filter((a) => String(a.area_id || '') === String(params!.areaId));
     }
-    if (params?.area && params.area !== 'all') {
+    if (!isAllVal(params?.area)) {
       localAccounts = localAccounts.filter(
-        (a) => String(a.area_name || '').toLowerCase() === params.area!.toLowerCase()
+        (a) => String(a.area_name || '').toLowerCase() === params!.area!.toLowerCase()
       );
     }
     return { success: true, accounts: localAccounts, offline: true };
@@ -2815,183 +2822,222 @@ export const api = {
     if (params?.limit) query.append('limit', String(params.limit));
     if (params?.exportAll) query.append('exportAll', 'true');
 
+    const isAllParam = (v?: string) => !v || String(v).trim().toLowerCase() === 'all';
+    const isHeldPurchaseSt = (st: string) => ['held', 'draft', 'on_hold', 'on hold', 'hold', 'preview'].includes(st);
+    const matchesPurchaseStatus = (rawSt: unknown, reqStatus?: string) => {
+      const st = String(rawSt ?? 'completed').trim().toLowerCase() || 'completed';
+      const normReq = String(reqStatus ?? '').trim().toLowerCase();
+      if (normReq === 'all') return true;
+      if (normReq === 'held_or_draft') return ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(st);
+      if (['held', 'on_hold', 'on hold', 'hold'].includes(normReq)) {
+        return ['held', 'on_hold', 'on hold', 'hold'].includes(st);
+      }
+      if (!normReq || normReq === 'register') {
+        return !isHeldPurchaseSt(st);
+      }
+      return st === normReq;
+    };
+
     try {
-      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const { res, data } = await authFetchRetryHtml(`/api/purchases?${query.toString()}`);
-      if (res.ok) {
-        if (data.success) {
-          const srvList: any[] = Array.isArray(data.purchases)
-            ? data.purchases
-            : Array.isArray(data.data)
-            ? data.data
-            : [];
-          const existingLocal = await offlineStorage.getAll<any>('purchases').catch(() => []);
-          const seenServerIds = new Set<number>(
-            srvList.map((p: any) => Number(p?.id || p?.server_id || 0)).filter((id) => id > 0)
-          );
-          const seenBills = new Set<string>(
-            srvList
-              .map((p: any) => String(p?.bill_number || p?.invoice_number || '').toLowerCase())
-              .filter(Boolean)
-          );
+      if (res.ok && data?.success) {
+        const srvList: any[] = Array.isArray(data.purchases)
+          ? data.purchases
+          : Array.isArray(data.data)
+          ? data.data
+          : [];
+        const [existingLocal, queuedOps] = await Promise.all([
+          offlineStorage.getAll<any>('purchases').catch(() => []),
+          offlineStorage.getAll<any>('sync_queue').catch(() => []),
+        ]);
+        const queuedPurTxIds = new Set<string>(
+          queuedOps
+            .filter((q: any) => q?.entity === 'purchases' && q?.status !== 'synced' && q?.client_tx_id)
+            .map((q: any) => String(q.client_tx_id))
+        );
+        const seenServerIds = new Set<number>(
+          srvList.map((p: any) => Number(p?.id || p?.server_id || 0)).filter((id) => id > 0)
+        );
+        const seenTxKeys = new Set<string>(
+          srvList
+            .map((p: any) => String(p?.client_tx_id || p?.client_request_id || ''))
+            .filter(Boolean)
+        );
+        const seenBills = new Set<string>(
+          srvList
+            .map((p: any) => String(p?.bill_number || p?.invoice_number || '').trim().toLowerCase())
+            .filter(Boolean)
+        );
 
-          const normReqStatus = String(params?.status || '').trim().toLowerCase();
-          const isHeldQuery = ['held_or_draft', 'held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus);
-          const isUnfilteredHeldList =
-            isHeldQuery &&
-            !params?.q &&
-            !params?.supplierId &&
-            !params?.paymentMode &&
-            !params?.startDate &&
-            !params?.endDate;
+        const normReqStatus = String(params?.status || '').trim().toLowerCase();
+        const isHeldQuery = ['held_or_draft', 'held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus);
+        const isUnfilteredHeldList =
+          isHeldQuery &&
+          !params?.q &&
+          isAllParam(params?.supplierId) &&
+          isAllParam(params?.paymentMode) &&
+          !params?.startDate &&
+          !params?.endDate;
 
-          // Reconcile stale synced held entries in IndexedDB that are no longer held on active DB
-          if (isUnfilteredHeldList) {
-            for (const loc of existingLocal) {
-              const locSt = String(loc?.status || '').trim().toLowerCase();
-              const isHeldLoc = ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt);
-              const isPendingLoc = isUnsyncedRecordStatus(loc?.sync_status);
-              const sid = Number(loc?.server_id || loc?.id || 0);
-              if (isHeldLoc && !isPendingLoc && sid > 0 && !seenServerIds.has(sid) && loc?.client_tx_id) {
-                offlineStorage.delete('purchases', String(loc.client_tx_id)).catch(() => {});
-              }
-            }
-          }
-
-          let extraCount = 0;
+        // Reconcile stale synced held entries in IndexedDB that are no longer held on active DB
+        if (isUnfilteredHeldList) {
           for (const loc of existingLocal) {
-            if (!isUnsyncedRecordStatus(loc?.sync_status)) {
-              continue;
-            }
             const locSt = String(loc?.status || '').trim().toLowerCase();
-            if (normReqStatus && normReqStatus !== 'all') {
-              if (normReqStatus === 'held_or_draft') {
-                if (!['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt)) continue;
-              } else if (['held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus)) {
-                if (!['held', 'on_hold', 'on hold', 'hold'].includes(locSt)) continue;
-              } else if (locSt !== normReqStatus) {
-                continue;
-              }
+            const isHeldLoc = ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt);
+            const isPendingLoc =
+              isUnsyncedRecordStatus(loc?.sync_status) ||
+              Boolean(loc?.client_tx_id && queuedPurTxIds.has(String(loc.client_tx_id)));
+            const sid = Number(loc?.server_id || loc?.id || 0);
+            if (isHeldLoc && !isPendingLoc && sid > 0 && !seenServerIds.has(sid) && loc?.client_tx_id) {
+              offlineStorage.delete('purchases', String(loc.client_tx_id)).catch(() => {});
             }
-            const bNo = String(loc?.bill_number || loc?.invoice_number || '').toLowerCase();
-            if (bNo && seenBills.has(bNo)) continue;
-            srvList.push({
-              ...loc,
-              sync_status: normalizeRecordSyncStatus(loc?.sync_status),
-            });
-            extraCount++;
           }
-          if (srvList.length > 0) {
-            const localPurByKey = new Map<string, any>();
-            const localPurBySrvId = new Map<number, any>();
-            for (const loc of existingLocal) {
-              if (loc?.client_tx_id) localPurByKey.set(String(loc.client_tx_id), loc);
-              const sid = Number(loc?.server_id || loc?.id || 0);
-              if (sid > 0 && sid < 1_000_000_000_000) localPurBySrvId.set(sid, loc);
-            }
-            const cloudFallbackStatus: RecordSyncStatus = data.cloudSync?.status
-              ? normalizeRecordSyncStatus(data.cloudSync.status)
-              : 'synced';
-            const toStore = srvList.map((p: any) => {
-              const txKey = String(p.client_tx_id || `PUR-${p.id || p.bill_number || p.invoice_number || Date.now()}`);
-              const loc = localPurByKey.get(txKey) || localPurBySrvId.get(Number(p.id));
-              if (loc && isUnsyncedRecordStatus(loc.sync_status) && p.sync_status !== 'synced') {
-                return {
-                  ...p,
-                  ...loc,
-                  server_id: p.server_id || p.id || loc.server_id,
-                  client_tx_id: loc.client_tx_id || txKey,
-                  sync_status: p.sync_status
-                    ? normalizeRecordSyncStatus(p.sync_status)
-                    : normalizeRecordSyncStatus(loc.sync_status),
-                };
-              }
-              const srvItems = Array.isArray(p?.items) ? p.items : Array.isArray(p?.lines) ? p.lines : null;
-              const locItems = Array.isArray(loc?.items) && loc.items.length > 0
-                ? loc.items
-                : Array.isArray(loc?.lines) && loc.lines.length > 0
-                ? loc.lines
-                : [];
-              const preserveLocItems =
-                (!srvItems || (srvItems.length === 0 && Number(p?.item_count || 0) > 0)) && locItems.length > 0;
+        }
+
+        let extraCount = 0;
+        const qLower = String(params?.q || '').trim().toLowerCase();
+        for (const loc of existingLocal) {
+          const txKey = String(loc?.client_tx_id || loc?.client_request_id || '');
+          const isPending =
+            isUnsyncedRecordStatus(loc?.sync_status) || Boolean(txKey && queuedPurTxIds.has(txKey));
+          if (!isPending) {
+            continue;
+          }
+          const locSid = Number(loc?.server_id || loc?.id || 0);
+          const bNo = String(loc?.bill_number || loc?.invoice_number || '').trim().toLowerCase();
+          if (
+            (txKey && seenTxKeys.has(txKey)) ||
+            (locSid > 0 && locSid < 1_000_000_000_000 && seenServerIds.has(locSid)) ||
+            (bNo && seenBills.has(bNo))
+          ) {
+            continue;
+          }
+          if (!matchesPurchaseStatus(loc?.status, params?.status)) continue;
+          if (!isAllParam(params?.supplierId) && String(loc.supplier_account_id || '') !== String(params!.supplierId)) {
+            continue;
+          }
+          if (
+            !isAllParam(params?.filerStatus) &&
+            String(loc.supplier_filer_status || '').toLowerCase() !== String(params!.filerStatus).trim().toLowerCase()
+          ) {
+            continue;
+          }
+          if (
+            !isAllParam(params?.paymentMode) &&
+            String(loc.payment_mode || '').toLowerCase() !== String(params!.paymentMode).trim().toLowerCase()
+          ) {
+            continue;
+          }
+          const bDate = String(loc.bill_date || loc.invoice_date || '').slice(0, 10);
+          if (params?.startDate && bDate && bDate < params.startDate) continue;
+          if (params?.endDate && bDate && bDate > params.endDate) continue;
+          if (qLower) {
+            const hay = `${loc.bill_number || ''} ${loc.invoice_number || ''} ${loc.supplier_name || ''} ${loc.supplier_invoice_number || ''} ${loc.supplier_invoice_no || ''} ${loc.remarks || ''}`.toLowerCase();
+            if (!hay.includes(qLower)) continue;
+          }
+          srvList.push({
+            ...loc,
+            sync_status: normalizeRecordSyncStatus(loc?.sync_status),
+          });
+          if (txKey) seenTxKeys.add(txKey);
+          if (bNo) seenBills.add(bNo);
+          extraCount++;
+        }
+        if (srvList.length > 0) {
+          const localPurByKey = new Map<string, any>();
+          const localPurBySrvId = new Map<number, any>();
+          for (const loc of existingLocal) {
+            if (loc?.client_tx_id) localPurByKey.set(String(loc.client_tx_id), loc);
+            const sid = Number(loc?.server_id || loc?.id || 0);
+            if (sid > 0 && sid < 1_000_000_000_000) localPurBySrvId.set(sid, loc);
+          }
+          const cloudFallbackStatus: RecordSyncStatus = data.cloudSync?.status
+            ? normalizeRecordSyncStatus(data.cloudSync.status)
+            : 'synced';
+          const toStore = srvList.map((p: any) => {
+            const txKey = String(p.client_tx_id || `PUR-${p.id || p.bill_number || p.invoice_number || Date.now()}`);
+            const loc = localPurByKey.get(txKey) || localPurBySrvId.get(Number(p.id));
+            if (loc && isUnsyncedRecordStatus(loc.sync_status) && p.sync_status !== 'synced') {
               return {
                 ...p,
-                ...(preserveLocItems ? { items: locItems, lines: loc?.lines || locItems } : {}),
-                server_id: p.server_id || p.id,
-                client_tx_id: txKey,
-                sync_status: p.sync_status ? normalizeRecordSyncStatus(p.sync_status) : cloudFallbackStatus,
+                ...loc,
+                server_id: p.server_id || p.id || loc.server_id,
+                client_tx_id: loc.client_tx_id || txKey,
+                sync_status: p.sync_status
+                  ? normalizeRecordSyncStatus(p.sync_status)
+                  : normalizeRecordSyncStatus(loc.sync_status),
               };
-            });
-            offlineStorage.bulkPut('purchases', toStore).catch(() => {});
-          }
-          data.purchases = srvList;
-          data.data = srvList;
-          return data;
+            }
+            const srvItems = Array.isArray(p?.items) ? p.items : Array.isArray(p?.lines) ? p.lines : null;
+            const locItems = Array.isArray(loc?.items) && loc.items.length > 0
+              ? loc.items
+              : Array.isArray(loc?.lines) && loc.lines.length > 0
+              ? loc.lines
+              : [];
+            const preserveLocItems =
+              (!srvItems || (srvItems.length === 0 && Number(p?.item_count || 0) > 0)) && locItems.length > 0;
+            return {
+              ...p,
+              ...(preserveLocItems ? { items: locItems, lines: loc?.lines || locItems } : {}),
+              server_id: p.server_id || p.id,
+              client_tx_id: txKey,
+              sync_status: p.sync_status ? normalizeRecordSyncStatus(p.sync_status) : cloudFallbackStatus,
+            };
+          });
+          offlineStorage.bulkPut('purchases', toStore).catch(() => {});
         }
+        if (extraCount > 0) {
+          srvList.sort((a: any, b: any) => Number(b.id || 0) - Number(a.id || 0));
+        }
+        data.purchases = srvList;
+        data.data = srvList;
+        return data;
       }
-      if (res.status >= 400) {
+      if (res.status === 401 || res.status === 403) {
         throw new Error(data?.error || `Failed to load purchase invoices (HTTP ${res.status})`);
       }
     } catch (err: any) {
       const msg = String(err?.message || '');
-      const isTransientHtmlOrNet =
-        msg === 'NON_JSON_HTML_RESPONSE' ||
-        msg === 'AMS_OFFLINE_MODE' ||
-        msg.includes('Failed to fetch') ||
-        msg.includes('NetworkError');
-      if (
-        msg &&
-        !isTransientHtmlOrNet &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('Access denied')) {
         throw err;
       }
-      // Offline / transient fallback from IndexedDB
+      // Offline / transient / non-auth fallback from IndexedDB
     }
     let localPurchases = await offlineStorage.getAll<any>('purchases');
-    if (params?.status && params.status !== 'all') {
-      const stFilter = params.status.trim().toLowerCase();
-      localPurchases = localPurchases.filter((p) => {
-        const st = String(p.status || '').trim().toLowerCase();
-        if (stFilter === 'held_or_draft') {
-          return ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(st);
-        }
-        if (['held', 'on_hold', 'on hold', 'hold'].includes(stFilter)) {
-          return ['held', 'on_hold', 'on hold', 'hold'].includes(st);
-        }
-        if (stFilter === 'register') {
-          return ['completed', 'posted', 'cancelled'].includes(st);
-        }
-        return st === stFilter;
-      });
-    }
-    if (params?.supplierId && params.supplierId !== 'all') {
+    localPurchases = localPurchases.filter((p) => matchesPurchaseStatus(p.status, params?.status));
+    if (!isAllParam(params?.supplierId)) {
       localPurchases = localPurchases.filter(
-        (p) => String(p.supplier_account_id || '') === String(params.supplierId)
+        (p) => String(p.supplier_account_id || '') === String(params!.supplierId)
       );
     }
-    if (params?.paymentMode && params.paymentMode !== 'all') {
+    if (!isAllParam(params?.filerStatus)) {
       localPurchases = localPurchases.filter(
-        (p) => String(p.payment_mode || '').toLowerCase() === params.paymentMode!.toLowerCase()
+        (p) => String(p.supplier_filer_status || '').toLowerCase() === String(params!.filerStatus).trim().toLowerCase()
+      );
+    }
+    if (!isAllParam(params?.paymentMode)) {
+      localPurchases = localPurchases.filter(
+        (p) => String(p.payment_mode || '').toLowerCase() === String(params!.paymentMode).trim().toLowerCase()
       );
     }
     if (params?.startDate) {
       localPurchases = localPurchases.filter(
-        (p) => String(p.bill_date || p.invoice_date || '') >= params.startDate!
+        (p) => String(p.bill_date || p.invoice_date || '').slice(0, 10) >= params.startDate!
       );
     }
     if (params?.endDate) {
       localPurchases = localPurchases.filter(
-        (p) => String(p.bill_date || p.invoice_date || '') <= params.endDate!
+        (p) => String(p.bill_date || p.invoice_date || '').slice(0, 10) <= params.endDate!
       );
     }
-    if (params?.q) {
-      const qLower = params.q.toLowerCase();
+    if (params?.q && params.q.trim()) {
+      const qLower = params.q.trim().toLowerCase();
       localPurchases = localPurchases.filter(
         (p) =>
           String(p.bill_number || p.invoice_number || '').toLowerCase().includes(qLower) ||
           String(p.supplier_name || '').toLowerCase().includes(qLower) ||
-          String(p.supplier_invoice_no || '').toLowerCase().includes(qLower)
+          String(p.supplier_invoice_number || p.supplier_invoice_no || '').toLowerCase().includes(qLower) ||
+          String(p.remarks || '').toLowerCase().includes(qLower)
       );
     }
     localPurchases.sort((a, b) => {
@@ -3617,32 +3663,16 @@ export const api = {
   },
 
   async createPurchaseReturn(payload: any) {
-    try {
-      const res = await authFetch('/api/purchases/returns', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        return data;
-      }
-      if (res.status >= 400 && res.status < 500 && data.error) {
-        throw new Error(data.error);
-      }
-    } catch (err: any) {
-      if (!isOfflineNetworkError(err)) {
-        throw err;
-      }
+    const res = await authFetch('/api/purchases/returns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to create purchase return');
     }
-    const offlineRes = await offlineSyncManager.queueOfflinePurchaseReturn(payload);
-    return {
-      success: true,
-      offline: true,
-      return_number: offlineRes.return_number,
-      purchaseReturn: offlineRes.purchaseReturn,
-      message: `Purchase Return ${offlineRes.return_number} saved locally (Offline Mode). Synchronization runs only on Super Admin Manual Sync.`,
-    };
+    return data;
   },
 
   /**
@@ -3661,7 +3691,6 @@ export const api = {
     if (params?.inStockOnly) query.append('inStockOnly', 'true');
 
     try {
-      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const res = await authFetch(`/api/purchases/batches?${query.toString()}`);
       if (res.ok) {
         const data = await res.json();
@@ -3901,270 +3930,284 @@ export const api = {
       return v;
     }
 
+    const isAllParam = (v?: string) => !v || String(v).trim().toLowerCase() === 'all';
+    const isHeldSaleSt = (st: string) => ['held', 'draft', 'on_hold', 'on hold', 'hold', 'preview'].includes(st);
+    const matchesSaleStatus = (rawSt: unknown, reqStatus?: string) => {
+      const st = String(rawSt ?? 'completed').trim().toLowerCase() || 'completed';
+      const normReq = String(reqStatus ?? '').trim().toLowerCase();
+      if (!normReq || normReq === 'all') return true;
+      if (normReq === 'held_or_draft') return ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(st);
+      if (['held', 'on_hold', 'on hold', 'hold'].includes(normReq)) {
+        return ['held', 'on_hold', 'on hold', 'hold'].includes(st);
+      }
+      if (normReq === 'register') {
+        return !isHeldSaleSt(st);
+      }
+      return st === normReq;
+    };
+
     try {
-      if (isOfflineOperatingMode()) throw new Error('AMS_OFFLINE_MODE');
       const { res, data } = await authFetchRetryHtml(`/api/sales?${query.toString()}`);
-      if (res.ok) {
-        if (data.success) {
-          const rows: any[] = Array.isArray(data.data)
-            ? data.data
-            : Array.isArray(data.sales)
-            ? data.sales
-            : [];
-          const existingLocal = await offlineStorage.getAll<any>('sales').catch(() => []);
+      if (res.ok && data?.success) {
+        const rows: any[] = Array.isArray(data.data)
+          ? data.data
+          : Array.isArray(data.sales)
+          ? data.sales
+          : [];
+        const [existingLocal, queuedOps] = await Promise.all([
+          offlineStorage.getAll<any>('sales').catch(() => []),
+          offlineStorage.getAll<any>('sync_queue').catch(() => []),
+        ]);
+        const queuedSaleTxIds = new Set<string>(
+          queuedOps
+            .filter((q: any) => q?.entity === 'sales' && q?.status !== 'synced' && q?.client_tx_id)
+            .map((q: any) => String(q.client_tx_id))
+        );
 
-          const localByTx = new Map<string, any>();
-          const localBySrvId = new Map<number, any>();
-          for (const loc of existingLocal) {
-            if (loc?.client_tx_id) localByTx.set(String(loc.client_tx_id), loc);
-            const sid = Number(loc?.server_id || loc?.id || 0);
-            if (sid > 0 && sid < 1_000_000_000_000) localBySrvId.set(sid, loc);
-          }
+        const localByTx = new Map<string, any>();
+        const localBySrvId = new Map<number, any>();
+        for (const loc of existingLocal) {
+          if (loc?.client_tx_id) localByTx.set(String(loc.client_tx_id), loc);
+          const sid = Number(loc?.server_id || loc?.id || 0);
+          if (sid > 0 && sid < 1_000_000_000_000) localBySrvId.set(sid, loc);
+        }
 
-          const toCache: any[] = [];
-          const seenKeys = new Set<string>();
-          const seenInvNos = new Set<string>();
-          const seenServerIds = new Set<number>(
-            rows.map((s: any) => Number(s?.id || s?.server_id || 0)).filter((sid) => sid > 0)
-          );
-          const cloudFallbackStatus: RecordSyncStatus = data.cloudSync?.status
-            ? normalizeRecordSyncStatus(data.cloudSync.status)
-            : 'synced';
-          const enriched = rows.map((srvSale: any) => {
-            const txKey = String(srvSale.client_tx_id || `SRV-SALE-${srvSale.id}`);
-            seenKeys.add(txKey);
-            if (srvSale.invoice_number) seenInvNos.add(String(srvSale.invoice_number).toLowerCase());
-            const loc = localByTx.get(txKey) || localBySrvId.get(Number(srvSale.id));
-            if (loc?.client_tx_id) seenKeys.add(String(loc.client_tx_id));
-            if (loc && isUnsyncedRecordStatus(loc.sync_status) && srvSale.sync_status !== 'synced') {
-              return {
-                ...srvSale,
-                ...loc,
-                sync_status: srvSale.sync_status
-                  ? normalizeRecordSyncStatus(srvSale.sync_status)
-                  : normalizeRecordSyncStatus(loc.sync_status),
-              };
-            }
-            const srvItems = Array.isArray(srvSale?.items)
-              ? srvSale.items
-              : Array.isArray(srvSale?.lines)
-              ? srvSale.lines
-              : null;
-            const locItems = Array.isArray(loc?.items) && loc.items.length > 0
-              ? loc.items
-              : Array.isArray(loc?.lines) && loc.lines.length > 0
-              ? loc.lines
-              : [];
-            const preserveLocItems =
-              (!srvItems || (srvItems.length === 0 && Number(srvSale?.item_count || 0) > 0)) && locItems.length > 0;
-            const merged = {
+        const toCache: any[] = [];
+        const seenKeys = new Set<string>();
+        const seenInvNos = new Set<string>();
+        const seenServerIds = new Set<number>(
+          rows.map((s: any) => Number(s?.id || s?.server_id || 0)).filter((sid) => sid > 0)
+        );
+        const cloudFallbackStatus: RecordSyncStatus = data.cloudSync?.status
+          ? normalizeRecordSyncStatus(data.cloudSync.status)
+          : 'synced';
+        const enriched = rows.map((srvSale: any) => {
+          const txKey = String(srvSale.client_tx_id || srvSale.client_request_id || `SRV-SALE-${srvSale.id}`);
+          seenKeys.add(txKey);
+          if (srvSale.invoice_number) seenInvNos.add(String(srvSale.invoice_number).trim().toLowerCase());
+          const loc = localByTx.get(txKey) || localBySrvId.get(Number(srvSale.id));
+          if (loc?.client_tx_id) seenKeys.add(String(loc.client_tx_id));
+          if (loc && isUnsyncedRecordStatus(loc.sync_status) && srvSale.sync_status !== 'synced') {
+            return {
               ...srvSale,
-              ...(preserveLocItems ? { items: locItems, lines: loc?.lines || locItems } : {}),
-              server_id: srvSale.server_id || srvSale.id,
-              client_tx_id: loc?.client_tx_id || txKey,
+              ...loc,
               sync_status: srvSale.sync_status
                 ? normalizeRecordSyncStatus(srvSale.sync_status)
-                : cloudFallbackStatus,
-              sync_error: srvSale.sync_error || null,
+                : normalizeRecordSyncStatus(loc.sync_status),
             };
-            toCache.push(merged);
-            return merged;
+          }
+          const srvItems = Array.isArray(srvSale?.items)
+            ? srvSale.items
+            : Array.isArray(srvSale?.lines)
+            ? srvSale.lines
+            : null;
+          const locItems = Array.isArray(loc?.items) && loc.items.length > 0
+            ? loc.items
+            : Array.isArray(loc?.lines) && loc.lines.length > 0
+            ? loc.lines
+            : [];
+          const preserveLocItems =
+            (!srvItems || (srvItems.length === 0 && Number(srvSale?.item_count || 0) > 0)) && locItems.length > 0;
+          const merged = {
+            ...srvSale,
+            ...(preserveLocItems ? { items: locItems, lines: loc?.lines || locItems } : {}),
+            server_id: srvSale.server_id || srvSale.id,
+            client_tx_id: loc?.client_tx_id || txKey,
+            sync_status: srvSale.sync_status
+              ? normalizeRecordSyncStatus(srvSale.sync_status)
+              : cloudFallbackStatus,
+            sync_error: srvSale.sync_error || null,
+          };
+          toCache.push(merged);
+          return merged;
+        });
+
+        const normReqStatus = String(params?.status || '').trim().toLowerCase();
+        const isHeldQuery = ['held_or_draft', 'held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus);
+        const isUnfilteredHeldList =
+          isHeldQuery &&
+          !params?.q &&
+          isAllParam(params?.customerId) &&
+          isAllParam(params?.paymentMode) &&
+          isAllParam(params?.invoiceType) &&
+          isAllParam(params?.salesman) &&
+          !params?.startDate &&
+          !params?.endDate;
+
+        // Reconcile stale synced held records in IndexedDB:
+        for (const loc of existingLocal) {
+          const locSt = String(loc?.status || '').trim().toLowerCase();
+          const isHeldLoc = ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt);
+          if (!isHeldLoc || !loc?.client_tx_id) continue;
+          const isPendingLoc =
+            isUnsyncedRecordStatus(loc?.sync_status) || queuedSaleTxIds.has(String(loc.client_tx_id));
+          const sid = Number(loc?.server_id || loc?.id || 0);
+          const matchedNonHeldServerRow =
+            sid > 0
+              ? rows.find(
+                  (s: any) =>
+                    Number(s?.id || s?.server_id || 0) === sid &&
+                    !['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(
+                      String(s?.status || '').trim().toLowerCase()
+                    )
+                )
+              : null;
+          if (matchedNonHeldServerRow) {
+            offlineStorage.delete('sales', String(loc.client_tx_id)).catch(() => {});
+            continue;
+          }
+          if (isUnfilteredHeldList && !isPendingLoc && sid > 0 && !seenServerIds.has(sid)) {
+            offlineStorage.delete('sales', String(loc.client_tx_id)).catch(() => {});
+          }
+        }
+
+        // Include ALL genuinely unsynced offline invoices (local_saved / pending_sync / sync_error) not yet in server response
+        let mergedExtraCount = 0;
+        const qLower = String(params?.q || '').trim().toLowerCase();
+        for (const loc of existingLocal) {
+          const key = String(loc?.client_tx_id || loc?.client_request_id || '');
+          const isPending = isUnsyncedRecordStatus(loc?.sync_status) || Boolean(key && queuedSaleTxIds.has(key));
+          if (!isPending) {
+            continue;
+          }
+          const invNoLower = String(loc?.invoice_number || '').trim().toLowerCase();
+          const locSid = Number(loc?.server_id || loc?.id || 0);
+          if (
+            (key && seenKeys.has(key)) ||
+            (invNoLower && seenInvNos.has(invNoLower)) ||
+            (locSid > 0 && locSid < 1_000_000_000_000 && seenServerIds.has(locSid))
+          ) {
+            continue;
+          }
+          if (!matchesSaleStatus(loc.status, params?.status)) {
+            continue;
+          }
+          if (!isAllParam(params?.customerId)) {
+            if (String(loc.customer_account_id || '') !== String(params!.customerId)) continue;
+          }
+          if (!isAllParam(params?.paymentMode)) {
+            if (String(loc.payment_mode || '').trim().toLowerCase() !== String(params!.paymentMode).trim().toLowerCase()) continue;
+          }
+          if (!isAllParam(params?.invoiceType)) {
+            if (String(loc.invoice_type || '').trim().toLowerCase() !== String(params!.invoiceType).trim().toLowerCase()) continue;
+          }
+          if (!isAllParam(params?.salesman)) {
+            if (!String(loc.salesman || '').toLowerCase().includes(String(params!.salesman).trim().toLowerCase())) continue;
+          }
+          const invDate = String(loc.invoice_date || loc.sale_date || '').slice(0, 10);
+          if (params?.startDate && invDate && invDate < params.startDate) {
+            continue;
+          }
+          if (params?.endDate && invDate && invDate > params.endDate) {
+            continue;
+          }
+          if (qLower) {
+            const hay = `${loc.invoice_number || ''} ${loc.customer_name || ''} ${loc.buyer_name || ''} ${loc.salesman || ''} ${loc.remarks || ''}`.toLowerCase();
+            if (!hay.includes(qLower)) continue;
+          }
+          enriched.push({
+            ...loc,
+            sync_status: normalizeRecordSyncStatus(loc?.sync_status),
           });
+          if (key) seenKeys.add(key);
+          if (invNoLower) seenInvNos.add(invNoLower);
+          mergedExtraCount++;
+        }
 
-          const normReqStatus = String(params?.status || '').trim().toLowerCase();
-          const isHeldQuery = ['held_or_draft', 'held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus);
-          const isUnfilteredHeldList =
-            isHeldQuery &&
-            !params?.q &&
-            !params?.customerId &&
-            !params?.paymentMode &&
-            !params?.invoiceType &&
-            !params?.salesman &&
-            !params?.startDate &&
-            !params?.endDate;
+        if (toCache.length > 0) {
+          offlineStorage.bulkPut('sales', toCache).catch(() => {});
+        }
 
-          // Reconcile stale synced held records in IndexedDB:
-          // 1) Any local held/draft record whose server_id matches a completed/posted/cancelled server invoice must be removed
-          // 2) On unfiltered held list, remove any genuinely synced local held record no longer present in server held list
-          for (const loc of existingLocal) {
-            const locSt = String(loc?.status || '').trim().toLowerCase();
-            const isHeldLoc = ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt);
-            if (!isHeldLoc || !loc?.client_tx_id) continue;
-            const isPendingLoc = isUnsyncedRecordStatus(loc?.sync_status);
-            const sid = Number(loc?.server_id || loc?.id || 0);
-            const matchedNonHeldServerRow =
-              sid > 0
-                ? rows.find(
-                    (s: any) =>
-                      Number(s?.id || s?.server_id || 0) === sid &&
-                      !['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(
-                        String(s?.status || '').trim().toLowerCase()
-                      )
-                  )
-                : null;
-            if (matchedNonHeldServerRow) {
-              offlineStorage.delete('sales', String(loc.client_tx_id)).catch(() => {});
-              continue;
-            }
-            if (isUnfilteredHeldList && !isPendingLoc && sid > 0 && !seenServerIds.has(sid)) {
-              offlineStorage.delete('sales', String(loc.client_tx_id)).catch(() => {});
-            }
-          }
-
-          // Include ALL genuinely unsynced offline invoices (local_saved / pending_sync / sync_error) not yet on server
-          let mergedExtraCount = 0;
-          const qLower = String(params?.q || '').trim().toLowerCase();
-          for (const loc of existingLocal) {
-            const locSt = String(loc.status || '').trim().toLowerCase();
-            if (!isUnsyncedRecordStatus(loc?.sync_status)) {
-              continue;
-            }
-            const key = String(loc?.client_tx_id || '');
-            const invNoLower = String(loc?.invoice_number || '').toLowerCase();
-            const locSid = Number(loc?.server_id || loc?.id || 0);
-            if ((key && seenKeys.has(key)) || (invNoLower && seenInvNos.has(invNoLower)) || (locSid > 0 && seenServerIds.has(locSid))) {
-              continue;
-            }
-            if (params?.status && normReqStatus !== 'all') {
-              if (normReqStatus === 'held_or_draft') {
-                if (!['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt)) continue;
-              } else if (['held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus)) {
-                if (!['held', 'on_hold', 'on hold', 'hold'].includes(locSt)) continue;
-              } else if (normReqStatus === 'register') {
-                if (!['completed', 'posted', 'cancelled'].includes(locSt)) continue;
-              } else if (locSt !== normReqStatus) {
-                continue;
-              }
-            }
-            if (params?.customerId && params.customerId !== 'All' && params.customerId !== 'all') {
-              if (String(loc.customer_account_id || '') !== String(params.customerId)) continue;
-            }
-            if (params?.paymentMode && params.paymentMode !== 'All' && params.paymentMode !== 'all') {
-              if (String(loc.payment_mode || '').toLowerCase() !== params.paymentMode.toLowerCase()) continue;
-            }
-            if (params?.startDate && String(loc.invoice_date || loc.sale_date || '') < params.startDate) {
-              continue;
-            }
-            if (params?.endDate && String(loc.invoice_date || loc.sale_date || '') > params.endDate) {
-              continue;
-            }
-            if (qLower) {
-              const hay = `${loc.invoice_number || ''} ${loc.customer_name || ''} ${loc.salesman || ''}`.toLowerCase();
-              if (!hay.includes(qLower)) continue;
-            }
-            enriched.push({
-              ...loc,
-              sync_status: normalizeRecordSyncStatus(loc?.sync_status),
-            });
-            mergedExtraCount++;
-          }
-
-          if (toCache.length > 0) {
-            offlineStorage.bulkPut('sales', toCache).catch(() => {});
-          }
-
-          if (mergedExtraCount > 0) {
-            enriched.sort((a: any, b: any) => {
-              const da = String(a.invoice_date || a.sale_date || '');
-              const db = String(b.invoice_date || b.sale_date || '');
-              if (da !== db) return db.localeCompare(da);
-              return Number(b.id || 0) - Number(a.id || 0);
-            });
-            const computedSummary = {
-              ...(data.summary || {}),
-              totalInvoices: enriched.length,
-              totalNet: round2Local(
-                enriched.reduce((acc: number, s: any) => acc + Number(s.net_total ?? s.total_amount ?? 0), 0)
-              ),
-              totalDiscount: round2Local(
-                enriched.reduce((acc: number, s: any) => acc + Number(s.discount_total ?? s.discount_amount ?? 0), 0)
-              ),
-              totalPaid: round2Local(
-                enriched.reduce((acc: number, s: any) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
-              ),
-              totalBalance: round2Local(
-                enriched.reduce((acc: number, s: any) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
-              ),
-            };
-            return {
-              ...data,
-              data: enriched,
-              sales: enriched,
-              summary: rows.length === 0 ? computedSummary : data.summary || computedSummary,
-              totalCount: Math.max(Number(data.totalCount || 0), enriched.length),
-            };
-          }
-
+        if (mergedExtraCount > 0) {
+          enriched.sort((a: any, b: any) => {
+            const da = String(a.invoice_date || a.sale_date || '');
+            const db = String(b.invoice_date || b.sale_date || '');
+            if (da !== db) return db.localeCompare(da);
+            return Number(b.id || 0) - Number(a.id || 0);
+          });
+          const computedSummary = {
+            ...(data.summary || {}),
+            totalInvoices: enriched.length,
+            totalNet: round2Local(
+              enriched.reduce((acc: number, s: any) => acc + Number(s.net_total ?? s.total_amount ?? 0), 0)
+            ),
+            totalDiscount: round2Local(
+              enriched.reduce((acc: number, s: any) => acc + Number(s.discount_total ?? s.discount_amount ?? 0), 0)
+            ),
+            totalPaid: round2Local(
+              enriched.reduce((acc: number, s: any) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
+            ),
+            totalBalance: round2Local(
+              enriched.reduce((acc: number, s: any) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
+            ),
+          };
           return {
             ...data,
             data: enriched,
             sales: enriched,
+            summary: rows.length === 0 ? computedSummary : data.summary || computedSummary,
             totalCount: Math.max(Number(data.totalCount || 0), enriched.length),
           };
         }
+
+        return {
+          ...data,
+          data: enriched,
+          sales: enriched,
+          totalCount: Math.max(Number(data.totalCount || 0), enriched.length),
+        };
       }
-      if (res.status >= 400) {
+      if (res.status === 401 || res.status === 403) {
         throw new Error(data?.error || `Failed to load sales invoices (HTTP ${res.status})`);
       }
     } catch (err: any) {
       const msg = String(err?.message || '');
-      const isTransientHtmlOrNet =
-        msg === 'NON_JSON_HTML_RESPONSE' ||
-        msg === 'AMS_OFFLINE_MODE' ||
-        msg.includes('Failed to fetch') ||
-        msg.includes('NetworkError');
-      if (
-        msg &&
-        !isTransientHtmlOrNet &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ) {
+      if (msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('Access denied')) {
         throw err;
       }
-      // Offline / transient fallback from latest synchronized IndexedDB
+      // Offline / transient / non-auth fallback from latest synchronized IndexedDB
     }
     let localSales = await offlineStorage.getAll<any>('sales');
-    if (params?.status && params.status !== 'all') {
-      const stFilter = params.status.trim().toLowerCase();
-      localSales = localSales.filter((s) => {
-        const st = String(s.status || '').trim().toLowerCase();
-        if (stFilter === 'held_or_draft') {
-          return ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(st);
-        }
-        if (['held', 'on_hold', 'on hold', 'hold'].includes(stFilter)) {
-          return ['held', 'on_hold', 'on hold', 'hold'].includes(st);
-        }
-        if (stFilter === 'register') {
-          return ['completed', 'posted', 'cancelled'].includes(st);
-        }
-        return st === stFilter;
-      });
-    }
-    if (params?.customerId && params.customerId !== 'all') {
+    localSales = localSales.filter((s) => matchesSaleStatus(s.status, params?.status));
+    if (!isAllParam(params?.customerId)) {
       localSales = localSales.filter(
-        (s) => String(s.customer_account_id || '') === String(params.customerId)
+        (s) => String(s.customer_account_id || '') === String(params!.customerId)
       );
     }
-    if (params?.paymentMode && params.paymentMode !== 'all') {
+    if (!isAllParam(params?.paymentMode)) {
       localSales = localSales.filter(
-        (s) => String(s.payment_mode || '').toLowerCase() === params.paymentMode!.toLowerCase()
+        (s) => String(s.payment_mode || '').trim().toLowerCase() === String(params!.paymentMode).trim().toLowerCase()
+      );
+    }
+    if (!isAllParam(params?.invoiceType)) {
+      localSales = localSales.filter(
+        (s) => String(s.invoice_type || '').trim().toLowerCase() === String(params!.invoiceType).trim().toLowerCase()
+      );
+    }
+    if (!isAllParam(params?.salesman)) {
+      localSales = localSales.filter(
+        (s) => String(s.salesman || '').toLowerCase().includes(String(params!.salesman).trim().toLowerCase())
       );
     }
     if (params?.startDate) {
       localSales = localSales.filter(
-        (s) => String(s.invoice_date || s.sale_date || '') >= params.startDate!
+        (s) => String(s.invoice_date || s.sale_date || '').slice(0, 10) >= params.startDate!
       );
     }
     if (params?.endDate) {
       localSales = localSales.filter(
-        (s) => String(s.invoice_date || s.sale_date || '') <= params.endDate!
+        (s) => String(s.invoice_date || s.sale_date || '').slice(0, 10) <= params.endDate!
       );
     }
-    if (params?.q) {
-      const qLower = params.q.toLowerCase();
+    if (params?.q && params.q.trim()) {
+      const qLower = params.q.trim().toLowerCase();
       localSales = localSales.filter(
         (s) =>
           String(s.invoice_number || '').toLowerCase().includes(qLower) ||
-          String(s.customer_name || '').toLowerCase().includes(qLower)
+          String(s.customer_name || '').toLowerCase().includes(qLower) ||
+          String(s.buyer_name || '').toLowerCase().includes(qLower) ||
+          String(s.salesman || '').toLowerCase().includes(qLower) ||
+          String(s.remarks || '').toLowerCase().includes(qLower)
       );
     }
     localSales.sort((a, b) => {
@@ -4173,32 +4216,55 @@ export const api = {
       if (da !== db) return db.localeCompare(da);
       return Number(b.id || 0) - Number(a.id || 0);
     });
+    const totalLocalCount = localSales.length;
+    const pagedLocalSales =
+      !params?.exportAll && params?.pageSize
+        ? (() => {
+            const p = Math.max(1, Number(params.page || 1));
+            const ps = Math.max(1, Number(params.pageSize));
+            return localSales.slice((p - 1) * ps, p * ps);
+          })()
+        : localSales;
+    const activeLocalSales = localSales.filter((s) => !isNonPostedInvoiceStatus(s.status));
     return {
       success: true,
-      sales: localSales,
-      data: localSales,
+      sales: pagedLocalSales,
+      data: pagedLocalSales,
+      totalCount: totalLocalCount,
       summary: {
-        totalInvoices: localSales.length,
+        totalInvoices: totalLocalCount,
         totalGrossAmount: round2Local(
-          localSales.reduce((acc, s) => acc + Number(s.gross_total ?? s.subtotal_gross ?? 0), 0)
+          activeLocalSales.reduce((acc, s) => acc + Number(s.gross_total ?? s.subtotal_gross ?? 0), 0)
         ),
         totalDiscountAmount: round2Local(
-          localSales.reduce((acc, s) => acc + Number(s.discount_total ?? s.total_discount ?? 0), 0)
+          activeLocalSales.reduce((acc, s) => acc + Number(s.discount_total ?? s.discount_amount ?? s.total_discount ?? 0), 0)
         ),
         totalTaxAmount: round2Local(
-          localSales.reduce((acc, s) => acc + Number(s.tax_total ?? s.total_tax ?? 0), 0)
+          activeLocalSales.reduce((acc, s) => acc + Number(s.tax_amount ?? s.tax_total ?? s.total_tax ?? 0), 0)
+        ),
+        totalNet: round2Local(
+          activeLocalSales.reduce((acc, s) => acc + Number(s.net_total ?? s.total_amount ?? 0), 0)
+        ),
+        totalDiscount: round2Local(
+          activeLocalSales.reduce((acc, s) => acc + Number(s.discount_amount ?? s.discount_total ?? s.total_discount ?? 0), 0)
+        ),
+        totalPaid: round2Local(
+          activeLocalSales.reduce((acc, s) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
+        ),
+        totalBalance: round2Local(
+          activeLocalSales.reduce((acc, s) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
         ),
         totalNetPayable: round2Local(
-          localSales.reduce((acc, s) => acc + Number(s.net_total ?? s.total_amount ?? 0), 0)
+          activeLocalSales.reduce((acc, s) => acc + Number(s.net_total ?? s.total_amount ?? 0), 0)
         ),
         totalReceivedAmount: round2Local(
-          localSales.reduce((acc, s) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
+          activeLocalSales.reduce((acc, s) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
         ),
         totalBalanceDue: round2Local(
-          localSales.reduce((acc, s) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
+          activeLocalSales.reduce((acc, s) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
         ),
         totalProfitAmount: round2Local(
-          localSales.reduce((acc, s) => acc + Number(s.total_profit ?? s.invoice_profit ?? 0), 0)
+          activeLocalSales.reduce((acc, s) => acc + Number(s.total_profit ?? s.invoice_profit ?? 0), 0)
         ),
       },
       offline: true,
@@ -5349,20 +5415,13 @@ export const api = {
    * User Management - Fetch all staff users (Super Admin only)
    */
   async getUsers(): Promise<{ success: boolean; users: User[] }> {
-    try {
-      const res = await authFetch('/api/auth/users');
-      const data = await res.json();
-      if (res.ok && data.success) {
-        return data;
-      }
-    } catch {
-      // Offline fallback: load latest synchronized users from auth_vault
+    const res = await authFetch('/api/auth/users');
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to load users');
     }
-    const localUsers = await loadOfflineAuthVault();
-    return {
-      success: true,
-      users: localUsers as User[],
-    };
+    return data;
+  },
   },
 
   /**
@@ -10432,150 +10491,11 @@ export const api = {
       }
     });
 
-    try {
-      const { res, data } = await authFetchRetryHtml(`/api/crosstab-analytics/drilldown?${query.toString()}`);
-      if (res.ok && data.success) {
-        return data;
-      }
-    } catch {
-      // Offline fallback below
+    const { res, data } = await authFetchRetryHtml(`/api/crosstab-analytics/drilldown?${query.toString()}`);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to load drilldown details');
     }
-
-    let lines = await this._buildOfflineCrosstabLines(params);
-    if (params.drill_town) {
-      lines = lines.filter((u) => u.town_name === params.drill_town);
-    }
-    if (params.drill_month) {
-      lines = lines.filter((u) => u.month_key === params.drill_month);
-    }
-    if (params.drill_customer) {
-      lines = lines.filter((u) => u.customer_name === params.drill_customer);
-    }
-    if (params.drill_company) {
-      lines = lines.filter((u) => u.company_name === params.drill_company);
-    }
-    if (params.drill_salesman) {
-      lines = lines.filter((u) => u.salesman_name === params.drill_salesman);
-    }
-    if (params.drill_category) {
-      lines = lines.filter((u) => u.item_category === params.drill_category);
-    }
-    if (params.drill_tx_type) {
-      lines = lines.filter((u) => u.tx_type === params.drill_tx_type);
-    }
-    if (params.drill_item_code) {
-      lines = lines.filter((u) => u.item_code === params.drill_item_code);
-    } else if (params.drill_item) {
-      lines = lines.filter(
-        (u) => `${u.item_code} - ${u.item_name}` === params.drill_item || u.item_name === params.drill_item
-      );
-    }
-
-    const transactions = lines.map((r) => {
-      let qty = 0;
-      let grossAmt = 0;
-      let discAmt = 0;
-      let netAmt = 0;
-      if (r.tx_type === 'SALE') {
-        qty = Number(r.sales_qty || 0);
-        grossAmt = Number(r.gross_sales_amount || 0);
-        discAmt = Number(r.discount_amount || 0);
-        netAmt = Number(r.net_sales_amount || 0);
-      } else if (r.tx_type === 'SALE_RETURN') {
-        qty = Number(r.sales_return_qty || 0);
-        grossAmt = Number(r.sales_return_amount || 0);
-        discAmt = 0;
-        netAmt = Number(r.sales_return_amount || 0);
-      } else if (r.tx_type === 'PURCHASE') {
-        qty = Number(r.purchase_qty || 0);
-        grossAmt = Number(r.purchase_amount || 0);
-        discAmt = 0;
-        netAmt = Number(r.purchase_amount || 0);
-      } else if (r.tx_type === 'PURCHASE_RETURN') {
-        qty = Number(r.purchase_return_qty || 0);
-        grossAmt = Number(r.purchase_return_amount || 0);
-        discAmt = 0;
-        netAmt = Number(r.purchase_return_amount || 0);
-      }
-      return {
-        tx_type: r.tx_type,
-        invoice_id: Number(r.invoice_id || 0),
-        invoice_date: r.tx_date,
-        invoice_number: r.invoice_number,
-        invoice_type: r.invoice_type,
-        customer_name: r.customer_name,
-        town_name: r.town_name,
-        salesman_name: r.salesman_name,
-        item_id: Number(r.item_id || 0),
-        item_code: r.item_code,
-        item_name: r.item_name,
-        item_category: r.item_category,
-        company_name: r.company_name,
-        quantity: round2Local(qty),
-        rate: round2Local(Number(r.rate || 0)),
-        gross_amount: round2Local(grossAmt),
-        discount_amount: round2Local(discAmt),
-        net_amount: round2Local(netAmt),
-        sales_qty: round2Local(Number(r.sales_qty || 0)),
-        gross_sales_amount: round2Local(Number(r.gross_sales_amount || 0)),
-        net_sales_amount: round2Local(Number(r.net_sales_amount || 0)),
-        purchase_qty: round2Local(Number(r.purchase_qty || 0)),
-        purchase_amount: round2Local(Number(r.purchase_amount || 0)),
-        sales_return_qty: round2Local(Number(r.sales_return_qty || 0)),
-        sales_return_amount: round2Local(Number(r.sales_return_amount || 0)),
-        purchase_return_qty: round2Local(Number(r.purchase_return_qty || 0)),
-        purchase_return_amount: round2Local(Number(r.purchase_return_amount || 0)),
-        net_sales_qty: round2Local(Number(r.net_sales_qty || 0)),
-        gross_profit: round2Local(Number(r.gross_profit || 0)),
-      };
-    });
-
-    const totals = transactions.reduce(
-      (acc, t) => {
-        acc.count += 1;
-        acc.quantity = round2Local(acc.quantity + t.quantity);
-        acc.gross_amount = round2Local(acc.gross_amount + t.gross_amount);
-        acc.discount_amount = round2Local(acc.discount_amount + t.discount_amount);
-        acc.net_amount = round2Local(acc.net_amount + t.net_amount);
-        acc.sales_qty = round2Local(acc.sales_qty + t.sales_qty);
-        acc.gross_sales_amount = round2Local(acc.gross_sales_amount + t.gross_sales_amount);
-        acc.net_sales_amount = round2Local(acc.net_sales_amount + t.net_sales_amount);
-        acc.purchase_qty = round2Local(acc.purchase_qty + t.purchase_qty);
-        acc.purchase_amount = round2Local(acc.purchase_amount + t.purchase_amount);
-        acc.sales_return_qty = round2Local(acc.sales_return_qty + t.sales_return_qty);
-        acc.sales_return_amount = round2Local(acc.sales_return_amount + t.sales_return_amount);
-        acc.purchase_return_qty = round2Local(acc.purchase_return_qty + t.purchase_return_qty);
-        acc.purchase_return_amount = round2Local(acc.purchase_return_amount + t.purchase_return_amount);
-        acc.net_sales_qty = round2Local(acc.net_sales_qty + t.net_sales_qty);
-        acc.gross_profit = round2Local(acc.gross_profit + t.gross_profit);
-        return acc;
-      },
-      {
-        count: 0,
-        quantity: 0,
-        gross_amount: 0,
-        discount_amount: 0,
-        net_amount: 0,
-        sales_qty: 0,
-        gross_sales_amount: 0,
-        net_sales_amount: 0,
-        purchase_qty: 0,
-        purchase_amount: 0,
-        sales_return_qty: 0,
-        sales_return_amount: 0,
-        purchase_return_qty: 0,
-        purchase_return_amount: 0,
-        net_sales_qty: 0,
-        gross_profit: 0,
-      }
-    );
-
-    return {
-      success: true,
-      offline: true,
-      transactions,
-      totals,
-    };
+    return data;
   },
 
   // =========================================================================

@@ -1715,17 +1715,18 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
       );
       params.push(term, term, term, term);
     }
-    if (supplierId && supplierId !== 'all') {
+    const isAllFilter = (v: unknown) => !v || String(v).trim().toLowerCase() === 'all';
+    if (!isAllFilter(supplierId)) {
       conditions.push('p.supplier_account_id = ?');
       params.push(parseInt(String(supplierId), 10));
     }
-    if (filerStatus && filerStatus !== 'all') {
-      conditions.push('p.supplier_filer_status = ?');
-      params.push(filerStatus);
+    if (!isAllFilter(filerStatus)) {
+      conditions.push("LOWER(TRIM(COALESCE(p.supplier_filer_status, ''))) = LOWER(TRIM(?))");
+      params.push(String(filerStatus));
     }
-    if (paymentMode && paymentMode !== 'all') {
-      conditions.push('p.payment_mode = ?');
-      params.push(paymentMode);
+    if (!isAllFilter(paymentMode)) {
+      conditions.push("LOWER(TRIM(COALESCE(p.payment_mode, ''))) = LOWER(TRIM(?))");
+      params.push(String(paymentMode));
     }
     if (status && String(status).trim().toLowerCase() !== 'all') {
       const normStatus = String(status).trim().toLowerCase();
@@ -1816,19 +1817,21 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
       p.sync_status = resolvePurchaseRowSyncStatus(p, cloudSync, pendingTxIds);
     }
 
+    const postedPurchaseStatusSql =
+      "LOWER(TRIM(COALESCE(status, 'completed'))) NOT IN ('draft', 'held', 'on_hold', 'on hold', 'hold', 'cancelled', 'canceled', 'void', 'voided', 'preview')";
     const stats = db
       .prepare(`
         SELECT
           COUNT(*) as total_invoices,
-          COALESCE(SUM(CASE WHEN status = 'completed' THEN gross_total ELSE 0 END), 0) as total_gross,
-          COALESCE(SUM(CASE WHEN status = 'completed' THEN discount_amount ELSE 0 END), 0) as total_discount,
-          COALESCE(SUM(CASE WHEN status = 'completed' THEN taxable_amount ELSE 0 END), 0) as total_taxable,
-          COALESCE(SUM(CASE WHEN status = 'completed' THEN gst_amount ELSE 0 END), 0) as total_gst,
-          COALESCE(SUM(CASE WHEN status = 'completed' THEN advance_tax_amount ELSE 0 END), 0) as total_advance_tax,
-          COALESCE(SUM(CASE WHEN status = 'completed' THEN net_total ELSE 0 END), 0) as total_net_purchases,
-          COALESCE(SUM(CASE WHEN status = 'completed' THEN paid_amount ELSE 0 END), 0) as total_paid
+          COALESCE(SUM(CASE WHEN ${postedPurchaseStatusSql} THEN gross_total ELSE 0 END), 0) as total_gross,
+          COALESCE(SUM(CASE WHEN ${postedPurchaseStatusSql} THEN discount_amount ELSE 0 END), 0) as total_discount,
+          COALESCE(SUM(CASE WHEN ${postedPurchaseStatusSql} THEN taxable_amount ELSE 0 END), 0) as total_taxable,
+          COALESCE(SUM(CASE WHEN ${postedPurchaseStatusSql} THEN gst_amount ELSE 0 END), 0) as total_gst,
+          COALESCE(SUM(CASE WHEN ${postedPurchaseStatusSql} THEN advance_tax_amount ELSE 0 END), 0) as total_advance_tax,
+          COALESCE(SUM(CASE WHEN ${postedPurchaseStatusSql} THEN net_total ELSE 0 END), 0) as total_net_purchases,
+          COALESCE(SUM(CASE WHEN ${postedPurchaseStatusSql} THEN paid_amount ELSE 0 END), 0) as total_paid
         FROM purchases
-        WHERE status IN ('completed', 'cancelled')
+        WHERE LOWER(TRIM(COALESCE(status, 'completed'))) NOT IN ('draft', 'held', 'on_hold', 'on hold', 'hold', 'preview')
       `)
       .get();
 

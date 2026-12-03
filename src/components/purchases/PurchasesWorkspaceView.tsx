@@ -269,6 +269,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   });
   const [nextReturnNo, setNextReturnNo] = useState('PRN-2026-0001');
   const [loading, setLoading] = useState(false);
+  const [registerError, setRegisterError] = useState<string | null>(null);
 
   // Purchase Invoice Form State
   const [editingPurchaseId, setEditingPurchaseId] = useState<number | null>(null);
@@ -803,6 +804,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const fetchWorkspaceData = useCallback(async () => {
     try {
       setLoading(true);
+      setRegisterError(null);
 
       // Fetch next auto purchase invoice & return numbers
       const nextNumsRes = await api.getNextPurchaseNumbers(billDate).catch(() => ({
@@ -829,7 +831,12 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         api.getAccounts({ status: 'Active' }).catch(() => ({ accounts: [] })),
         api.fastSearchPurchaseSuppliers('', 60).catch(() => ({ suppliers: [] })),
         api.getAdvanceTaxSettings().catch(() => ({ settings: null, history: [] })),
-        api.getPurchases().catch(() => ({ purchases: [], data: [] })),
+        api.getPurchases({ status: 'register' }).catch((err: unknown) => {
+          setRegisterError(
+            err instanceof Error ? err.message : 'Failed to load purchase register.'
+          );
+          return { purchases: [], data: [] };
+        }),
         api.getPurchases({ status: 'held_or_draft', exportAll: true }).catch(() => ({ purchases: [], data: [] })),
         api.getPurchaseReturns().catch(() => ({ returns: [] })),
         api.getInventoryBatches().catch(() => ({ batches: [] })),
@@ -939,12 +946,23 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   }, [fetchWorkspaceData]);
 
   useEffect(() => {
+    if (subTab === 'register' || subTab === 'batch-stock' || subTab === 'purchase-return') {
+      void fetchWorkspaceData();
+    }
+  }, [subTab, fetchWorkspaceData]);
+
+  useEffect(() => {
     const handleSyncDone = () => {
-      fetchHeldPurchases();
+      void fetchWorkspaceData();
+      void fetchHeldPurchases();
     };
     window.addEventListener('ams-sync-completed', handleSyncDone);
-    return () => window.removeEventListener('ams-sync-completed', handleSyncDone);
-  }, [fetchHeldPurchases]);
+    window.addEventListener('ams-data-synchronized', handleSyncDone);
+    return () => {
+      window.removeEventListener('ams-sync-completed', handleSyncDone);
+      window.removeEventListener('ams-data-synchronized', handleSyncDone);
+    };
+  }, [fetchWorkspaceData, fetchHeldPurchases]);
 
   // Automatically update next read-only Purchase Invoice Number when billDate changes ONLY for unsaved new purchases
   useEffect(() => {
@@ -9359,6 +9377,16 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                disabled={loading}
+                onClick={() => void fetchWorkspaceData()}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer border border-slate-700"
+                title="Refresh Purchase Register"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+              <button
+                type="button"
                 disabled={exportingExcel || purchases.length === 0}
                 onClick={handleExportAllPurchasesToExcel}
                 className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm"
@@ -9391,6 +9419,23 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
             </div>
           </div>
 
+          {registerError && (
+            <div className="mx-6 mt-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{registerError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void fetchWorkspaceData()}
+                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Retry
+              </button>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -9411,7 +9456,13 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {purchases.length === 0 ? (
+                {loading && purchases.length === 0 ? (
+                  <tr>
+                    <td colSpan={13} className="py-10 text-center text-slate-400">
+                      Loading Purchase Register...
+                    </td>
+                  </tr>
+                ) : purchases.length === 0 ? (
                   <tr>
                     <td colSpan={13} className="py-10 text-center text-slate-500">
                       No purchase invoices recorded yet.
