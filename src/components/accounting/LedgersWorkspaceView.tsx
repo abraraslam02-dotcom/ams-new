@@ -1144,7 +1144,7 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
         )}
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+          <table className="w-full text-left border-collapse text-xs ams-ledger-no-repeat">
             <thead>
               <tr className="bg-slate-900 text-white text-[11px] uppercase">
                 <th className="px-3 py-2 w-28">Date</th>

@@ -1,0 +1,233 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Public display profile for an authenticated store operator (PII isolated in private subcollection).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "storeName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII subcollection document containing operator email and role metadata.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "pattern": "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
+        },
+        "roleLabel": { "type": "string", "enum": ["super_admin", "operator"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "roleLabel", "createdAt", "updatedAt"]
+    },
+    "StoreWorkspace": {
+      "title": "StoreWorkspace",
+      "description": "Cloud workspace root owned by the verified Abrar Medical Store Google operator.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^store_[a-zA-Z0-9_-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "storeName", "ownerUid", "status", "createdAt", "updatedAt"]
+    },
+    "SyncLock": {
+      "title": "SyncLock",
+      "description": "Distributed manual sync mutex preventing concurrent cloud overwrites across workstations.",
+      "type": "object",
+      "properties": {
+        "lockId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "storeId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^store_[a-zA-Z0-9_-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "deviceId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "operation": { "type": "string", "enum": ["upload", "restore", "two_way_sync"] },
+        "lockedBy": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "status": { "type": "string", "enum": ["active", "released"] },
+        "acquiredAtMs": { "type": "integer" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "lockId",
+        "storeId",
+        "ownerUid",
+        "deviceId",
+        "operation",
+        "lockedBy",
+        "status",
+        "acquiredAtMs",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncCheckpointNote": {
+      "title": "SyncCheckpointNote",
+      "description": "Operator checkpoint note recorded alongside manual cloud synchronizations.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^store_[a-zA-Z0-9_-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "note": { "type": "string", "minLength": 0, "maxLength": 600 },
+        "recordCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "ownerUid", "title", "note", "recordCount", "status", "createdAt", "updatedAt"]
+    },
+    "BusinessSyncBatch": {
+      "title": "BusinessSyncBatch",
+      "description": "Checksum-verified JSON batch of local SQLite records uploaded manually to Firestore.",
+      "type": "object",
+      "properties": {
+        "batchId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "syncSessionId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "storeId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^store_[a-zA-Z0-9_-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tableName": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "batchIndex": { "type": "integer" },
+        "totalBatches": { "type": "integer" },
+        "recordCount": { "type": "integer" },
+        "recordsPayload": { "type": "string", "minLength": 2, "maxLength": 800000 },
+        "checksum": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "batchId",
+        "syncSessionId",
+        "storeId",
+        "ownerUid",
+        "tableName",
+        "batchIndex",
+        "totalBatches",
+        "recordCount",
+        "recordsPayload",
+        "checksum",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudDatabaseBackup": {
+      "title": "CloudDatabaseBackup",
+      "description": "Metadata header for a manually uploaded full verified SQLite .db backup archive.",
+      "type": "object",
+      "properties": {
+        "cloudBackupId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "storeId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^store_[a-zA-Z0-9_-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "filename": { "type": "string", "minLength": 3, "maxLength": 180 },
+        "fileSizeBytes": { "type": "integer" },
+        "sha256": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "totalChunks": { "type": "integer" },
+        "tablesCount": { "type": "integer" },
+        "itemsCount": { "type": "integer" },
+        "accountsCount": { "type": "integer" },
+        "salesCount": { "type": "integer" },
+        "purchasesCount": { "type": "integer" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 150 },
+        "status": { "type": "string", "enum": ["active", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "cloudBackupId",
+        "storeId",
+        "ownerUid",
+        "filename",
+        "fileSizeBytes",
+        "sha256",
+        "totalChunks",
+        "tablesCount",
+        "itemsCount",
+        "accountsCount",
+        "salesCount",
+        "purchasesCount",
+        "createdBy",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudDatabaseBackupChunk": {
+      "title": "CloudDatabaseBackupChunk",
+      "description": "Base64 chunk belonging to a manually uploaded verified SQLite .db backup archive.",
+      "type": "object",
+      "properties": {
+        "chunkId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "cloudBackupId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "storeId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^store_[a-zA-Z0-9_-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "chunkIndex": { "type": "integer" },
+        "totalChunks": { "type": "integer" },
+        "dataBase64": { "type": "string", "minLength": 1, "maxLength": 600000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "chunkId",
+        "cloudBackupId",
+        "storeId",
+        "ownerUid",
+        "chunkIndex",
+        "totalChunks",
+        "dataBase64",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public display profile for verified store operator."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII document (info) for operator email and role."
+    },
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/StoreWorkspace" },
+      "description": "Store cloud workspace root document."
+    },
+    "/stores/{storeId}/syncLocks/{lockId}": {
+      "schema": { "$ref": "#/entities/SyncLock" },
+      "description": "Active distributed sync mutex lock document."
+    },
+    "/stores/{storeId}/syncNotes/{noteId}": {
+      "schema": { "$ref": "#/entities/SyncCheckpointNote" },
+      "description": "Manual sync audit notes under a store workspace."
+    },
+    "/stores/{storeId}/syncBatches/{batchId}": {
+      "schema": { "$ref": "#/entities/BusinessSyncBatch" },
+      "description": "Manual two-way business data batches under a store workspace."
+    },
+    "/stores/{storeId}/cloudBackups/{cloudBackupId}": {
+      "schema": { "$ref": "#/entities/CloudDatabaseBackup" },
+      "description": "Metadata for manually uploaded verified full SQLite .db backups."
+    },
+    "/stores/{storeId}/cloudBackups/{cloudBackupId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CloudDatabaseBackupChunk" },
+      "description": "Verified base64 .db chunks belonging to a CloudDatabaseBackup."
+    }
+  }
+}

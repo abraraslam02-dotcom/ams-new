@@ -7,6 +7,8 @@ export type LocalBackupStatus = 'Successful' | 'Failed' | 'Not Run';
 export type CloudSyncStatus = 'Successful' | 'Pending' | 'Failed' | 'Not Run';
 export type DDriveBackupStatus = 'Successful' | 'Failed' | 'Pending Save' | 'Not Run';
 
+export type RestoreStatus = 'Successful' | 'Failed' | 'Not Run';
+
 export interface PersistedOperatingModeState {
   mode: SystemOperatingMode;
   switchedAt: string | null;
@@ -18,6 +20,10 @@ export interface PersistedOperatingModeState {
   lastBackupSizeBytes: number;
   lastBackupSha256: string | null;
   lastBackupError: string | null;
+  lastRestoreAt: string | null;
+  lastRestoreFilename: string | null;
+  lastRestoreStatus: RestoreStatus;
+  lastRestoreMessage: string | null;
   dDriveBackupStatus: DDriveBackupStatus;
   dDriveBackupPath: string | null;
   dDriveBackupError: string | null;
@@ -44,15 +50,19 @@ const DEFAULT_STATE: PersistedOperatingModeState = {
   lastBackupSizeBytes: 0,
   lastBackupSha256: null,
   lastBackupError: null,
+  lastRestoreAt: null,
+  lastRestoreFilename: null,
+  lastRestoreStatus: 'Not Run',
+  lastRestoreMessage: null,
   dDriveBackupStatus: 'Not Run',
   dDriveBackupPath: null,
   dDriveBackupError: null,
-  dDriveConfiguredFolder: 'D:\\AbrarMedicalStore\\Backups',
+  dDriveConfiguredFolder: 'D:\\AbrarMedical\\Backups',
   cloudSyncStatus: 'Not Run',
   lastSuccessfulCloudSyncAt: null,
   lastCloudSyncError: null,
   pendingLocalChangesCount: 0,
-  manualControlOnly: false,
+  manualControlOnly: true,
   quotaExhausted: false,
   quotaCooldownUntilMs: 0,
   lastSyncedCloudSha256: null,
@@ -79,13 +89,19 @@ function readStateFromDisk(): PersistedOperatingModeState {
           rawSyncErr.includes('NotFound'))
           ? null
           : rawSyncErr;
+      const rawFolder = String(parsed.dDriveConfiguredFolder || '').trim();
+      const cleanFolder =
+        !rawFolder ||
+        rawFolder === 'D:\\AbrarMedicalStore\\Backups' ||
+        rawFolder === 'D:\\Abrar Medical Store Backups'
+          ? 'D:\\AbrarMedical\\Backups'
+          : rawFolder;
       return {
         ...DEFAULT_STATE,
         ...parsed,
         mode,
         lastCloudSyncError: cleanSyncErr,
-        dDriveConfiguredFolder:
-          String(parsed.dDriveConfiguredFolder || '').trim() || 'D:\\AbrarMedicalStore\\Backups',
+        dDriveConfiguredFolder: cleanFolder,
         pendingLocalChangesCount: Math.max(0, Number(parsed.pendingLocalChangesCount || 0)),
         quotaExhausted,
         quotaCooldownUntilMs: quotaExhausted ? quotaCooldownUntilMs : 0,

@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../services/api';
-import { offlineStorage } from '../../services/offlineStorage';
 import { PageOrientationOption, PaperSizeOption } from '../../utils/printEngine';
 import {
   normalizeWhatsAppNumber,
@@ -112,24 +111,13 @@ export const WhatsAppSendButton: React.FC<WhatsAppSendButtonProps> = ({
     const accountId = Number(payload.customerAccountId || 0);
     if (accountId > 0) {
       try {
-        const localAccounts = await offlineStorage.getAll<any>('accounts');
-        const matched = localAccounts.find((a) => Number(a?.id) === accountId);
+        const res = await api.getAccounts();
+        const list = Array.isArray(res?.accounts) ? res.accounts : [];
+        const matched = list.find((a: any) => Number(a?.id) === accountId);
         const foundPhone = extractAccountPhone(matched);
         if (foundPhone) return foundPhone;
       } catch {
-        // ignore offlineStorage read error
-      }
-
-      if (typeof navigator !== 'undefined' && navigator.onLine) {
-        try {
-          const res = await api.getAccounts();
-          const list = Array.isArray(res?.accounts) ? res.accounts : [];
-          const matched = list.find((a: any) => Number(a?.id) === accountId);
-          const foundPhone = extractAccountPhone(matched);
-          if (foundPhone) return foundPhone;
-        } catch {
-          // ignore network error in offline mode
-        }
+        // ignore local server lookup error
       }
     }
 

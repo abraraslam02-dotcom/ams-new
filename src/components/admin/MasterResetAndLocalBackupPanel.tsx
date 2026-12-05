@@ -17,9 +17,9 @@ import {
   Server,
   RotateCcw,
 } from 'lucide-react';
-import { offlineStorage } from '../../services/offlineStorage';
-import { offlineSyncManager } from '../../services/offlineSyncManager';
-import { formatAppDateTime, getPakistanDateISO } from '../../utils/formatters';
+import { api } from '../../services/api';
+import { OperatingModeStatus } from '../../types/system';
+import { formatAppDateTime } from '../../utils/formatters';
 
 export const MasterResetAndLocalBackupPanel: React.FC<{
   initialSection?: 'backup-restore' | 'master-reset' | 'protected-logs';
@@ -33,13 +33,14 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
   );
 
   // Local Backup Settings & History
-  const [backupFolder, setBackupFolder] = useState('D:\\AbrarMedicalStore\\Backups');
+  const [backupFolder, setBackupFolder] = useState('D:\\AbrarMedical\\Backups');
   const [autoDaily, setAutoDaily] = useState(false);
   const [autoWeekly, setAutoWeekly] = useState(false);
   const [keepDailyCount, setKeepDailyCount] = useState(7);
   const [keepWeeklyCount, setKeepWeeklyCount] = useState(4);
   const [superAdminEmail, setSuperAdminEmail] = useState('abrar.aslam02@gmail.com');
   const [backupsList, setBackupsList] = useState<Array<Record<string, any>>>([]);
+  const [opModeStatus, setOpModeStatus] = useState<OperatingModeStatus | null>(null);
   const [creatingBackup, setCreatingBackup] = useState(false);
 
   // Restore from Local Hard Drive state (No email OTP required — Super Admin direct verified restore)
@@ -92,20 +93,26 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
   const loadBackupSettingsAndLogs = useCallback(async () => {
     try {
       const authHeaders = getAuthHeaders(false);
-      const [bRes, rPrev, lRes] = await Promise.all([
+      const [bRes, rPrev, lRes, opRes] = await Promise.all([
         fetch('/api/enhancements/local-backup/settings', { headers: authHeaders }).then((r) => r.json()),
         fetch('/api/enhancements/master-reset/preview', { headers: authHeaders }).then((r) => r.json()),
         fetch('/api/enhancements/protected-audit-logs', { headers: authHeaders }).then((r) => r.json()),
+        api.getOperatingModeStatus().catch(() => null),
       ]);
+      if (opRes?.data) {
+        setOpModeStatus(opRes.data);
+      }
       if (bRes.success) {
         const rawDir = String(bRes.settings?.local_backup_folder || '').trim();
         setBackupFolder(
-          !rawDir || rawDir === 'D:\\Abrar Medical Store Backups'
-            ? 'D:\\AbrarMedicalStore\\Backups'
+          !rawDir ||
+            rawDir === 'D:\\Abrar Medical Store Backups' ||
+            rawDir === 'D:\\AbrarMedicalStore\\Backups'
+            ? 'D:\\AbrarMedical\\Backups'
             : rawDir
         );
-        setAutoDaily(false);
-        setAutoWeekly(false);
+        setAutoDaily(Boolean(bRes.settings?.auto_daily_backup));
+        setAutoWeekly(Boolean(bRes.settings?.auto_weekly_backup));
         setKeepDailyCount(Number(bRes.settings?.keep_daily_backups || 7));
         setKeepWeeklyCount(Number(bRes.settings?.keep_weekly_backups || 4));
         setSuperAdminEmail(bRes.settings?.super_admin_email || 'abrar.aslam02@gmail.com');
@@ -151,120 +158,81 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     }
   };
 
-  // Part 13 & 14: CREATE LOCAL BACKUP (Saves verified .db to D:\AbrarMedicalStore\Backups)
+  // CREATE LOCAL BACKUP (Always calls local SQLite server directly — works 100% offline without internet)
   const handleCreateLocalBackup = async () => {
     setCreatingBackup(true);
     setBanner(null);
     try {
-      let createdOnlineDb = false;
-      if (typeof navigator === 'undefined' || navigator.onLine) {
+      const res = await fetch('/api/enhancements/local-backup/create', {
+        method: 'POST',
+        headers: getAuthHeaders(true),
+        body: JSON.stringify({
+          backup_type: 'manual_local',
+          local_target_folder: backupFolder,
+          custom_folder: backupFolder,
+          notes: `Manual Local Backup to ${backupFolder}`,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to create verified SQLite backup on local server.');
+      }
+
+      const backupMeta = data.backup;
+      if (backupMeta.writtenDirectlyToDDrive) {
+        setBanner({
+          type: 'success',
+          message: `Verified D Drive Backup created at "${backupMeta.dDriveExactFilePath}" (${(
+            Number(backupMeta.file_size_bytes || 0) / 1024
+          ).toFixed(1)} KB) — SQLite Integrity Check: PASSED.`,
+        });
+        await loadBackupSettingsAndLogs();
+        return;
+      }
+
+      const downloadUrl = `/api/enhancements/local-backup/download/${backupMeta.id}`;
+      const binRes = await fetch(downloadUrl, { headers: getAuthHeaders(false) });
+      const blob = await binRes.blob();
+
+      let savedViaPicker = false;
+      if (typeof (window as any).showSaveFilePicker === 'function') {
         try {
-          const res = await fetch('/api/enhancements/local-backup/create', {
-            method: 'POST',
-            headers: getAuthHeaders(true),
-            body: JSON.stringify({
-              backup_type: 'manual_local',
-              custom_folder: backupFolder,
-              notes: `Manual Local Backup to ${backupFolder}`,
-            }),
+          const handle = await (window as any).showSaveFilePicker({
+            suggestedName: backupMeta.file_name,
+            types: [
+              {
+                description: 'SQLite Database Backup (.db)',
+                accept: { 'application/octet-stream': ['.db', '.sqlite'] },
+              },
+            ],
           });
-          const data = await res.json();
-          if (res.ok && data.success) {
-            const backupMeta = data.backup;
-            if (backupMeta.writtenDirectlyToDDrive) {
-              setBanner({
-                type: 'success',
-                message: `Verified D Drive Backup created at "${backupMeta.dDriveExactFilePath}" (${(
-                  Number(backupMeta.file_size_bytes || 0) / 1024
-                ).toFixed(1)} KB) — Integrity Check: PASSED.`,
-              });
-              createdOnlineDb = true;
-              await loadBackupSettingsAndLogs();
-              return;
-            }
-
-            const downloadUrl = `/api/enhancements/local-backup/download/${backupMeta.id}`;
-            const binRes = await fetch(downloadUrl, { headers: getAuthHeaders(false) });
-            const blob = await binRes.blob();
-
-            let savedViaPicker = false;
-            if (typeof (window as any).showSaveFilePicker === 'function') {
-              try {
-                const handle = await (window as any).showSaveFilePicker({
-                  suggestedName: backupMeta.file_name,
-                  types: [
-                    {
-                      description: 'SQLite Database Backup (.db)',
-                      accept: { 'application/octet-stream': ['.db', '.sqlite'] },
-                    },
-                  ],
-                });
-                const writable = await handle.createWritable();
-                await writable.write(blob);
-                await writable.close();
-                savedViaPicker = true;
-              } catch {
-                // fall back to standard download
-              }
-            }
-
-            if (!savedViaPicker) {
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = backupMeta.file_name;
-              document.body.appendChild(a);
-              a.click();
-              document.body.removeChild(a);
-              URL.revokeObjectURL(url);
-            }
-
-            setBanner({
-              type: 'success',
-              message: `Verified Local Backup created: "${backupMeta.file_name}" (${(
-                Number(backupMeta.file_size_bytes || 0) / 1024
-              ).toFixed(1)} KB) — Integrity Check: PASSED.`,
-            });
-            createdOnlineDb = true;
-            await loadBackupSettingsAndLogs();
-          }
+          const writable = await handle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+          savedViaPicker = true;
         } catch {
-          // Offline fallback below
+          // fall back to standard download
         }
       }
 
-      if (!createdOnlineDb) {
-        // Offline Local Backup: export complete IndexedDB snapshot to laptop hard drive
-        const snapshot = await offlineStorage.exportFullDatabaseSnapshot();
-        const dateStr = getPakistanDateISO();
-        const fileName = `Abrar_Offline_Backup_${dateStr}_${Date.now().toString().slice(-4)}.ams.json`;
-        const jsonText = JSON.stringify(snapshot, null, 2);
-        const blob = new Blob([jsonText], { type: 'application/json' });
-
-        await offlineStorage.put('local_backups', {
-          id: Date.now(),
-          file_name: fileName,
-          file_size_bytes: blob.size,
-          created_at: new Date().toISOString(),
-          offline_snapshot: true,
-        });
-
+      if (!savedViaPicker) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = fileName;
+        a.download = backupMeta.file_name;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
-
-        setBanner({
-          type: 'success',
-          message: `Verified Offline Local Backup created on laptop: "${fileName}" (${(
-            blob.size / 1024
-          ).toFixed(1)} KB) — All local IndexedDB stores backed up safely.`,
-        });
       }
+
+      setBanner({
+        type: 'success',
+        message: `Verified Local Backup created: "${backupMeta.file_name}" (${(
+          Number(backupMeta.file_size_bytes || 0) / 1024
+        ).toFixed(1)} KB) — Integrity Check: PASSED.`,
+      });
+      await loadBackupSettingsAndLogs();
     } catch (err: unknown) {
       setBanner({
         type: 'error',
@@ -286,7 +254,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     return btoa(binary);
   };
 
-  // Part 15: Upload & Verify Local .db or .ams.json Backup File (Supports Corrupted .db Auto-Repair & Optional -wal)
+  // Verify uploaded SQLite .db Backup File (Strictly rejects corrupt files; never alters active DB until confirmed)
   const handleVerifyLocalBackupFile = async (file: File, walFileOverride?: File | null) => {
     const activeWal = walFileOverride !== undefined ? walFileOverride : selectedWalFile;
     setSelectedFile(file);
@@ -294,32 +262,6 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     setStagedBackup(null);
     setBanner(null);
     try {
-      // Check if it's an offline .ams.json snapshot or JSON backup
-      if (file.name.toLowerCase().endsWith('.json')) {
-        const text = await file.text();
-        const parsed = JSON.parse(text);
-        if (!parsed || parsed.format !== 'AMS_LOCAL_SNAPSHOT_V1' || typeof parsed.stores !== 'object') {
-          throw new Error('Invalid offline backup format. Expected AMS_LOCAL_SNAPSHOT_V1.');
-        }
-        const storeKeys = Object.keys(parsed.stores);
-        setStagedBackup({
-          isOfflineSnapshot: true,
-          snapshotData: parsed,
-          staged_file_name: file.name,
-          table_count: storeKeys.length,
-          row_counts: {
-            items: parsed.recordCounts?.items ?? parsed.stores.items?.length ?? 0,
-            accounts: parsed.recordCounts?.accounts ?? parsed.stores.accounts?.length ?? 0,
-            sales: parsed.recordCounts?.sales ?? parsed.stores.sales?.length ?? 0,
-          },
-        });
-        setBanner({
-          type: 'success',
-          message: `Offline Backup file "${file.name}" verified! (${storeKeys.length} local stores). Type "RESTORE DATA" below to restore offline.`,
-        });
-        return;
-      }
-
       const base64Data = await fileToBase64(file);
       const walBase64 = activeWal ? await fileToBase64(activeWal) : undefined;
 
@@ -351,9 +293,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
       setRestoreConfirmationText('');
       setBanner({
         type: 'success',
-        message: data.repaired_from_corruption
-          ? `Backup "${file.name}" was automatically repaired & verified (${data.repair_method || 'SQLite Salvage'})! Recovered ${data.verification.row_counts?.items ?? 0} Items, ${data.verification.row_counts?.sales ?? 0} Sales, ${data.verification.row_counts?.purchases ?? 0} Purchases, ${data.verification.row_counts?.accounts ?? 0} Accounts. Review counts below and type "RESTORE DATA" to restore.`
-          : `Backup file "${file.name}" verified! SQLite Integrity: OK (${data.verification.table_count} tables). Type "RESTORE DATA" below to restore directly.`,
+        message: `Backup file "${file.name}" verified! SQLite Integrity: OK (${data.verification.table_count} tables). Type "RESTORE DATA" below to create a safety backup and restore.`,
       });
     } catch (err: unknown) {
       setBanner({
@@ -390,18 +330,6 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     }
     setExecutingRestore(true);
     try {
-      if (stagedBackup.isOfflineSnapshot && stagedBackup.snapshotData) {
-        const res = await offlineStorage.importFullDatabaseSnapshot(stagedBackup.snapshotData);
-        setBanner({
-          type: 'success',
-          message: `Local database successfully restored offline (${res.restoredStores} stores, ${res.totalRecords} records)!`,
-        });
-        setStagedBackup(null);
-        setRestoreConfirmationText('');
-        onDataChanged?.();
-        return;
-      }
-
       const res = await fetch('/api/enhancements/local-backup/execute-restore', {
         method: 'POST',
         headers: getAuthHeaders(true),
@@ -413,10 +341,6 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Restore failed');
-      if (data.dbResetEpoch) {
-        await offlineStorage.purgeBusinessDataForReset(String(data.dbResetEpoch));
-      }
-      await offlineSyncManager.refreshPendingCount().catch(() => {});
       setBanner({
         type: 'success',
         message: data.message || 'Database successfully restored from local backup!',
@@ -474,10 +398,6 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.error || 'Master Reset failed');
-      if (data.dbResetEpoch) {
-        await offlineStorage.purgeBusinessDataForReset(String(data.dbResetEpoch));
-      }
-      await offlineSyncManager.refreshPendingCount().catch(() => {});
       setBanner({
         type: 'success',
         message: `${data.message} Pre-reset backup saved as: ${data.pre_reset_backup?.file_name || 'Verified .db'}`,
@@ -580,7 +500,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                   Create Local Hard Drive Backup (.db)
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Generates a complete, verified SQLite database file (<code className="font-mono text-emerald-700">Abrar_Backup_YYYY-MM-DD_001.db</code>) and saves it to your local computer hard drive.
+                  Generates a complete, verified SQLite database file (<code className="font-mono text-emerald-700">AMS_Backup_YYYY-MM-DD_HH-MM-SS.db</code>) directly in <code className="font-mono">D:\AbrarMedical\Backups</code>. Old backups are never deleted automatically.
                 </p>
               </div>
             </div>
@@ -614,7 +534,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                     checked={autoDaily}
                     onChange={(e) => setAutoDaily(e.target.checked)}
                   />
-                  Automatic Daily Backup (Keep {keepDailyCount})
+                  Automatic Daily Backup (All Backups Kept)
                 </label>
                 <label className="flex items-center gap-2 font-semibold text-slate-700">
                   <input
@@ -622,7 +542,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                     checked={autoWeekly}
                     onChange={(e) => setAutoWeekly(e.target.checked)}
                   />
-                  Automatic Weekly Backup (Keep {keepWeeklyCount})
+                  Automatic Weekly Backup (No Auto-Delete)
                 </label>
               </div>
 
@@ -690,14 +610,43 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                 RESTORE DATABASE FROM .DB FILE
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Browse any <code className="font-mono">.db</code>, <code className="font-mono">.sqlite</code>, <code className="font-mono">.db.gz</code>, or <code className="font-mono">.ams.json</code> backup file from your computer—corrupted SQLite files are automatically repaired &amp; verified before restoring.
+                Browse any <code className="font-mono">.db</code>, <code className="font-mono">.sqlite</code>, or <code className="font-mono">.db.gz</code> backup file from your computer. Files are strictly verified for SQLite integrity and core tables before taking a safety backup and restoring.
               </p>
             </div>
+
+            {opModeStatus && (opModeStatus.lastRestoreAt || opModeStatus.lastRestoreStatus !== 'Not Run') && (
+              <div
+                className={`p-3 rounded-xl border text-xs space-y-1 ${
+                  opModeStatus.lastRestoreStatus === 'Successful'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : opModeStatus.lastRestoreStatus === 'Failed'
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <div className="flex items-center justify-between font-bold">
+                  <span>Last Local Restore Status: {opModeStatus.lastRestoreStatus}</span>
+                  {opModeStatus.lastRestoreAt && (
+                    <span className="font-mono text-[10px]">
+                      {formatAppDateTime(opModeStatus.lastRestoreAt)}
+                    </span>
+                  )}
+                </div>
+                {opModeStatus.lastRestoreFilename && (
+                  <div className="font-mono text-[11px]">
+                    File: {opModeStatus.lastRestoreFilename}
+                  </div>
+                )}
+                {opModeStatus.lastRestoreMessage && (
+                  <div className="text-[11px]">{opModeStatus.lastRestoreMessage}</div>
+                )}
+              </div>
+            )}
 
             <div className="border-2 border-dashed border-slate-300 rounded-2xl p-4 text-center space-y-2.5 bg-slate-50/60">
               <input
                 type="file"
-                accept=".db,.sqlite,.sqlite3,.gz,.bak,.json"
+                accept=".db,.sqlite,.sqlite3,.gz,.bak"
                 id="local-backup-file-input"
                 className="hidden"
                 onChange={(e) => {
@@ -712,13 +661,13 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
               >
                 <FolderOpen className="w-4 h-4 text-sky-400" />
                 {verifyingUpload
-                  ? 'Verifying & Repairing .db File...'
-                  : 'RESTORE FROM .DB FILE (Browse .db / .sqlite / .ams.json)'}
+                  ? 'Verifying SQLite Backup Integrity...'
+                  : 'RESTORE FROM .DB FILE (Browse .db / .sqlite)'}
               </label>
               <div className="text-[11px] text-slate-500">
                 {selectedFile
                   ? `Selected: ${selectedFile.name} (${(selectedFile.size / 1024).toFixed(1)} KB)`
-                  : 'Select your Abrar_Backup (.db) or ams_medical.db file from your computer'}
+                  : 'Select your AMS_Backup (.db) or ams.db file from D:\\AbrarMedical\\Backups'}
               </div>
 
               {/* Optional companion -wal file attachment for WAL-mode SQLite backups */}
@@ -767,13 +716,8 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-extrabold text-sky-950 flex items-center gap-1.5">
                       <FileCheck2 className="w-4 h-4 text-emerald-600" />
-                      Backup Ready: {stagedBackup.staged_file_name} ({stagedBackup.table_count} Tables/Stores)
+                      Backup Ready: {stagedBackup.staged_file_name} ({stagedBackup.table_count} Tables)
                     </span>
-                    {stagedBackup.repaired_from_corruption && (
-                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-extrabold uppercase">
-                        Auto-Repaired from Corrupted File
-                      </span>
-                    )}
                   </div>
                   {stagedBackup.row_counts && Object.keys(stagedBackup.row_counts).length > 0 && (
                     <div className="text-[11px] font-mono text-sky-900 bg-white/80 rounded-lg px-2.5 py-1.5 border border-sky-200 flex flex-wrap gap-x-3 gap-y-1">
@@ -797,11 +741,6 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                       {stagedBackup.latestTimestamps.latestVoucherAt && (
                         <span>Latest Voucher: {stagedBackup.latestTimestamps.latestVoucherAt}</span>
                       )}
-                    </div>
-                  )}
-                  {Array.isArray(stagedBackup.salvage_warnings) && stagedBackup.salvage_warnings.length > 0 && (
-                    <div className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                      {stagedBackup.salvage_warnings.join(' | ')}
                     </div>
                   )}
                 </div>
@@ -851,7 +790,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                 Master Reset — Two Reset Modes with Automatic Pre-Reset Verified Backup
               </h3>
               <p className="text-xs text-slate-600">
-                Before any Master Reset runs, the system automatically creates and verifies a local SQLite backup (<code className="font-mono">Abrar_Backup_YYYY-MM-DD_NNN.db</code>). Reset cannot proceed unless the backup succeeds.
+                Before any Master Reset runs, the system automatically creates and verifies a local SQLite backup (<code className="font-mono">AMS_Backup_YYYY-MM-DD_HH-MM-SS.db</code>). Reset cannot proceed unless the backup succeeds.
               </p>
             </div>
           </div>

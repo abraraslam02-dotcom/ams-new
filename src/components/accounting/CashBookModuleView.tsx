@@ -31,7 +31,6 @@ import {
   Phone,
 } from 'lucide-react';
 import { api } from '../../services/api';
-import { offlineStorage } from '../../services/offlineStorage';
 import { useAuth } from '../../context/AuthContext';
 import {
   CashBookTransactionType,
@@ -905,14 +904,14 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
       const headId = Number(v?.head_account_id || 0);
       if (headId > 0) {
         try {
-          const localAccounts = await offlineStorage.getAll<any>('accounts');
-          const matched = localAccounts.find((a) => Number(a?.id) === headId);
+          const accRes = await api.getAccountDetails(headId);
+          const matched = accRes?.account || accRes;
           const phone = String(
             matched?.phone || matched?.mobile || matched?.whatsapp_number || ''
           ).trim();
           if (phone) return phone;
         } catch {
-          // ignore IndexedDB lookup failure
+          // ignore account lookup failure
         }
       }
       return syncPhone;

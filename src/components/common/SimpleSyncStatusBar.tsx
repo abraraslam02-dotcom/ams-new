@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, Wifi, WifiOff, Clock, CheckCircle2, AlertTriangle, HardDrive } from 'lucide-react';
-import { offlineSyncManager, SyncState } from '../../services/offlineSyncManager';
-import { normalizeRecordSyncStatus } from '../../services/offlineStorage';
+import {
+  offlineSyncManager,
+  SyncState,
+  normalizeRecordSyncStatus,
+} from '../../services/offlineSyncManager';
 import { formatAppDateTime } from '../../utils/formatters';
 import { useAuth } from '../../context/AuthContext';
 

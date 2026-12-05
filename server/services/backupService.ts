@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import zlib from 'zlib';
 import Database from 'better-sqlite3';
 import { config, isTemporaryStoragePath, validatePermanentStorageLocation } from '../config.ts';
-import { getPakistanDateISO, getPakistanFilenameStamp } from '../utils/pakistanTime.ts';
+import { getPakistanDateParts } from '../utils/pakistanTime.ts';
 import {
   getDatabase,
   closeDatabaseConnection,
@@ -79,7 +79,7 @@ export interface DDriveFolderCheckResult {
 }
 
 /**
- * Returns the configured Windows D-Drive backup folder (defaults to D:\AbrarMedicalStore\Backups).
+ * Returns the configured Windows D-Drive backup folder (defaults to D:\AbrarMedical\Backups).
  */
 export function getConfiguredDDriveBackupFolder(): string {
   try {
@@ -98,7 +98,8 @@ export function getConfiguredDDriveBackupFolder(): string {
         clean &&
         clean !== 'data/backups' &&
         clean !== './data/backups' &&
-        clean !== 'D:\\Abrar Medical Store Backups'
+        clean !== 'D:\\Abrar Medical Store Backups' &&
+        clean !== 'D:\\AbrarMedicalStore\\Backups'
       ) {
         return clean;
       }
@@ -106,7 +107,7 @@ export function getConfiguredDDriveBackupFolder(): string {
   } catch {
     // ignore
   }
-  return config.windowsPrimaryBackupDir || 'D:\\AbrarMedicalStore\\Backups';
+  return config.windowsPrimaryBackupDir || 'D:\\AbrarMedical\\Backups';
 }
 
 /**
@@ -114,7 +115,7 @@ export function getConfiguredDDriveBackupFolder(): string {
  * Never pretends a Windows D:\ drive exists on a Linux/Cloud Run host unless mounted (e.g. /mnt/d).
  */
 export function checkDDriveBackupFolderStatus(customFolder?: string): DDriveFolderCheckResult {
-  const configuredFolder = String(customFolder || getConfiguredDDriveBackupFolder()).trim() || 'D:\\AbrarMedicalStore\\Backups';
+  const configuredFolder = String(customFolder || getConfiguredDDriveBackupFolder()).trim() || 'D:\\AbrarMedical\\Backups';
   const isWin = process.platform === 'win32';
   const winDriveMatch = configuredFolder.match(/^([a-zA-Z]):[\\/]/);
 
@@ -289,10 +290,24 @@ export function getBackupDirectory(): string {
 }
 
 /**
- * Formats current timestamp for backup filenames: YYYY-MM-DD_HH-mm-ss
+ * Formats current timestamp for backup filenames: YYYY-MM-DD_HH-MM-SS (Pakistan time)
  */
 function formatBackupTimestamp(date = new Date()): string {
-  return getPakistanFilenameStamp(date);
+  const p = getPakistanDateParts(date);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}_${pad2(p.hour)}-${pad2(p.minute)}-${pad2(p.second)}`;
+}
+
+function resolveUniqueBackupFilename(backupDir: string, suffix = ''): string {
+  const stamp = formatBackupTimestamp(new Date());
+  const base = suffix ? `AMS_Backup_${stamp}_${suffix}` : `AMS_Backup_${stamp}`;
+  let candidate = `${base}.db`;
+  let counter = 2;
+  while (fs.existsSync(path.join(backupDir, candidate))) {
+    candidate = `${base}_${counter}.db`;
+    counter++;
+  }
+  return candidate;
 }
 
 /**
@@ -361,7 +376,7 @@ export function verifyBackupFile(filePath: string): BackupVerificationResult {
       .all() as Array<{ name: string }>;
 
     const tableSet = new Set(tables.map((t) => t.name));
-    const requiredTables = ['items', 'accounts', 'sales', 'purchases', 'inventory', 'users'];
+    const requiredTables = ['company_settings', 'items', 'accounts', 'sales', 'purchases', 'inventory', 'users'];
     const missingRequired = requiredTables.filter((t) => !tableSet.has(t));
 
     const safeCount = (tableName: string): number => {
@@ -484,8 +499,8 @@ export function createDatabaseBackup(options: {
 }): BackupRecord {
   const db = getDatabase();
   const backupDir = getBackupDirectory();
-  const timestamp = formatBackupTimestamp(new Date());
-  const filename = `AMS_Backup_${timestamp}_${options.backupType}.db`;
+  const suffix = options.backupType === 'pre_restore_safety' ? 'pre_restore_safety' : '';
+  const filename = resolveUniqueBackupFilename(backupDir, suffix);
   const targetPath = path.join(backupDir, filename);
 
   // 1. Flush WAL to main database file so copy is 100% consistent
@@ -671,13 +686,19 @@ export function restoreDatabaseFromBackup(options: {
     throw new Error('Backup ID or filename is required for restoration.');
   }
 
-  // Step 1: Verify candidate backup integrity BEFORE making any changes
+  // Step 1: Strictly verify candidate backup integrity & core tables BEFORE making any changes
   const verification = verifyBackupFile(targetFilePath);
   if (!verification.valid) {
-    throw new Error(
+    const failMsg =
       verification.error ||
-        `Backup file "${targetFilename}" failed SQLite integrity verification (${verification.integrityCheck}). Restoration aborted to protect existing data.`
-    );
+      `Backup file "${targetFilename}" failed SQLite integrity verification (${verification.integrityCheck}). Restoration aborted to protect existing data.`;
+    updatePersistedOperatingModeState({
+      lastRestoreAt: new Date().toISOString(),
+      lastRestoreFilename: targetFilename,
+      lastRestoreStatus: 'Failed',
+      lastRestoreMessage: failMsg,
+    });
+    throw new Error(failMsg);
   }
 
   // Step 2: Automatically create a safety backup of the current live database before restoration
@@ -687,24 +708,34 @@ export function restoreDatabaseFromBackup(options: {
     notes: `Safety snapshot taken automatically prior to restoring ${targetFilename}`,
   });
 
-  // Step 3: Close current connection, clean WAL/SHM sidecars, copy verified backup over live DB, and reopen
+  // Step 3: Close current connection, clean WAL/SHM sidecars, atomically replace DB file, and reopen
   closeDatabaseConnection();
 
+  const restoreTmpPath = `${config.databasePath}.restore.tmp`;
   try {
     const walPath = `${config.databasePath}-wal`;
     const shmPath = `${config.databasePath}-shm`;
+    if (fs.existsSync(restoreTmpPath)) fs.unlinkSync(restoreTmpPath);
+    fs.copyFileSync(targetFilePath, restoreTmpPath);
     if (fs.existsSync(walPath)) fs.unlinkSync(walPath);
     if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath);
-
-    fs.copyFileSync(targetFilePath, config.databasePath);
+    fs.renameSync(restoreTmpPath, config.databasePath);
   } catch (copyErr: unknown) {
-    // Reopen and rethrow if copy failed
+    if (fs.existsSync(restoreTmpPath)) {
+      try { fs.unlinkSync(restoreTmpPath); } catch {}
+    }
     reopenDatabaseConnection();
     const msg = copyErr instanceof Error ? copyErr.message : String(copyErr);
+    updatePersistedOperatingModeState({
+      lastRestoreAt: new Date().toISOString(),
+      lastRestoreFilename: targetFilename,
+      lastRestoreStatus: 'Failed',
+      lastRestoreMessage: `Failed to replace database file during restoration: ${msg}`,
+    });
     throw new Error(`Failed to replace database file during restoration: ${msg}`);
   }
 
-  // Step 4: Reopen connection and run idempotent migrations so all tables (including backup_history) are up to date
+  // Step 4: Reopen connection, verify integrity, and run idempotent migrations
   const newDb = reopenDatabaseConnection();
   runMigrations();
   const { epoch: restoredEpoch } = bumpDbResetEpoch(newDb, `restore:${targetFilename}`);
@@ -736,15 +767,20 @@ export function restoreDatabaseFromBackup(options: {
       `Restored database from ${targetFilename} (Safety backup created: ${safetyBackup.filename})`
     );
 
-  // Backup & Restore operates 100% independently of Cloud Synchronization.
-  // Users can manually run Sync Now later if they wish to sync the restored local database to Cloud SQL PostgreSQL.
+  const successMsg = `Database successfully restored from "${targetFilename}". Pre-restore safety backup saved as "${safetyBackup.filename}".`;
+  updatePersistedOperatingModeState({
+    lastRestoreAt: new Date().toISOString(),
+    lastRestoreFilename: targetFilename,
+    lastRestoreStatus: 'Successful',
+    lastRestoreMessage: successMsg,
+  });
 
   return {
     success: true,
     dbResetEpoch: restoredEpoch,
     safetyBackup,
     restoredVerification: verification,
-    message: `Database successfully restored from "${targetFilename}". A pre-restoration safety backup ("${safetyBackup.filename}") was saved.`,
+    message: successMsg,
   };
 }
 
@@ -806,50 +842,12 @@ export function getLocalNetworkAddresses(): Array<{ interfaceName: string; addre
 }
 
 /**
- * Generates sequential backup filename in the exact format:
- * Abrar_Backup_YYYY-MM-DD_NNN.db (e.g., Abrar_Backup_2026-04-06_001.db)
+ * Generates timestamped backup filename in the exact format:
+ * AMS_Backup_YYYY-MM-DD_HH-MM-SS.db
  */
-export function getNextNumberedBackupFilename(date = new Date()): string {
-  const datePart = getPakistanDateISO(date);
-  const prefix = `Abrar_Backup_${datePart}_`;
-
+export function getNextNumberedBackupFilename(_date = new Date()): string {
   const backupDir = getBackupDirectory();
-  let maxSeq = 0;
-
-  if (fs.existsSync(backupDir)) {
-    const files = fs.readdirSync(backupDir);
-    for (const f of files) {
-      if (f.startsWith(prefix) && f.endsWith('.db')) {
-        const seqPart = f.slice(prefix.length, f.length - 3);
-        const parsed = parseInt(seqPart, 10);
-        if (!Number.isNaN(parsed) && parsed > maxSeq) {
-          maxSeq = parsed;
-        }
-      }
-    }
-  }
-
-  try {
-    const db = getDatabase();
-    const rows = db
-      .prepare('SELECT filename FROM backup_history WHERE filename LIKE ?')
-      .all(`${prefix}%.db`) as Array<{ filename: string }>;
-    for (const r of rows) {
-      const f = String(r.filename || '');
-      if (f.startsWith(prefix) && f.endsWith('.db')) {
-        const seqPart = f.slice(prefix.length, f.length - 3);
-        const parsed = parseInt(seqPart, 10);
-        if (!Number.isNaN(parsed) && parsed > maxSeq) {
-          maxSeq = parsed;
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  const nextSeq = String(maxSeq + 1).padStart(3, '0');
-  return `${prefix}${nextSeq}.db`;
+  return resolveUniqueBackupFilename(backupDir);
 }
 
 export interface CreatedNumberedBackupResult extends BackupRecord {
@@ -864,9 +862,9 @@ export interface CreatedNumberedBackupResult extends BackupRecord {
 }
 
 /**
- * Creates a verified SQLite .db backup using the required Abrar_Backup_YYYY-MM-DD_NNN.db naming convention,
- * verifies D-Drive folder availability/writability, verifies SQLite integrity + SHA-256 hash after creation,
- * and applies the retention policy.
+ * Creates a verified SQLite .db backup using the AMS_Backup_YYYY-MM-DD_HH-MM-SS.db naming convention,
+ * checkpoints WAL + runs VACUUM INTO, verifies SQLite integrity + SHA-256 hash,
+ * and preserves all older backups without automatic deletion.
  */
 export function createNumberedAbrarBackup(options: {
   backupType?: BackupType;
@@ -896,7 +894,7 @@ export function createNumberedAbrarBackup(options: {
     fs.mkdirSync(backupDir, { recursive: true });
   }
 
-  const filename = getNextNumberedBackupFilename(new Date());
+  const filename = resolveUniqueBackupFilename(backupDir);
   const targetPath = path.join(backupDir, filename);
   const backupType: BackupType = options.backupType || 'manual';
 
@@ -1031,400 +1029,17 @@ export function createNumberedAbrarBackup(options: {
 }
 
 /**
- * Enforces retention policy:
- * - Keep last 7 daily backups (configurable via daily_retention_count)
- * - Keep last 4 weekly backups (configurable via weekly_retention_count)
- * - Never delete the latest verified backup
+ * Retention Policy: Never automatically delete existing backup files so all historical snapshots remain safe.
  */
 export function applyBackupRetentionPolicy(): { prunedCount: number } {
-  let prunedCount = 0;
-  try {
-    const db = getDatabase();
-    const settings = db
-      .prepare('SELECT daily_retention_count, weekly_retention_count FROM company_settings LIMIT 1')
-      .get() as { daily_retention_count?: number; weekly_retention_count?: number } | undefined;
-
-    const keepDaily = Math.max(1, Number(settings?.daily_retention_count || 7));
-    const keepWeekly = Math.max(1, Number(settings?.weekly_retention_count || 4));
-
-    const latestVerified = db
-      .prepare("SELECT id FROM backup_history WHERE status = 'completed' ORDER BY id DESC LIMIT 1")
-      .get() as { id: number } | undefined;
-    const protectedId = latestVerified?.id || -1;
-
-    const dailyAutoBackups = db
-      .prepare("SELECT id, file_path FROM backup_history WHERE backup_type = 'daily_auto' AND status = 'completed' ORDER BY id DESC")
-      .all() as Array<{ id: number; file_path: string }>;
-
-    if (dailyAutoBackups.length > keepDaily + keepWeekly) {
-      const toPrune = dailyAutoBackups.slice(keepDaily + keepWeekly);
-      for (const b of toPrune) {
-        if (b.id === protectedId) continue;
-        if (b.file_path && fs.existsSync(b.file_path)) {
-          try {
-            fs.unlinkSync(b.file_path);
-            prunedCount++;
-          } catch {
-            // ignore unlink error
-          }
-        }
-        db.prepare("UPDATE backup_history SET status = 'archived_pruned' WHERE id = ?").run(b.id);
-      }
-    }
-  } catch {
-    // ignore retention errors
-  }
-  return { prunedCount };
+  return { prunedCount: 0 };
 }
 
-/**
- * Attempts multi-stage non-destructive repair & salvage of a corrupted uploaded SQLite backup:
- * - Optional WAL Replay: If a companion -wal file buffer is provided, replays & checkpoints it on a disposable copy.
- * - WAL Header Normalization: If bytes 18-19 are 0x02 (WAL mode) without a -wal file, resets them to 0x01 on the disposable copy so SQLite can open it cleanly.
- * - Stage 1: REINDEX + VACUUM INTO on a disposable copy (fixes B-tree index / freelist page errors with 0% row loss).
- * - Stage 2: Table-by-table & rowid-chunk binary fallback extraction into a clean verified SQLite database.
- */
-function salvageCorruptedSqliteBackup(
-  rawFilePath: string,
-  repairedTargetPath: string,
-  walBuffer?: Buffer
-): {
-  recovered: boolean;
-  method: string;
-  warnings: string[];
-  verification: BackupVerificationResult;
-} {
-  const warnings: string[] = [];
-  const tempWorkCopy = `${rawFilePath}.repair_work.db`;
-
-  const cleanupTempWork = () => {
-    for (const suffix of ['', '-wal', '-shm']) {
-      try {
-        if (fs.existsSync(`${tempWorkCopy}${suffix}`)) {
-          fs.unlinkSync(`${tempWorkCopy}${suffix}`);
-        }
-      } catch {}
-    }
-  };
-
-  const prepareWorkingCopy = () => {
-    cleanupTempWork();
-    fs.copyFileSync(rawFilePath, tempWorkCopy);
-    if (walBuffer && walBuffer.length > 0) {
-      fs.writeFileSync(`${tempWorkCopy}-wal`, walBuffer);
-    } else {
-      // If the standalone .db file has WAL format bytes (0x02, 0x02 at header offset 18..19) without a -wal sidecar,
-      // normalize to rollback journal format (0x01, 0x01) on the disposable copy so SQLite opens it cleanly.
-      try {
-        const fd = fs.openSync(tempWorkCopy, 'r+');
-        try {
-          const hdr = Buffer.alloc(20);
-          const bytesRead = fs.readSync(fd, hdr, 0, 20, 0);
-          if (bytesRead === 20 && (hdr[18] === 2 || hdr[19] === 2)) {
-            hdr[18] = 1;
-            hdr[19] = 1;
-            fs.writeSync(fd, hdr.subarray(18, 20), 0, 2, 18);
-            warnings.push('Normalized standalone WAL-mode SQLite header to standard journal format for recovery.');
-          }
-        } finally {
-          fs.closeSync(fd);
-        }
-      } catch {
-        // ignore header normalization error
-      }
-    }
-  };
-
-  // Stage 1: Checkpoint (if WAL) + REINDEX + VACUUM INTO on a disposable working copy
-  try {
-    if (fs.existsSync(repairedTargetPath)) fs.unlinkSync(repairedTargetPath);
-    prepareWorkingCopy();
-    const workDb = new Database(tempWorkCopy);
-    try {
-      if (walBuffer && walBuffer.length > 0) {
-        try {
-          workDb.pragma('wal_checkpoint(TRUNCATE)');
-        } catch (walErr) {
-          warnings.push(
-            `WAL checkpoint note: ${walErr instanceof Error ? walErr.message : String(walErr)}`
-          );
-        }
-      }
-      try {
-        workDb.pragma('journal_mode = DELETE');
-      } catch {}
-      try {
-        workDb.exec('REINDEX;');
-      } catch (reindexErr) {
-        warnings.push(
-          `REINDEX warning: ${reindexErr instanceof Error ? reindexErr.message : String(reindexErr)}`
-        );
-      }
-      const escapedTarget = repairedTargetPath.replace(/'/g, "''");
-      workDb.exec(`VACUUM INTO '${escapedTarget}';`);
-    } finally {
-      try {
-        workDb.close();
-      } catch {}
-    }
-
-    const stage1Ver = verifyBackupFile(repairedTargetPath);
-    if (stage1Ver.valid) {
-      cleanupTempWork();
-      return {
-        recovered: true,
-        method:
-          walBuffer && walBuffer.length > 0
-            ? 'WAL Replay + REINDEX + VACUUM INTO'
-            : 'REINDEX + VACUUM INTO (Full Index & Page Repair)',
-        warnings,
-        verification: stage1Ver,
-      };
-    }
-  } catch (stage1Err) {
-    warnings.push(
-      `Stage 1 (REINDEX/VACUUM) could not complete: ${
-        stage1Err instanceof Error ? stage1Err.message : String(stage1Err)
-      }`
-    );
-  } finally {
-    cleanupTempWork();
-  }
-
-  // Stage 2: Table-by-table & rowid-chunk salvage into fresh clean SQLite file
-  try {
-    if (fs.existsSync(repairedTargetPath)) fs.unlinkSync(repairedTargetPath);
-  } catch {}
-
-  let sourceDb: Database.Database | null = null;
-  let destDb: Database.Database | null = null;
-
-  try {
-    prepareWorkingCopy();
-    try {
-      sourceDb = new Database(tempWorkCopy, { readonly: true, fileMustExist: true });
-    } catch {
-      sourceDb = new Database(tempWorkCopy, { fileMustExist: true });
-    }
-
-    destDb = new Database(repairedTargetPath);
-    destDb.pragma('journal_mode = DELETE');
-    destDb.pragma('synchronous = OFF');
-    destDb.pragma('foreign_keys = OFF');
-
-    let tableDefs: Array<{ name: string; sql: string }> = [];
-    let indexDefs: Array<{ name: string; sql: string }> = [];
-
-    try {
-      tableDefs = sourceDb
-        .prepare(
-          "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
-        )
-        .all() as Array<{ name: string; sql: string }>;
-      indexDefs = sourceDb
-        .prepare(
-          "SELECT name, sql FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
-        )
-        .all() as Array<{ name: string; sql: string }>;
-    } catch (masterErr) {
-      warnings.push(
-        `Uploaded sqlite_master was partially unreadable (${
-          masterErr instanceof Error ? masterErr.message : String(masterErr)
-        }); using active application schema template.`
-      );
-      const liveDb = getDatabase();
-      tableDefs = liveDb
-        .prepare(
-          "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
-        )
-        .all() as Array<{ name: string; sql: string }>;
-      indexDefs = liveDb
-        .prepare(
-          "SELECT name, sql FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
-        )
-        .all() as Array<{ name: string; sql: string }>;
-    }
-
-    // Create tables inside fresh clean destination DB
-    for (const td of tableDefs) {
-      try {
-        destDb.exec(td.sql);
-      } catch {
-        // ignore duplicate/constraint DDL edge cases
-      }
-    }
-
-    let totalRowsSalvaged = 0;
-    for (const td of tableDefs) {
-      const tbl = td.name;
-      const destCols = (destDb.prepare(`PRAGMA table_info("${tbl}")`).all() as Array<{ name: string }>).map(
-        (c) => c.name
-      );
-      if (destCols.length === 0) continue;
-
-      let sourceCols: string[] = destCols;
-      try {
-        const sCols = (sourceDb.prepare(`PRAGMA table_info("${tbl}")`).all() as Array<{ name: string }>).map(
-          (c) => c.name
-        );
-        if (sCols.length > 0) sourceCols = sCols;
-      } catch {}
-
-      const destSet = new Set(destCols);
-      const sharedCols = sourceCols.filter((c) => destSet.has(c));
-      if (sharedCols.length === 0) continue;
-
-      const selectExpr = sharedCols.map((c) => `"${c}"`).join(', ');
-      const placeholders = sharedCols.map(() => '?').join(', ');
-      const insertStmt = destDb.prepare(
-        `INSERT OR IGNORE INTO "${tbl}" (${selectExpr}) VALUES (${placeholders})`
-      );
-
-      const insertBatch = destDb.transaction((rows: Array<Record<string, unknown>>) => {
-        for (const row of rows) {
-          insertStmt.run(...sharedCols.map((c) => row[c]));
-        }
-      });
-
-      try {
-        const allRows = sourceDb
-          .prepare(`SELECT ${selectExpr} FROM "${tbl}"`)
-          .all() as Array<Record<string, unknown>>;
-        insertBatch(allRows);
-        totalRowsSalvaged += allRows.length;
-      } catch {
-        // Table has corrupt internal page(s): salvage intact rowid chunks around damaged pages!
-        let minRowId = 1;
-        let maxRowId = 0;
-        let hasRowId = true;
-        try {
-          const bounds = sourceDb
-            .prepare(`SELECT MIN(rowid) as minId, MAX(rowid) as maxId FROM "${tbl}"`)
-            .get() as { minId?: number; maxId?: number } | undefined;
-          minRowId = Number(bounds?.minId || 1);
-          maxRowId = Number(bounds?.maxId || 0);
-        } catch {
-          hasRowId = false;
-        }
-
-        if (!hasRowId || maxRowId <= 0) {
-          warnings.push(`Table "${tbl}" had unreadable pages and could not be scanned.`);
-          continue;
-        }
-
-        let rescuedForTable = 0;
-        let skippedRowIds = 0;
-        const CHUNK = 50;
-        const chunkStmt = sourceDb.prepare(
-          `SELECT ${selectExpr} FROM "${tbl}" WHERE rowid >= ? AND rowid <= ?`
-        );
-        const singleStmt = sourceDb.prepare(`SELECT ${selectExpr} FROM "${tbl}" WHERE rowid = ?`);
-
-        for (let start = minRowId; start <= maxRowId; start += CHUNK) {
-          const end = Math.min(maxRowId, start + CHUNK - 1);
-          try {
-            const chunkRows = chunkStmt.all(start, end) as Array<Record<string, unknown>>;
-            if (chunkRows.length > 0) {
-              insertBatch(chunkRows);
-              rescuedForTable += chunkRows.length;
-              totalRowsSalvaged += chunkRows.length;
-            }
-          } catch {
-            // Scan single rowids in damaged chunk so only corrupted individual records are skipped
-            for (let rid = start; rid <= end; rid++) {
-              try {
-                const row = singleStmt.get(rid) as Record<string, unknown> | undefined;
-                if (row) {
-                  insertBatch([row]);
-                  rescuedForTable++;
-                  totalRowsSalvaged++;
-                }
-              } catch {
-                skippedRowIds++;
-              }
-            }
-          }
-        }
-
-        warnings.push(
-          `Table "${tbl}": salvaged ${rescuedForTable} intact row(s)${
-            skippedRowIds > 0 ? ` (${skippedRowIds} rowid slot(s) on physically damaged page unreadable)` : ''
-          }.`
-        );
-      }
-    }
-
-    // Salvage sqlite_sequence if available
-    try {
-      const seqRows = sourceDb.prepare('SELECT name, seq FROM sqlite_sequence').all() as Array<{
-        name: string;
-        seq: number;
-      }>;
-      const destSeqExists = destDb
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'")
-        .get();
-      if (destSeqExists && seqRows.length > 0) {
-        const upSeq = destDb.prepare('INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES (?, ?)');
-        for (const s of seqRows) {
-          upSeq.run(s.name, s.seq);
-        }
-      }
-    } catch {}
-
-    // Rebuild clean indexes
-    for (const idx of indexDefs) {
-      try {
-        destDb.exec(idx.sql);
-      } catch {}
-    }
-
-    destDb.pragma('foreign_keys = ON');
-    destDb.exec('REINDEX;');
-    destDb.close();
-    destDb = null;
-    sourceDb.close();
-    sourceDb = null;
-    cleanupTempWork();
-
-    const stage2Ver = verifyBackupFile(repairedTargetPath);
-    if (stage2Ver.valid && totalRowsSalvaged > 0) {
-      return {
-        recovered: true,
-        method: 'Row-by-Row SQLite Salvage Recovery',
-        warnings,
-        verification: stage2Ver,
-      };
-    }
-
-    return {
-      recovered: false,
-      method: 'failed',
-      warnings,
-      verification: stage2Ver,
-    };
-  } catch (err) {
-    try {
-      destDb?.close();
-    } catch {}
-    try {
-      sourceDb?.close();
-    } catch {}
-    cleanupTempWork();
-    const errMsg = err instanceof Error ? err.message : String(err);
-    warnings.push(errMsg);
-    return {
-      recovered: false,
-      method: 'failed',
-      warnings,
-      verification: verifyBackupFile(repairedTargetPath),
-    };
-  }
-}
 
 /**
- * Stages an uploaded .db file from the user's hard drive into the backup directory and verifies its SQLite integrity.
- * If the uploaded .db file has index, freelist, WAL-sidecar, or page corruption, automatically runs multi-stage
- * SQLite salvage recovery so real business data is preserved and verified cleanly before restoration.
+ * Stages an uploaded .db file from the user's hard drive into the backup directory and strictly verifies
+ * SQLite format + PRAGMA integrity_check === 'ok' + core tables BEFORE allowing restoration.
+ * Rejects any corrupt or incomplete .db file cleanly without attempting destructive salvage over production data.
  */
 export function stageAndVerifyUploadedBackup(params: {
   originalFilename: string;
@@ -1436,6 +1051,7 @@ export function stageAndVerifyUploadedBackup(params: {
   stagedFilename: string;
   stagedPath: string;
   backupId?: number;
+  sha256?: string;
   repairedFromCorruption?: boolean;
   repairMethod?: string;
   salvageWarnings?: string[];
@@ -1462,77 +1078,62 @@ export function stageAndVerifyUploadedBackup(params: {
     }
   }
 
-  fs.writeFileSync(stagedPath, decodedBuffer);
-  let verification = verifyBackupFile(stagedPath);
-  let activeStagedName = finalName;
-  let activeStagedPath = stagedPath;
-  let repairedFromCorruption = false;
-  let repairMethod: string | undefined;
-  let salvageWarnings: string[] = [];
-  const hasWalAttachment = Boolean(params.walBuffer && params.walBuffer.length > 0);
-
-  if (!verification.valid || hasWalAttachment) {
-    const headerStr = decodedBuffer.subarray(0, 15).toString('utf8');
-    if (headerStr !== 'SQLite format 3') {
-      try {
-        if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
-      } catch {}
-      const hexPreview = decodedBuffer.subarray(0, 16).toString('hex');
-      verification.error = `The selected file (${decodedBuffer.length} bytes) does not contain a valid SQLite database header (found bytes: ${hexPreview || 'empty'}). Please verify it is a real .db backup file and not an HTML error page or empty file.`;
-      return {
+  const headerStr = decodedBuffer.subarray(0, 15).toString('utf8');
+  if (decodedBuffer.length < 4096 || headerStr !== 'SQLite format 3') {
+    const hexPreview = decodedBuffer.subarray(0, 16).toString('hex');
+    return {
+      valid: false,
+      stagedFilename: finalName,
+      stagedPath,
+      verification: {
         valid: false,
-        stagedFilename: finalName,
-        stagedPath,
-        verification,
-      };
-    }
-
-    const repairedName = `Salvaged_${finalName}`;
-    const repairedPath = path.join(backupDir, repairedName);
-    const salvage = salvageCorruptedSqliteBackup(stagedPath, repairedPath, params.walBuffer);
-
-    try {
-      if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
-    } catch {}
-
-    if (!salvage.recovered || !salvage.verification.valid) {
-      try {
-        if (fs.existsSync(repairedPath)) fs.unlinkSync(repairedPath);
-      } catch {}
-      return {
-        valid: false,
-        stagedFilename: finalName,
-        stagedPath,
-        repairedFromCorruption: false,
-        salvageWarnings: salvage.warnings,
-        verification: {
-          ...salvage.verification,
-          error:
-            salvage.verification.error ||
-            `Automatic SQLite salvage could not recover intact business tables (${salvage.warnings.join('; ') || 'unreadable file'}).`,
+        filename: finalName,
+        filePath: stagedPath,
+        fileSizeBytes: decodedBuffer.length,
+        modifiedAt: new Date().toISOString(),
+        integrityCheck: 'invalid_header',
+        tablesCount: 0,
+        coreCounts: {
+          items: 0,
+          accounts: 0,
+          purchases: 0,
+          sales: 0,
+          inventoryBatches: 0,
+          journalEntries: 0,
+          users: 0,
         },
-      };
-    }
-
-    activeStagedName = repairedName;
-    activeStagedPath = repairedPath;
-    repairedFromCorruption = !verification.valid || hasWalAttachment;
-    repairMethod = salvage.method;
-    salvageWarnings = salvage.warnings;
-    verification = {
-      ...salvage.verification,
-      repairedFromCorruption,
-      repairMethod: salvage.method,
-      salvageWarnings: salvage.warnings,
+        error: `The selected file (${decodedBuffer.length} bytes) is not a valid SQLite database file (header: ${hexPreview || 'empty'}).`,
+      },
     };
   }
+
+  fs.writeFileSync(stagedPath, decodedBuffer);
+  const verification = verifyBackupFile(stagedPath);
+
+  if (!verification.valid) {
+    try {
+      if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
+    } catch {
+      // ignore cleanup warning
+    }
+    return {
+      valid: false,
+      stagedFilename: finalName,
+      stagedPath,
+      repairedFromCorruption: false,
+      verification,
+    };
+  }
+
+  const sha256 = crypto.createHash('sha256').update(decodedBuffer).digest('hex');
+  verification.sha256 = sha256;
 
   const db = getDatabase();
   const summaryText = `Items: ${verification.coreCounts.items}, Accounts: ${verification.coreCounts.accounts}, Sales: ${verification.coreCounts.sales}, Purchases: ${verification.coreCounts.purchases}, Batches: ${verification.coreCounts.inventoryBatches}, Cashbook: ${verification.coreCounts.cashBookVouchers ?? 0}, JEs: ${verification.coreCounts.journalEntries}`;
 
   const existing = db
     .prepare('SELECT id FROM backup_history WHERE filename = ?')
-    .get(activeStagedName) as { id: number } | undefined;
+    .get(finalName) as { id: number } | undefined;
 
   let backupId: number;
   if (existing) {
@@ -1541,7 +1142,7 @@ export function stageAndVerifyUploadedBackup(params: {
        SET file_path = ?, file_size_bytes = ?, integrity_status = ?, tables_count = ?, records_summary = ?, status = 'completed'
        WHERE id = ?`
     ).run(
-      activeStagedPath,
+      stagedPath,
       verification.fileSizeBytes,
       verification.integrityCheck,
       verification.tablesCount,
@@ -1559,29 +1160,171 @@ export function stageAndVerifyUploadedBackup(params: {
         ) VALUES (?, ?, 'manual', ?, ?, ?, ?, 'completed', ?, ?)`
       )
       .run(
-        activeStagedName,
-        activeStagedPath,
+        finalName,
+        stagedPath,
         verification.fileSizeBytes,
         verification.integrityCheck,
         verification.tablesCount,
         summaryText,
         params.uploadedBy,
-        repairedFromCorruption
-          ? `Uploaded & automatically salvaged from corrupted backup (${repairMethod})`
-          : 'Uploaded from local hard drive for restoration'
+        'Uploaded & integrity-verified for restoration'
       );
     backupId = Number(ins.lastInsertRowid);
   }
 
   return {
     valid: true,
-    stagedFilename: activeStagedName,
-    stagedPath: activeStagedPath,
+    stagedFilename: finalName,
+    stagedPath,
     backupId,
-    repairedFromCorruption,
-    repairMethod,
-    salvageWarnings,
+    sha256,
+    repairedFromCorruption: false,
     verification,
+  };
+}
+
+/**
+ * Prepares a verified local SQLite backup snapshot (.db) for optional Manual Cloud Backup Upload.
+ * Prevents an empty local database from accidentally overwriting a valid existing cloud backup.
+ */
+export function prepareCloudBackupTransfer(params: {
+  backupId?: number;
+  filename?: string;
+  initiatedBy: string;
+}): {
+  success: boolean;
+  backupId: number;
+  filename: string;
+  fileSizeBytes: number;
+  sha256: string;
+  base64Data: string;
+  verification: BackupVerificationResult;
+  preparedAt: string;
+} {
+  let targetRecord: BackupRecord;
+  let verification: BackupVerificationResult;
+  let sha256: string;
+
+  if (params.backupId || params.filename) {
+    const db = getDatabase();
+    const row = params.backupId
+      ? (db.prepare('SELECT * FROM backup_history WHERE id = ?').get(params.backupId) as BackupRecord | undefined)
+      : (db.prepare('SELECT * FROM backup_history WHERE filename = ?').get(path.basename(String(params.filename))) as BackupRecord | undefined);
+    if (!row || !fs.existsSync(row.file_path)) {
+      throw new Error('Selected backup file was not found on disk.');
+    }
+    verification = verifyBackupFile(row.file_path);
+    if (!verification.valid) {
+      throw new Error(verification.error || 'Selected backup failed integrity verification.');
+    }
+    const buf = fs.readFileSync(row.file_path);
+    sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    targetRecord = row;
+    const totalCoreRecords =
+      verification.coreCounts.items +
+      verification.coreCounts.accounts +
+      verification.coreCounts.sales +
+      verification.coreCounts.purchases;
+    if (totalCoreRecords === 0 || verification.coreCounts.users === 0) {
+      throw new Error(
+        'Upload blocked for data safety: this local database snapshot contains 0 business records. An empty database cannot overwrite a cloud backup.'
+      );
+    }
+    return {
+      success: true,
+      backupId: targetRecord.id,
+      filename: targetRecord.filename,
+      fileSizeBytes: buf.length,
+      sha256,
+      base64Data: buf.toString('base64'),
+      verification,
+      preparedAt: new Date().toISOString(),
+    };
+  }
+
+  const created = createNumberedAbrarBackup({
+    backupType: 'manual',
+    createdBy: params.initiatedBy,
+    notes: 'Prepared for Manual Cloud Backup upload',
+  });
+  verification = created.verification;
+  const totalCoreRecords =
+    verification.coreCounts.items +
+    verification.coreCounts.accounts +
+    verification.coreCounts.sales +
+    verification.coreCounts.purchases;
+  if (totalCoreRecords === 0 || verification.coreCounts.users === 0) {
+    throw new Error(
+      'Upload blocked for data safety: the current local database has 0 business records. An empty database cannot overwrite a cloud backup.'
+    );
+  }
+  const buf = fs.readFileSync(created.file_path);
+  return {
+    success: true,
+    backupId: created.id,
+    filename: created.filename,
+    fileSizeBytes: buf.length,
+    sha256: created.sha256,
+    base64Data: buf.toString('base64'),
+    verification,
+    preparedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Stages a manually downloaded cloud backup (.db bytes), verifies optional SHA-256 checksum
+ * and SQLite PRAGMA integrity_check === 'ok' + core tables BEFORE allowing explicit restore.
+ * Never replaces the active local database automatically.
+ */
+export function stageDownloadedCloudBackup(params: {
+  filename?: string;
+  expectedSha256?: string;
+  base64Data: string;
+  downloadedBy: string;
+}): {
+  valid: boolean;
+  backupId?: number;
+  stagedFilename: string;
+  sha256?: string;
+  verification: BackupVerificationResult;
+} {
+  if (!params.base64Data || typeof params.base64Data !== 'string') {
+    throw new Error('Downloaded cloud backup payload is empty.');
+  }
+  const buffer = Buffer.from(params.base64Data, 'base64');
+  if (buffer.length < 4096) {
+    throw new Error('Downloaded cloud backup file is empty or too small to be a valid database.');
+  }
+
+  const actualSha = crypto.createHash('sha256').update(buffer).digest('hex');
+  if (params.expectedSha256 && params.expectedSha256.trim().toLowerCase() !== actualSha.toLowerCase()) {
+    throw new Error(
+      `Cloud backup checksum mismatch (expected ${params.expectedSha256.slice(0, 12)}..., got ${actualSha.slice(0, 12)}...). Download aborted to protect local database.`
+    );
+  }
+
+  const safeName = params.filename
+    ? `Cloud_${path.basename(params.filename)}`
+    : `Cloud_Download_${formatBackupTimestamp(new Date())}.db`;
+
+  const staged = stageAndVerifyUploadedBackup({
+    originalFilename: safeName,
+    fileBuffer: buffer,
+    uploadedBy: params.downloadedBy,
+  });
+
+  if (!staged.valid) {
+    throw new Error(
+      staged.verification.error || 'Downloaded cloud backup failed SQLite integrity verification.'
+    );
+  }
+
+  return {
+    valid: true,
+    backupId: staged.backupId,
+    stagedFilename: staged.stagedFilename,
+    sha256: actualSha,
+    verification: staged.verification,
   };
 }
 

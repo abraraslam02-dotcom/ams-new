@@ -1,0 +1,412 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Master Safety Net: Default-Deny everything unless explicitly permitted below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -----------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        ('email' in request.auth.token &&
+         'email_verified' in request.auth.token &&
+         request.auth.token.email_verified == true &&
+         request.auth.token.email == 'abrar.aslam02@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isStoreOwner(storeId) {
+      return isSignedIn() && (
+        storeId == 'store_' + request.auth.uid ||
+        storeId == request.auth.uid ||
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/stores/$(storeId)) &&
+         get(/databases/$(database)/documents/stores/$(storeId)).data.ownerUid == request.auth.uid)
+      );
+    }
+
+    function isValidStoreIdFormat(storeId) {
+      return storeId is string && storeId.size() >= 4 && storeId.size() <= 64 && storeId.matches('^store_[a-zA-Z0-9_-]+$');
+    }
+
+    // -----------------------------------------------------------------------
+    // Validation Blueprints
+    // -----------------------------------------------------------------------
+    function isValidUserPublicProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'storeName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'storeName', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'roleLabel', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'roleLabel', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$') &&
+        data.roleLabel in ['super_admin', 'operator'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStoreWorkspace(data) {
+      return data.keys().hasAll(['storeId', 'storeName', 'ownerUid', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['storeId', 'storeName', 'ownerUid', 'status', 'createdAt', 'updatedAt']) &&
+        isValidStoreIdFormat(data.storeId) &&
+        data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 120 &&
+        isValidId(data.ownerUid) &&
+        data.status in ['active', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSyncLock(data) {
+      return data.keys().hasAll([
+          'lockId', 'storeId', 'ownerUid', 'deviceId', 'operation',
+          'lockedBy', 'status', 'acquiredAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'lockId', 'storeId', 'ownerUid', 'deviceId', 'operation',
+          'lockedBy', 'status', 'acquiredAtMs', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.lockId) &&
+        isValidStoreIdFormat(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        isValidId(data.deviceId) &&
+        data.operation in ['upload', 'restore', 'two_way_sync'] &&
+        data.lockedBy is string && data.lockedBy.size() >= 1 && data.lockedBy.size() <= 150 &&
+        data.status in ['active', 'released'] &&
+        data.acquiredAtMs is number && data.acquiredAtMs > 0 &&
+        data.expiresAtMs is number && data.expiresAtMs >= data.acquiredAtMs &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSyncCheckpointNote(data) {
+      return data.keys().hasAll(['storeId', 'ownerUid', 'title', 'note', 'recordCount', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['storeId', 'ownerUid', 'title', 'note', 'recordCount', 'status', 'createdAt', 'updatedAt']) &&
+        isValidStoreIdFormat(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.note is string && data.note.size() <= 600 &&
+        data.recordCount is number && data.recordCount >= 0 && data.recordCount <= 10000000 &&
+        data.status in ['active', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessSyncBatch(data) {
+      return data.keys().hasAll([
+          'batchId', 'syncSessionId', 'storeId', 'ownerUid', 'tableName',
+          'batchIndex', 'totalBatches', 'recordCount', 'recordsPayload', 'checksum',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'batchId', 'syncSessionId', 'storeId', 'ownerUid', 'tableName',
+          'batchIndex', 'totalBatches', 'recordCount', 'recordsPayload', 'checksum',
+          'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.batchId) &&
+        isValidId(data.syncSessionId) &&
+        isValidStoreIdFormat(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        isValidId(data.tableName) &&
+        data.batchIndex is number && data.batchIndex >= 0 && data.batchIndex <= 10000 &&
+        data.totalBatches is number && data.totalBatches >= 1 && data.totalBatches <= 10000 &&
+        data.recordCount is number && data.recordCount >= 0 && data.recordCount <= 100000 &&
+        data.recordsPayload is string && data.recordsPayload.size() >= 2 && data.recordsPayload.size() <= 800000 &&
+        data.checksum is string && data.checksum.size() >= 8 && data.checksum.size() <= 128 &&
+        data.status in ['active', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCloudDatabaseBackup(data) {
+      return data.keys().hasAll([
+          'cloudBackupId', 'storeId', 'ownerUid', 'filename', 'fileSizeBytes',
+          'sha256', 'totalChunks', 'tablesCount', 'itemsCount', 'accountsCount',
+          'salesCount', 'purchasesCount', 'createdBy', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'cloudBackupId', 'storeId', 'ownerUid', 'filename', 'fileSizeBytes',
+          'sha256', 'totalChunks', 'tablesCount', 'itemsCount', 'accountsCount',
+          'salesCount', 'purchasesCount', 'createdBy', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.cloudBackupId) &&
+        isValidStoreIdFormat(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        data.filename is string && data.filename.size() >= 3 && data.filename.size() <= 180 &&
+        data.fileSizeBytes is number && data.fileSizeBytes >= 4096 && data.fileSizeBytes <= 104857600 &&
+        data.sha256 is string && data.sha256.size() >= 16 && data.sha256.size() <= 128 &&
+        data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 500 &&
+        data.tablesCount is number && data.tablesCount >= 0 && data.tablesCount <= 1000 &&
+        data.itemsCount is number && data.itemsCount >= 0 && data.itemsCount <= 1000000 &&
+        data.accountsCount is number && data.accountsCount >= 0 && data.accountsCount <= 1000000 &&
+        data.salesCount is number && data.salesCount >= 0 && data.salesCount <= 10000000 &&
+        data.purchasesCount is number && data.purchasesCount >= 0 && data.purchasesCount <= 10000000 &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 150 &&
+        data.status in ['active', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCloudDatabaseBackupChunk(data) {
+      return data.keys().hasAll([
+          'chunkId', 'cloudBackupId', 'storeId', 'ownerUid',
+          'chunkIndex', 'totalChunks', 'dataBase64', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'chunkId', 'cloudBackupId', 'storeId', 'ownerUid',
+          'chunkIndex', 'totalChunks', 'dataBase64', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.chunkId) &&
+        isValidId(data.cloudBackupId) &&
+        isValidStoreIdFormat(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 499 &&
+        data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 500 &&
+        data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 600000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -----------------------------------------------------------------------
+    // User Profiles & Split-Collection PII Isolation
+    // -----------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isAdmin()) &&
+        isValidUserPublicProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(userId) &&
+        isValidUserPublicProfile(incoming()) && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().uid == userId &&
+            (!('uid' in existing()) || incoming().uid == existing().uid) &&
+            (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+            incoming().updatedAt == request.time
+          )
+        );
+      allow delete: if isAdmin();
+
+      match /private/{docId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && docId == 'info' &&
+          (isOwner(userId) || isAdmin()) &&
+          isValidUserPrivateInfo(incoming()) &&
+          incoming().uid == userId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && docId == 'info' &&
+          isValidUserPrivateInfo(incoming()) && (
+            isAdmin() || (
+              isOwner(userId) &&
+              incoming().uid == userId &&
+              (!('uid' in existing()) || incoming().uid == existing().uid) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time
+            )
+          );
+        allow delete: if isAdmin();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Store Workspaces & Master-Gated Subcollections
+    // -----------------------------------------------------------------------
+    match /stores/{storeId} {
+      allow get: if isVerifiedUser() && isValidStoreIdFormat(storeId) && (isStoreOwner(storeId) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidStoreIdFormat(storeId) &&
+        isValidStoreWorkspace(incoming()) &&
+        incoming().storeId == storeId &&
+        (incoming().ownerUid == request.auth.uid || isAdmin()) &&
+        incoming().status == 'active' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidStoreIdFormat(storeId) &&
+        isValidStoreWorkspace(incoming()) && (
+          isAdmin() || (
+            isStoreOwner(storeId) &&
+            (!('status' in existing()) || existing().status != 'archived') &&
+            incoming().storeId == storeId &&
+            incoming().ownerUid == request.auth.uid &&
+            (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+            (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
+            (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+            incoming().updatedAt == request.time
+          )
+        );
+      allow delete: if isAdmin();
+
+      match /syncLocks/{lockId} {
+        allow get: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(lockId) && (isStoreOwner(storeId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || storeId == 'store_' + request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(lockId) && lockId == 'active' &&
+          isValidSyncLock(incoming()) &&
+          incoming().storeId == storeId &&
+          incoming().ownerUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId);
+        allow update: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(lockId) && lockId == 'active' &&
+          isValidSyncLock(incoming()) && (
+            isAdmin() || (
+              isStoreOwner(storeId) &&
+              incoming().storeId == storeId &&
+              incoming().ownerUid == request.auth.uid &&
+              (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+              (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(lockId) && (isStoreOwner(storeId) || isAdmin());
+      }
+
+      match /syncNotes/{noteId} {
+        allow get: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(noteId) && (isStoreOwner(storeId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || storeId == 'store_' + request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(noteId) &&
+          isValidSyncCheckpointNote(incoming()) &&
+          incoming().storeId == storeId &&
+          incoming().ownerUid == request.auth.uid &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId);
+        allow update: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(noteId) &&
+          isValidSyncCheckpointNote(incoming()) && (
+            isAdmin() || (
+              isStoreOwner(storeId) &&
+              (!('status' in existing()) || existing().status != 'archived') &&
+              incoming().storeId == storeId &&
+              incoming().ownerUid == request.auth.uid &&
+              (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+              (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(noteId) && (isStoreOwner(storeId) || isAdmin());
+      }
+
+      match /syncBatches/{batchId} {
+        allow get: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(batchId) && (isStoreOwner(storeId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || storeId == 'store_' + request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(batchId) &&
+          isValidBusinessSyncBatch(incoming()) &&
+          incoming().storeId == storeId &&
+          incoming().batchId == batchId &&
+          incoming().ownerUid == request.auth.uid &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId);
+        allow update: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(batchId) &&
+          isValidBusinessSyncBatch(incoming()) && (
+            isAdmin() || (
+              isStoreOwner(storeId) &&
+              (!('status' in existing()) || existing().status != 'archived') &&
+              incoming().storeId == storeId &&
+              incoming().batchId == batchId &&
+              incoming().ownerUid == request.auth.uid &&
+              (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+              (!('batchId' in existing()) || incoming().batchId == existing().batchId) &&
+              (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(batchId) && (isStoreOwner(storeId) || isAdmin());
+      }
+
+      match /cloudBackups/{cloudBackupId} {
+        allow get: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) && (isStoreOwner(storeId) || isAdmin());
+        allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || storeId == 'store_' + request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) &&
+          isValidCloudDatabaseBackup(incoming()) &&
+          incoming().storeId == storeId &&
+          incoming().cloudBackupId == cloudBackupId &&
+          incoming().ownerUid == request.auth.uid &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStoreOwner(storeId);
+        allow update: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) &&
+          isValidCloudDatabaseBackup(incoming()) && (
+            isAdmin() || (
+              isStoreOwner(storeId) &&
+              (!('status' in existing()) || existing().status != 'archived') &&
+              incoming().storeId == storeId &&
+              incoming().cloudBackupId == cloudBackupId &&
+              incoming().ownerUid == request.auth.uid &&
+              (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+              (!('cloudBackupId' in existing()) || incoming().cloudBackupId == existing().cloudBackupId) &&
+              (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              incoming().updatedAt == request.time
+            )
+          );
+        allow delete: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) && (isStoreOwner(storeId) || isAdmin());
+
+        match /chunks/{chunkId} {
+          allow get: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) && isValidId(chunkId) && (isStoreOwner(storeId) || isAdmin());
+          allow list: if isVerifiedUser() && (resource.data.ownerUid == request.auth.uid || storeId == 'store_' + request.auth.uid || isAdmin());
+          allow create: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) && isValidId(chunkId) &&
+            isValidCloudDatabaseBackupChunk(incoming()) &&
+            incoming().storeId == storeId &&
+            incoming().cloudBackupId == cloudBackupId &&
+            incoming().chunkId == chunkId &&
+            incoming().ownerUid == request.auth.uid &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time &&
+            isStoreOwner(storeId) &&
+            exists(/databases/$(database)/documents/stores/$(storeId)/cloudBackups/$(cloudBackupId));
+          allow update: if isAdmin();
+          allow delete: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) && isValidId(chunkId) && (isStoreOwner(storeId) || isAdmin());
+        }
+      }
+    }
+  }
+}

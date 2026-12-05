@@ -982,7 +982,7 @@ export function getFirebaseManualSyncStatus() {
   return {
     primaryDatabase: 'Local SQLite (better-sqlite3) — 100% Offline-First',
     databasePath: config.databasePath,
-    dDriveDatabasePath: 'D:\\AbrarMedicalStore\\Database\\ams_medical.db',
+    dDriveDatabasePath: 'D:\\AbrarMedical\\Data\\ams.db',
     localDatabaseConnected: isDatabaseOpen(),
     cloudDestination: 'Firebase Firestore (Sole Authoritative Cloud Sync — Manual Only)',
     autoSyncEnabled: false,
@@ -1036,7 +1036,7 @@ export function exportBusinessTransactionsForFirebase(): {
   const syncSessionId = `sync_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const summary = getLocalBusinessDataSummary();
 
-  const MAX_PAYLOAD_CHARS = 120000;
+  const MAX_PAYLOAD_BYTES = 350000;
   const rawChunks: Array<{
     tableName: string;
     recordsPayload: string;
@@ -1059,7 +1059,7 @@ export function exportBusinessTransactionsForFirebase(): {
     if (rows.length === 0) continue;
 
     let currentBatchRows: Array<Record<string, unknown>> = [];
-    let currentSize = 2;
+    let currentBytes = 2;
 
     const flushChunk = (chunkRows: Array<Record<string, unknown>>) => {
       if (chunkRows.length === 0) return;
@@ -1076,13 +1076,14 @@ export function exportBusinessTransactionsForFirebase(): {
 
     for (const row of rows) {
       const rowJson = JSON.stringify(row);
-      if (currentBatchRows.length > 0 && currentSize + rowJson.length + 2 > MAX_PAYLOAD_CHARS) {
+      const rowBytes = Buffer.byteLength(rowJson, 'utf8');
+      if (currentBatchRows.length > 0 && currentBytes + rowBytes + 2 > MAX_PAYLOAD_BYTES) {
         flushChunk(currentBatchRows);
         currentBatchRows = [];
-        currentSize = 2;
+        currentBytes = 2;
       }
       currentBatchRows.push(row);
-      currentSize += rowJson.length + 1;
+      currentBytes += rowBytes + 1;
     }
 
     if (currentBatchRows.length > 0) {

@@ -555,6 +555,10 @@ export function executePrintElement(element: HTMLElement | null, config: PrintJo
       tfoot {
         display: table-footer-group !important;
       }
+      .ams-ledger-no-repeat thead,
+      .ams-ledger-no-repeat tfoot {
+        display: table-row-group !important;
+      }
       tr, .ams-avoid-break {
         page-break-inside: avoid !important;
         break-inside: avoid !important;

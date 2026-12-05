@@ -59,7 +59,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
   const [runningDDriveBackup, setRunningDDriveBackup] = useState<boolean>(false);
   const [runningCloudSync, setRunningCloudSync] = useState<boolean>(false);
   const [runningBackupSync, setRunningBackupSync] = useState<boolean>(false);
-  const [dDriveFolderInput, setDDriveFolderInput] = useState<string>('D:\\AbrarMedicalStore\\Backups');
+  const [dDriveFolderInput, setDDriveFolderInput] = useState<string>('D:\\AbrarMedical\\Backups');
   const [linkedBrowserFolderName, setLinkedBrowserFolderName] = useState<string | null>(null);
   const [backupNotes, setBackupNotes] = useState<string>('');
   const [lastOperationResult, setLastOperationResult] = useState<BackupAndSyncNowResponse | null>(null);
@@ -216,7 +216,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
       setRunningDDriveBackup(true);
       setFeedback(null);
 
-      const cleanFolder = dDriveFolderInput.trim() || 'D:\\AbrarMedicalStore\\Backups';
+      const cleanFolder = dDriveFolderInput.trim() || 'D:\\AbrarMedical\\Backups';
       const res = await api.runDDriveBackupNow({
         customDDriveFolder: cleanFolder,
         notes: backupNotes.trim() || `Manual D Drive Backup to ${cleanFolder}`,
@@ -355,7 +355,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
       setFeedback(null);
       setPendingSwitchConfirm(null);
 
-      const cleanFolder = dDriveFolderInput.trim() || 'D:\\AbrarMedicalStore\\Backups';
+      const cleanFolder = dDriveFolderInput.trim() || 'D:\\AbrarMedical\\Backups';
       const res = await api.runBackupAndSyncNow(backupNotes.trim() || undefined, cleanFolder);
       setLastOperationResult(res);
       if (res?.status) {
@@ -632,7 +632,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                 ? `Path: ${status.dDriveBackupPath}`
                 : status?.dDriveBackupError
                 ? status.dDriveBackupError
-                : `Target: ${status?.dDriveConfiguredFolder || 'D:\\AbrarMedicalStore\\Backups'}`}
+                : `Target: ${status?.dDriveConfiguredFolder || 'D:\\AbrarMedical\\Backups'}`}
             </div>
           </div>
 
@@ -897,13 +897,13 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                     type="text"
                     value={dDriveFolderInput}
                     onChange={(e) => setDDriveFolderInput(e.target.value)}
-                    placeholder="D:\AbrarMedicalStore\Backups"
+                    placeholder="D:\AbrarMedical\Backups"
                     className="flex-1 px-3 py-2 rounded-xl border border-slate-300 font-mono text-xs"
                   />
                   <button
                     type="button"
                     onClick={() => void handleSelectDDriveFolder()}
-                    title="Grant browser permission to write directly to your D:\AbrarMedicalStore\Backups folder"
+                    title="Grant browser permission to write directly to your D:\AbrarMedical\Backups folder"
                     className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-800 font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
                     <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
@@ -971,7 +971,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                   <span>Live Local SQLite Database (Never Overwritten During Backup)</span>
                 </div>
                 <div className="font-mono text-slate-900 break-all">
-                  {status?.storage?.activeDatabasePath || 'data/ams_medical.db'}
+                  {status?.storage?.activeDatabasePath || 'data/ams.db'}
                 </div>
               </div>
               <div className="space-y-0.5">
@@ -1001,7 +1001,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                   Windows Installation Package (Local Desktop App + Database)
                 </div>
                 <div className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                  Install Abrar Medical Store directly on your Windows 10/11 PC (<span className="font-mono">D:\AbrarMedicalStore</span>) with your permanent SQLite database on D: drive, Desktop &amp; Start Menu shortcut, and full Offline Mode with manual Firebase Cloud sync.
+                  Install Abrar Medical Store on Windows 10/11 with auto-start local server (<span className="font-mono">http://localhost:3000</span>), permanent SQLite database (<span className="font-mono">D:\AbrarMedical\Data\ams.db</span>), backups (<span className="font-mono">D:\AbrarMedical\Backups</span>), Desktop &amp; Start Menu shortcut, and 100% offline operation.
                 </div>
               </div>
             </div>

@@ -4408,7 +4408,12 @@ enhancementsRouter.get('/local-backup/settings', authenticateToken, (_req, res) 
     return res.json({
       success: true,
       settings: {
-        local_backup_folder: String(settings?.local_backup_folder || 'D:\\Abrar Medical Store Backups'),
+        local_backup_folder:
+          settings?.local_backup_folder &&
+          settings.local_backup_folder !== 'D:\\Abrar Medical Store Backups' &&
+          settings.local_backup_folder !== 'D:\\AbrarMedicalStore\\Backups'
+            ? String(settings.local_backup_folder)
+            : 'D:\\AbrarMedical\\Backups',
         auto_daily_backup: Number(settings?.auto_daily_backup ?? 1) === 1,
         auto_weekly_backup: Number(settings?.auto_weekly_backup ?? 1) === 1,
         auto_backup_time: String(settings?.auto_backup_time || '23:00'),
@@ -4447,7 +4452,7 @@ enhancementsRouter.put('/local-backup/settings', authenticateToken, (req, res) =
            daily_retention_count = ?,
            weekly_retention_count = ?`
     ).run(
-      String(body.local_backup_folder || 'D:\\Abrar Medical Store Backups').trim(),
+      String(body.local_backup_folder || 'D:\\AbrarMedical\\Backups').trim(),
       body.auto_daily_backup ? 1 : 0,
       body.auto_weekly_backup ? 1 : 0,
       String(body.auto_backup_time || '23:00'),
@@ -4463,7 +4468,7 @@ enhancementsRouter.put('/local-backup/settings', authenticateToken, (req, res) =
       userRole: user.role,
       action: 'UPDATE_BACKUP_SETTINGS',
       module: 'Backup & Restore',
-      recordReference: String(body.local_backup_folder || 'D:\\Abrar Medical Store Backups'),
+      recordReference: String(body.local_backup_folder || 'D:\\AbrarMedical\\Backups'),
       newValue: body,
       ipAddress: req.ip,
       details: 'Updated Local Hard Drive Backup settings and retention policy',
@@ -4586,22 +4591,21 @@ enhancementsRouter.post('/local-backup/upload-verify', authenticateToken, (req, 
       backup_id: staged.backupId,
       staged_filename: staged.stagedFilename,
       staged_file_name: staged.stagedFilename,
-      repaired_from_corruption: Boolean(staged.repairedFromCorruption),
-      repair_method: staged.repairMethod || null,
-      salvage_warnings: staged.salvageWarnings || [],
+      sha256: staged.sha256,
+      repaired_from_corruption: false,
+      repair_method: null,
+      salvage_warnings: [],
       verification: {
         ...staged.verification,
         backup_id: staged.backupId,
         staged_file_name: staged.stagedFilename,
         table_count: staged.verification.tablesCount,
         row_counts: staged.verification.coreCounts,
-        repaired_from_corruption: Boolean(staged.repairedFromCorruption),
-        repair_method: staged.repairMethod || null,
-        salvage_warnings: staged.salvageWarnings || [],
+        repaired_from_corruption: false,
+        repair_method: null,
+        salvage_warnings: [],
       },
-      message: staged.repairedFromCorruption
-        ? `Corrupted backup "${filename}" was automatically repaired & salvaged (${staged.repairMethod}) into verified file "${staged.stagedFilename}" (Integrity: ${staged.verification.integrityCheck}).`
-        : `Backup file "${staged.stagedFilename}" verified successfully (${staged.verification.tablesCount} tables, integrity: ${staged.verification.integrityCheck}).`,
+      message: `Backup file "${staged.stagedFilename}" verified successfully (${staged.verification.tablesCount} tables, integrity: ${staged.verification.integrityCheck}).`,
     });
   } catch (err: unknown) {
     return res.status(500).json({

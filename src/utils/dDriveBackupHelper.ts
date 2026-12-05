@@ -2,14 +2,14 @@
  * Windows D-Drive Local Backup Helper for Abrar Medical Store
  *
  * When the server runs locally on Windows (`process.platform === 'win32'`),
- * the backend writes directly to `D:\AbrarMedicalStore\Backups\Abrar_Backup_YYYY-MM-DD_NNN.db`
+ * the backend writes directly to `D:\AbrarMedical\Backups\AMS_Backup_YYYY-MM-DD_HH-MM-SS.db`
  * and verifies writability and SQLite integrity directly on disk.
  *
  * When the server runs inside Cloud Run or a Linux container (`requiresBrowserDDriveSave === true`),
  * browser JavaScript cannot write to `D:\` without user permission. This helper uses the browser's
  * File System Access API (`window.showDirectoryPicker` / `window.showSaveFilePicker`) with a
  * persisted directory handle in IndexedDB so the user on Windows grants permission to
- * `D:\AbrarMedicalStore\Backups` once, and subsequent backups write and verify the `.db` file
+ * `D:\AbrarMedical\Backups` once, and subsequent backups write and verify the `.db` file
  * directly inside that folder without pretending a Linux server wrote to Windows Drive D.
  */
 
@@ -150,7 +150,7 @@ export interface SaveVerifiedBackupToDDriveResult {
 
 /**
  * Downloads the verified `.db` backup binary from the server and writes + verifies it directly
- * inside the user's selected `D:\AbrarMedicalStore\Backups` folder via File System Access API.
+ * inside the user's selected `D:\AbrarMedical\Backups` folder via File System Access API.
  * Never pretends a browser download succeeded if D drive permission was denied or unavailable.
  */
 export async function saveVerifiedBackupToClientDDrive(
@@ -188,7 +188,7 @@ export async function saveVerifiedBackupToClientDDrive(
     };
   }
 
-  const normalizedFolder = (params.configuredFolder || 'D:\\AbrarMedicalStore\\Backups').replace(
+  const normalizedFolder = (params.configuredFolder || 'D:\\AbrarMedical\\Backups').replace(
     /[\\/]+$/,
     ''
   );
@@ -203,7 +203,7 @@ export async function saveVerifiedBackupToClientDDrive(
     }) => Promise<FileSystemFileHandle>;
   };
 
-  // 2. Try persisted or newly selected Directory Handle (D:\AbrarMedicalStore\Backups)
+  // 2. Try persisted or newly selected Directory Handle (D:\AbrarMedical\Backups)
   if (typeof win.showDirectoryPicker === 'function') {
     try {
       let dirHandle = params.forcePickFolder ? null : await getSavedDDriveDirectoryHandle();

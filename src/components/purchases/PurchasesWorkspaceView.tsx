@@ -53,7 +53,6 @@ import {
   JournalEntryLineView,
 } from '../../types/purchase';
 import { api } from '../../services/api';
-import { offlineStorage } from '../../services/offlineStorage';
 import { formatPKR, formatAppDate, formatDateRange, getPakistanDateISO, getPakistanDateParts } from '../../utils/formatters';
 import {
   findExactBarcodeOrCodeMatch,
@@ -4417,32 +4416,19 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     const parsedSupId = supplierId ? parseInt(supplierId, 10) : Number(selectedSupplier?.id || 0);
     if (Number.isFinite(parsedSupId) && parsedSupId > 0) {
       try {
-        const localAccounts = await offlineStorage.getAll<any>('accounts');
-        const matched = localAccounts.find((a) => Number(a?.id) === parsedSupId);
+        const accRes = await api.getAccounts({ status: 'Active' });
+        const allAccs = Array.isArray((accRes as any)?.accounts)
+          ? (accRes as any).accounts
+          : Array.isArray((accRes as any)?.data)
+          ? (accRes as any).data
+          : [];
+        const matched = allAccs.find((a: any) => Number(a?.id) === parsedSupId);
         const found = String(
           matched?.phone || matched?.mobile || matched?.whatsapp_number || ''
         ).trim();
         if (found) return found;
       } catch {
-        // ignore offlineStorage read error
-      }
-
-      if (typeof navigator !== 'undefined' && navigator.onLine) {
-        try {
-          const accRes = await api.getAccounts({ status: 'Active' });
-          const allAccs = Array.isArray((accRes as any)?.accounts)
-            ? (accRes as any).accounts
-            : Array.isArray((accRes as any)?.data)
-            ? (accRes as any).data
-            : [];
-          const matched = allAccs.find((a: any) => Number(a?.id) === parsedSupId);
-          const found = String(
-            matched?.phone || matched?.mobile || matched?.whatsapp_number || ''
-          ).trim();
-          if (found) return found;
-        } catch {
-          // ignore network error
-        }
+        // ignore local server lookup error
       }
     }
 

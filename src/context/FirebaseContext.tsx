@@ -10,7 +10,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
+  limit,
   query,
   runTransaction,
   serverTimestamp,
@@ -29,8 +31,7 @@ import {
   testFirebaseConnection,
   type FirestoreErrorInfo,
 } from '../firebase';
-import { authFetch } from '../services/api';
-import { offlineStorage } from '../services/offlineStorage';
+import { api, authFetch, getClientDeviceId } from '../services/api';
 import { useAuth } from './AuthContext';
 
 export interface CloudSyncCheckpointNote {
@@ -171,6 +172,33 @@ export interface ManualSyncProgress {
   message: string;
 }
 
+export interface CloudDatabaseBackupMeta {
+  cloudBackupId: string;
+  storeId: string;
+  ownerUid: string;
+  filename: string;
+  fileSizeBytes: number;
+  sha256: string;
+  totalChunks: number;
+  tablesCount: number;
+  itemsCount: number;
+  accountsCount: number;
+  salesCount: number;
+  purchasesCount: number;
+  createdBy: string;
+  status: 'active' | 'archived';
+  createdAtIso: string;
+}
+
+export interface StagedCloudDatabaseRestore {
+  backupId?: number;
+  stagedFilename: string;
+  sha256: string;
+  tablesCount: number;
+  coreCounts: Record<string, number>;
+  message: string;
+}
+
 interface FirebaseContextValue {
   firebaseUser: FirebaseUser | null;
   isAuthReady: boolean;
@@ -182,12 +210,15 @@ interface FirebaseContextValue {
   firestoreDatabaseId: string;
   activeStoreId: string | null;
   syncNotes: CloudSyncCheckpointNote[];
+  cloudDbBackups: CloudDatabaseBackupMeta[];
+  stagedCloudDbRestore: StagedCloudDatabaseRestore | null;
   localSyncStatus: LocalFirebaseSyncStatus | null;
   compareReport: FirebaseCompareReport | null;
   syncProgress: ManualSyncProgress;
   lastActionNotice: { type: 'success' | 'error' | 'info'; message: string } | null;
   clearLastFirestoreError: () => void;
   clearActionNotice: () => void;
+  clearStagedCloudDbRestore: () => void;
   signInWithGoogle: () => Promise<void>;
   signOutFirebase: () => Promise<void>;
   recheckConnection: () => Promise<void>;
@@ -196,6 +227,10 @@ interface FirebaseContextValue {
   runTwoWayManualSync: () => Promise<boolean>;
   uploadLocalBusinessDataToFirebase: () => Promise<boolean>;
   restoreBusinessDataFromFirebase: () => Promise<boolean>;
+  fetchCloudDatabaseBackups: () => Promise<CloudDatabaseBackupMeta[]>;
+  uploadFullDatabaseBackupToCloud: () => Promise<boolean>;
+  downloadAndVerifyCloudDatabaseBackup: (cloudBackupId: string) => Promise<StagedCloudDatabaseRestore | null>;
+  confirmStagedCloudDatabaseRestore: (confirmationText: string) => Promise<boolean>;
   clearSyncErrors: () => Promise<void>;
   createSyncCheckpointNote: (input: {
     title: string;
@@ -258,6 +293,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [lastFirestoreError, setLastFirestoreError] = useState<FirestoreErrorInfo | null>(null);
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
   const [syncNotes, setSyncNotes] = useState<CloudSyncCheckpointNote[]>([]);
+  const [cloudDbBackups, setCloudDbBackups] = useState<CloudDatabaseBackupMeta[]>([]);
+  const [stagedCloudDbRestore, setStagedCloudDbRestore] = useState<StagedCloudDatabaseRestore | null>(null);
   const [localSyncStatus, setLocalSyncStatus] = useState<LocalFirebaseSyncStatus | null>(null);
   const [compareReport, setCompareReport] = useState<FirebaseCompareReport | null>(null);
   const [syncProgress, setSyncProgress] = useState<ManualSyncProgress>({
@@ -280,6 +317,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const clearActionNotice = useCallback(() => {
     setLastActionNotice(null);
+  }, []);
+
+  const clearStagedCloudDbRestore = useCallback(() => {
+    setStagedCloudDbRestore(null);
   }, []);
 
   const refreshLocalSyncStatus = useCallback(async () => {
@@ -386,16 +427,48 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const storePath = `stores/${storeId}`;
     try {
       const storeRef = doc(db, 'stores', storeId);
-      await setDoc(storeRef, {
-        storeId,
-        storeName,
-        ownerUid: user.uid,
-        status: 'active',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const storeSnap = await getDoc(storeRef);
+      if (storeSnap.exists()) {
+        const existingData = storeSnap.data() || {};
+        const keys = Object.keys(existingData);
+        const alreadyCanonical =
+          keys.length === 6 &&
+          existingData.storeId === storeId &&
+          existingData.storeName === storeName &&
+          existingData.ownerUid === user.uid &&
+          existingData.status === 'active' &&
+          existingData.createdAt instanceof Timestamp &&
+          existingData.updatedAt instanceof Timestamp;
+
+        if (!alreadyCanonical) {
+          await setDoc(storeRef, {
+            storeId,
+            storeName,
+            ownerUid:
+              typeof existingData.ownerUid === 'string' && existingData.ownerUid.trim()
+                ? existingData.ownerUid
+                : user.uid,
+            status: 'active',
+            createdAt:
+              existingData.createdAt instanceof Timestamp
+                ? existingData.createdAt
+                : serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        await setDoc(storeRef, {
+          storeId,
+          storeName,
+          ownerUid: user.uid,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     } catch (storeErr) {
       const info = buildFirestoreErrorInfo(storeErr, OperationType.WRITE, storePath);
+      console.error('Firestore Error: ', JSON.stringify(info));
       setLastFirestoreError(info);
       throw new Error(
         `Firestore permission error on ${storePath}: ${trimTrailingDot(info.error)}`
@@ -404,22 +477,68 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     try {
       const publicRef = doc(db, 'users', user.uid);
-      await setDoc(publicRef, {
-        uid: user.uid,
-        displayName,
-        storeName,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const publicSnap = await getDoc(publicRef);
+      if (publicSnap.exists()) {
+        const existingPub = publicSnap.data() || {};
+        const pubCanonical =
+          Object.keys(existingPub).length === 5 &&
+          existingPub.uid === user.uid &&
+          existingPub.displayName === displayName &&
+          existingPub.storeName === storeName &&
+          existingPub.createdAt instanceof Timestamp;
+        if (!pubCanonical) {
+          await setDoc(publicRef, {
+            uid: user.uid,
+            displayName,
+            storeName,
+            createdAt:
+              existingPub.createdAt instanceof Timestamp
+                ? existingPub.createdAt
+                : serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        await setDoc(publicRef, {
+          uid: user.uid,
+          displayName,
+          storeName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       const privateRef = doc(db, 'users', user.uid, 'private', 'info');
-      await setDoc(privateRef, {
-        uid: user.uid,
-        email,
-        roleLabel,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const privateSnap = await getDoc(privateRef);
+      if (privateSnap.exists()) {
+        const existingPriv = privateSnap.data() || {};
+        const privCanonical =
+          Object.keys(existingPriv).length === 5 &&
+          existingPriv.uid === user.uid &&
+          existingPriv.email === email &&
+          existingPriv.roleLabel === roleLabel &&
+          existingPriv.createdAt instanceof Timestamp;
+        if (!privCanonical) {
+          await setDoc(privateRef, {
+            uid: user.uid,
+            email,
+            roleLabel,
+            createdAt:
+              existingPriv.createdAt instanceof Timestamp
+                ? existingPriv.createdAt
+                : serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        await setDoc(privateRef, {
+          uid: user.uid,
+          email,
+          roleLabel,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     } catch {
       // Non-fatal profile metadata sync
     }
@@ -435,7 +554,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       operation: 'upload' | 'restore' | 'two_way_sync'
     ): Promise<string> => {
       const lockId = `lock_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const rawDeviceId = await offlineStorage.getOrCreateDeviceId().catch(() => 'POS-WEB');
+      const rawDeviceId = getClientDeviceId();
       const deviceId =
         String(rawDeviceId || 'POS-WEB')
           .replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -476,7 +595,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         await runTransaction(db, async (tx) => {
           const snap = await tx.get(lockRef);
           if (snap.exists()) {
-            const existing = snap.data();
+            const existing = snap.data() || {};
             const isActive = existing.status === 'active';
             const notExpired = Number(existing.expiresAtMs || 0) > Date.now();
             const otherDevice = String(existing.deviceId || '') !== deviceId;
@@ -485,7 +604,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 `Sync paused: another workstation (${existing.lockedBy || existing.deviceId}) is currently running a "${existing.operation}" sync. Please retry once it completes.`
               );
             }
-            tx.update(lockRef, lockPayload);
+            tx.set(lockRef, {
+              ...lockPayload,
+              ownerUid:
+                typeof existing.ownerUid === 'string' && existing.ownerUid.trim()
+                  ? existing.ownerUid
+                  : user.uid,
+              createdAt:
+                existing.createdAt instanceof Timestamp ? existing.createdAt : serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
           } else {
             tx.set(lockRef, lockPayload);
           }
@@ -497,8 +625,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           body: JSON.stringify({ lockId }),
         }).catch(() => {});
         const msg = fsErr instanceof Error ? fsErr.message : String(fsErr);
-        if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+        if (!msg.startsWith('Sync paused:')) {
           const info = buildFirestoreErrorInfo(fsErr, OperationType.WRITE, lockPath);
+          console.error('Firestore Error: ', JSON.stringify(info));
           setLastFirestoreError(info);
         }
         throw new Error(msg);
@@ -543,34 +672,44 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         checksum: string;
       }>;
     }> => {
-      const batchesCol = collection(db, 'stores', storeId, 'syncBatches');
-      const qSnap = await getDocs(query(batchesCol, where('ownerUid', '==', ownerUid)));
-      const batches: Array<{
-        batchId: string;
-        syncSessionId: string;
-        tableName: string;
-        batchIndex: number;
-        recordCount: number;
-        recordsPayload: string;
-        checksum: string;
-      }> = [];
+      const batchesPath = `stores/${storeId}/syncBatches`;
+      try {
+        const batchesCol = collection(db, 'stores', storeId, 'syncBatches');
+        const qSnap = await getDocs(
+          query(batchesCol, where('ownerUid', '==', ownerUid), limit(2000))
+        );
+        const batches: Array<{
+          batchId: string;
+          syncSessionId: string;
+          tableName: string;
+          batchIndex: number;
+          recordCount: number;
+          recordsPayload: string;
+          checksum: string;
+        }> = [];
 
-      qSnap.forEach((docSnap) => {
-        const dat = docSnap.data();
-        if (dat && dat.recordsPayload) {
-          batches.push({
-            batchId: String(dat.batchId || docSnap.id),
-            syncSessionId: String(dat.syncSessionId || 'session_default'),
-            tableName: String(dat.tableName || 'unknown'),
-            batchIndex: Number(dat.batchIndex || 0),
-            recordCount: Number(dat.recordCount || 0),
-            recordsPayload: String(dat.recordsPayload || '[]'),
-            checksum: String(dat.checksum || ''),
-          });
-        }
-      });
+        qSnap.forEach((docSnap) => {
+          const dat = docSnap.data();
+          if (dat && dat.recordsPayload && dat.status !== 'archived') {
+            batches.push({
+              batchId: String(dat.batchId || docSnap.id),
+              syncSessionId: String(dat.syncSessionId || 'session_default'),
+              tableName: String(dat.tableName || 'unknown'),
+              batchIndex: Number(dat.batchIndex || 0),
+              recordCount: Number(dat.recordCount || 0),
+              recordsPayload: String(dat.recordsPayload || '[]'),
+              checksum: String(dat.checksum || ''),
+            });
+          }
+        });
 
-      return { batches };
+        return { batches };
+      } catch (err) {
+        const info = buildFirestoreErrorInfo(err, OperationType.LIST, batchesPath);
+        console.error('Firestore Error: ', JSON.stringify(info));
+        setLastFirestoreError(info);
+        throw err;
+      }
     },
     []
   );
@@ -578,7 +717,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const fetchManualSyncNotes = useCallback(async (storeId: string, ownerUid: string) => {
     try {
       const notesCol = collection(db, 'stores', storeId, 'syncNotes');
-      const qSnap = await getDocs(query(notesCol, where('ownerUid', '==', ownerUid)));
+      const qSnap = await getDocs(query(notesCol, where('ownerUid', '==', ownerUid), limit(200)));
       const loaded: CloudSyncCheckpointNote[] = [];
       qSnap.forEach((dSnap) => {
         const dat = dSnap.data();
@@ -612,8 +751,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         body: JSON.stringify({ batches: cloudBatches }),
       });
       const compData = await compRes.json();
-      if (compRes.ok && compData.success) {
-        const report = compData.report as FirebaseCompareReport;
+      if (compRes.ok && compData?.success) {
+        const rawReport = (compData.report || compData) as FirebaseCompareReport;
+        const report: FirebaseCompareReport = {
+          ...rawReport,
+          checkedAt: rawReport.checkedAt || new Date().toISOString(),
+        };
         setCompareReport(report);
         return report;
       }
@@ -622,6 +765,108 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
     return null;
   }, [ensureWorkspaceForManualSync, fetchRemoteSyncBatches, firebaseUser]);
+
+  const writeSyncedBatchesToFirestore = useCallback(
+    async (
+      storeId: string,
+      user: FirebaseUser,
+      batches: Array<{
+        batchId: string;
+        syncSessionId: string;
+        tableName: string;
+        batchIndex: number;
+        recordCount: number;
+        recordsPayload: string;
+        checksum: string;
+      }>,
+      syncSessionId: string,
+      operation: 'upload' | 'two_way_sync'
+    ): Promise<void> => {
+      const batchesPath = `stores/${storeId}/syncBatches`;
+      const existingCreatedAtById = new Map<string, Timestamp>();
+      const existingBatchIds: string[] = [];
+
+      try {
+        const existingBatchSnap = await getDocs(
+          query(
+            collection(db, 'stores', storeId, 'syncBatches'),
+            where('ownerUid', '==', user.uid),
+            limit(2000)
+          )
+        );
+        existingBatchSnap.forEach((d) => {
+          existingBatchIds.push(d.id);
+          const created = d.data()?.createdAt;
+          if (created instanceof Timestamp) {
+            existingCreatedAtById.set(d.id, created);
+          }
+        });
+      } catch (listErr) {
+        const info = buildFirestoreErrorInfo(listErr, OperationType.LIST, batchesPath);
+        console.error('Firestore Error: ', JSON.stringify(info));
+        setLastFirestoreError(info);
+        throw listErr;
+      }
+
+      const uploadedBatchIds = new Set<string>();
+      for (let i = 0; i < batches.length; i++) {
+        const b = batches[i];
+        uploadedBatchIds.add(b.batchId);
+        const batchPath = `${batchesPath}/${b.batchId}`;
+        const batchRef = doc(db, 'stores', storeId, 'syncBatches', b.batchId);
+        const existingCreatedAt = existingCreatedAtById.get(b.batchId);
+
+        setSyncProgress({
+          active: true,
+          operation,
+          percent: Math.min(92, 60 + Math.round(((i + 1) / Math.max(1, batches.length)) * 30)),
+          currentStep: 3,
+          totalSteps: 4,
+          currentTable: `Uploading ${b.tableName} (${i + 1}/${batches.length})...`,
+          message: `Sending ${b.tableName} (${b.recordCount} record(s)) to Firestore...`,
+        });
+
+        try {
+          await setDoc(batchRef, {
+            batchId: b.batchId,
+            syncSessionId,
+            storeId,
+            ownerUid: user.uid,
+            tableName: b.tableName,
+            batchIndex: b.batchIndex,
+            totalBatches: batches.length,
+            recordCount: b.recordCount,
+            recordsPayload: b.recordsPayload,
+            checksum: b.checksum,
+            status: 'active',
+            createdAt: existingCreatedAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (writeErr) {
+          const info = buildFirestoreErrorInfo(writeErr, OperationType.WRITE, batchPath);
+          console.error('Firestore Error: ', JSON.stringify(info));
+          setLastFirestoreError(info);
+          throw writeErr;
+        }
+      }
+
+      // Remove stale excess batch documents from earlier uploads so restore never reads outdated tables
+      for (const oldBatchId of existingBatchIds) {
+        if (!uploadedBatchIds.has(oldBatchId)) {
+          const oldPath = `${batchesPath}/${oldBatchId}`;
+          try {
+            await deleteDoc(doc(db, 'stores', storeId, 'syncBatches', oldBatchId));
+          } catch (delErr) {
+            const info = buildFirestoreErrorInfo(delErr, OperationType.DELETE, oldPath);
+            console.error('Firestore Error: ', JSON.stringify(info));
+            setLastFirestoreError(info);
+            throw delErr;
+          }
+        }
+      }
+    },
+    []
+  );
 
   const uploadLocalBusinessDataToFirebase = useCallback(async (): Promise<boolean> => {
     setLastFirestoreError(null);
@@ -652,8 +897,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       percent: 10,
       currentStep: 1,
       totalSteps: 4,
-      currentTable: 'Preparing Local Transactions & Exporting Batches...',
-      message: 'Exporting Local SQLite business records into encrypted checksum-verified JSON batches...',
+      currentTable: 'Comparing & Preparing Local Snapshot...',
+      message: 'Checking Firebase store workspace and comparing against remote cloud batches...',
     });
 
     try {
@@ -663,6 +908,33 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setConnectionMessage(null);
 
       acquiredLockId = await acquireDistributedSyncLocks(storeId, firebaseUser, 'upload');
+
+      const { batches: existingCloudBatches } = await fetchRemoteSyncBatches(
+        storeId,
+        firebaseUser.uid
+      );
+      if (existingCloudBatches.length > 0) {
+        const compRes = await authFetch('/api/system/firebase-sync/compare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ batches: existingCloudBatches }),
+        });
+        const compData = await compRes.json().catch(() => null);
+        if (compRes.ok && compData?.success) {
+          const rawReport = (compData.report || compData) as FirebaseCompareReport;
+          const report: FirebaseCompareReport = {
+            ...rawReport,
+            checkedAt: rawReport.checkedAt || new Date().toISOString(),
+          };
+          setCompareReport(report);
+          if (!report.safeToUpload) {
+            throw new Error(
+              report.message ||
+                'Cloud contains unmerged or newer records. Run Two-Way Safe Merge + Upload instead.'
+            );
+          }
+        }
+      }
 
       setSyncProgress({
         active: true,
@@ -693,34 +965,21 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         checksum: string;
       }>;
       const syncSessionId = String(exportData.syncSessionId || `session_${Date.now()}`);
+      const overallSha256 = String(
+        exportData.overallSha256 || exportData.sha256 || 'local_sqlite_snapshot'
+      );
 
       setSyncProgress({
         active: true,
         operation: 'upload',
-        percent: 60,
+        percent: 55,
         currentStep: 3,
         totalSteps: 4,
         currentTable: 'Uploading Verified Batches to Firestore...',
         message: `Uploading ${batches.length} batch(es) to Firestore securely under store workspace...`,
       });
 
-      for (let i = 0; i < batches.length; i++) {
-        const b = batches[i];
-        const batchRef = doc(db, 'stores', storeId, 'syncBatches', b.batchId);
-        await setDoc(batchRef, {
-          batchId: b.batchId,
-          syncSessionId,
-          storeId,
-          ownerUid: firebaseUser.uid,
-          tableName: b.tableName,
-          batchIndex: b.batchIndex,
-          recordCount: b.recordCount,
-          recordsPayload: b.recordsPayload,
-          checksum: b.checksum,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
+      await writeSyncedBatchesToFirestore(storeId, firebaseUser, batches, syncSessionId, 'upload');
 
       const recordResultRes = await authFetch('/api/system/firebase-sync/record-result', {
         method: 'POST',
@@ -730,8 +989,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           status: 'Successful',
           batchCount: batches.length,
           recordCount: Number(exportData.totalRecords || 0),
+          uploadedCount: Number(exportData.totalRecords || 0),
           syncSessionId,
-          sha256: exportData.sha256 || 'local_sqlite_snapshot',
+          sha256: overallSha256,
           operator: firebaseUser.email || firebaseUser.displayName || 'Super Admin',
           message: 'Upload to Firebase completed successfully.',
         }),
@@ -771,6 +1031,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           sha256: 'failed_upload',
           operator: firebaseUser.email || firebaseUser.displayName || 'Super Admin',
           message: errMsg,
+          errorDetails: rawErrMsg,
         }),
       }).catch(() => {});
 
@@ -796,10 +1057,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     acquireDistributedSyncLocks,
     ensureWorkspaceForManualSync,
     fetchManualSyncNotes,
+    fetchRemoteSyncBatches,
     firebaseUser,
     isSuperAdmin,
     refreshLocalSyncStatus,
     releaseDistributedSyncLocks,
+    writeSyncedBatchesToFirestore,
   ]);
 
   const runTwoWayManualSync = useCallback(async (): Promise<boolean> => {
@@ -845,30 +1108,111 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const { batches: cloudBatches } = await fetchRemoteSyncBatches(storeId, firebaseUser.uid);
 
+      let downloadedCount = 0;
+      let updatedCount = 0;
+      let deletedCount = 0;
+      let conflictCount = 0;
+      let mergeSummaryMsg = 'Cloud store had no prior batches; uploading local snapshot.';
+
+      if (cloudBatches.length > 0) {
+        setSyncProgress({
+          active: true,
+          operation: 'two_way_sync',
+          percent: 35,
+          currentStep: 2,
+          totalSteps: 4,
+          currentTable: 'Merging Cloud Records into Local SQLite...',
+          message: `Safely merging ${cloudBatches.length} cloud batch(es) using deterministic UUID/FK mapping...`,
+        });
+
+        const syncRes = await authFetch('/api/system/firebase-sync/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            batches: cloudBatches,
+            lockId: acquiredLockId,
+            skipHistoryLog: true,
+            twoWayMode: true,
+          }),
+        });
+        const syncData = await syncRes.json();
+
+        if (!syncRes.ok || !syncData.success) {
+          throw new Error(syncData.error || 'Failed to merge cloud records during two-way sync.');
+        }
+
+        downloadedCount = Number(syncData.insertedCount || 0);
+        updatedCount = Number(syncData.updatedCount || 0);
+        deletedCount = Number(syncData.deletedByTombstoneCount || 0);
+        conflictCount = Number(syncData.conflictsDetected || 0);
+        mergeSummaryMsg = String(syncData.message || 'Cloud merge completed.');
+      }
+
       setSyncProgress({
         active: true,
         operation: 'two_way_sync',
-        percent: 50,
-        currentStep: 2,
+        percent: 55,
+        currentStep: 3,
         totalSteps: 4,
-        currentTable: 'Merging Records & Resolving Conflicts...',
-        message: 'Merging cloud and local records safely using deterministic UUID/FK mapping...',
+        currentTable: 'Exporting Merged Local Database to Firestore...',
+        message: 'Exporting canonical Local SQLite transactions for upload to Firestore...',
       });
 
-      const syncRes = await authFetch('/api/system/firebase-sync/restore', {
+      const exportRes = await authFetch(
+        `/api/system/firebase-sync/export?lockId=${encodeURIComponent(acquiredLockId)}`
+      );
+      const exportData = await exportRes.json();
+      if (!exportRes.ok || !exportData.success) {
+        throw new Error(exportData.error || 'Failed to export local database snapshot for Firestore upload.');
+      }
+
+      const localBatches = exportData.batches as Array<{
+        batchId: string;
+        syncSessionId: string;
+        tableName: string;
+        batchIndex: number;
+        recordCount: number;
+        recordsPayload: string;
+        checksum: string;
+      }>;
+      const syncSessionId = String(exportData.syncSessionId || `sync_${Date.now()}`);
+      const overallSha256 = String(
+        exportData.overallSha256 || exportData.sha256 || 'two_way_sync_snapshot'
+      );
+      const uploadedCount = Number(exportData.totalRecords || 0);
+
+      await writeSyncedBatchesToFirestore(
+        storeId,
+        firebaseUser,
+        localBatches,
+        syncSessionId,
+        'two_way_sync'
+      );
+
+      const finalMsg =
+        cloudBatches.length > 0
+          ? `Two-way sync complete: merged ${downloadedCount} new / ${updatedCount} updated from cloud and uploaded ${localBatches.length} batch(es) (${uploadedCount} local records) to Firestore.${conflictCount > 0 ? ` ${conflictCount} conflict(s) preserved in Sync Conflicts.` : ''}`
+          : `Two-way sync complete: uploaded ${localBatches.length} batch(es) (${uploadedCount} local records) to Firestore. (${mergeSummaryMsg})`;
+
+      await authFetch('/api/system/firebase-sync/record-result', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          batches: cloudBatches,
-          lockId: acquiredLockId,
-          twoWayMode: true,
+          operation: 'two_way_sync',
+          status: 'Successful',
+          recordCount: uploadedCount,
+          batchCount: localBatches.length,
+          uploadedCount,
+          downloadedCount,
+          updatedCount,
+          deletedCount,
+          conflictCount,
+          syncSessionId,
+          sha256: overallSha256,
+          operator: firebaseUser.email || firebaseUser.displayName || 'Super Admin',
+          message: finalMsg,
         }),
-      });
-      const syncData = await syncRes.json();
-
-      if (!syncRes.ok || !syncData.success) {
-        throw new Error(syncData.error || 'Failed to complete two-way synchronization.');
-      }
+      }).catch(() => {});
 
       await fetchManualSyncNotes(storeId, firebaseUser.uid);
       await refreshLocalSyncStatus();
@@ -880,17 +1224,33 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         currentStep: 4,
         totalSteps: 4,
         currentTable: 'Completed',
-        message: String(syncData.message || 'Two-way manual synchronization completed successfully.'),
+        message: finalMsg,
       });
 
       setLastActionNotice({
-        type: 'success',
-        message: String(syncData.message || 'Two-way manual synchronization completed successfully.'),
+        type: conflictCount > 0 ? 'info' : 'success',
+        message: finalMsg,
       });
       return true;
     } catch (error) {
       const rawErrMsg = error instanceof Error ? error.message : String(error);
       const errMsg = trimTrailingDot(rawErrMsg);
+      await authFetch('/api/system/firebase-sync/record-result', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'two_way_sync',
+          status: 'Failed',
+          batchCount: 0,
+          recordCount: 0,
+          syncSessionId: 'failed_two_way_session',
+          sha256: 'failed_two_way_sync',
+          operator: firebaseUser.email || firebaseUser.displayName || 'Super Admin',
+          message: errMsg,
+          errorDetails: rawErrMsg,
+        }),
+      }).catch(() => {});
+
       await refreshLocalSyncStatus();
       setSyncProgress({
         active: false,
@@ -918,6 +1278,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     isSuperAdmin,
     refreshLocalSyncStatus,
     releaseDistributedSyncLocks,
+    writeSyncedBatchesToFirestore,
   ]);
 
   const restoreBusinessDataFromFirebase = useCallback(async (): Promise<boolean> => {
@@ -1146,6 +1507,336 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return { storeId, batches };
   }, [ensureWorkspaceForManualSync, fetchRemoteSyncBatches, firebaseUser]);
 
+  const fetchCloudDatabaseBackups = useCallback(async (): Promise<CloudDatabaseBackupMeta[]> => {
+    if (!firebaseUser) return [];
+    const storeId = await ensureWorkspaceForManualSync(firebaseUser);
+    const colPath = `stores/${storeId}/cloudBackups`;
+    try {
+      const backupsCol = collection(db, 'stores', storeId, 'cloudBackups');
+      const qSnap = await getDocs(query(backupsCol, where('ownerUid', '==', firebaseUser.uid), limit(100)));
+      const list: CloudDatabaseBackupMeta[] = [];
+      qSnap.forEach((dSnap) => {
+        const dat = dSnap.data();
+        list.push({
+          cloudBackupId: String(dat.cloudBackupId || dSnap.id),
+          storeId: String(dat.storeId || storeId),
+          ownerUid: String(dat.ownerUid || firebaseUser.uid),
+          filename: String(dat.filename || 'AMS_Backup.db'),
+          fileSizeBytes: Number(dat.fileSizeBytes || 0),
+          sha256: String(dat.sha256 || ''),
+          totalChunks: Number(dat.totalChunks || 0),
+          tablesCount: Number(dat.tablesCount || 0),
+          itemsCount: Number(dat.itemsCount || 0),
+          accountsCount: Number(dat.accountsCount || 0),
+          salesCount: Number(dat.salesCount || 0),
+          purchasesCount: Number(dat.purchasesCount || 0),
+          createdBy: String(dat.createdBy || 'Super Admin'),
+          status: dat.status === 'archived' ? 'archived' : 'active',
+          createdAtIso: formatTimestampIso(dat.createdAt),
+        });
+      });
+      list.sort((a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime());
+      setCloudDbBackups(list);
+      return list;
+    } catch (err) {
+      const info = buildFirestoreErrorInfo(err, OperationType.LIST, colPath);
+      setLastFirestoreError(info);
+      return [];
+    }
+  }, [ensureWorkspaceForManualSync, firebaseUser]);
+
+  const uploadFullDatabaseBackupToCloud = useCallback(async (): Promise<boolean> => {
+    setLastFirestoreError(null);
+    setLastActionNotice(null);
+
+    if (!isSuperAdmin) {
+      setLastActionNotice({
+        type: 'error',
+        message: 'Access Denied: Only Super Admin can upload full database backups to Cloud.',
+      });
+      return false;
+    }
+    if (!firebaseUser) {
+      setLastActionNotice({
+        type: 'error',
+        message: 'Please sign in with your Google Account first to upload a cloud backup.',
+      });
+      return false;
+    }
+
+    setSyncProgress({
+      active: true,
+      operation: 'upload',
+      percent: 15,
+      currentStep: 1,
+      totalSteps: 3,
+      currentTable: 'Preparing Verified Local SQLite Backup (.db)...',
+      message: 'Validating local database integrity & ensuring non-empty records...',
+    });
+
+    try {
+      const prepared = await api.prepareCloudBackup({});
+      const storeId = await ensureWorkspaceForManualSync(firebaseUser);
+
+      const CHUNK_CHAR_SIZE = 450000;
+      const chunks: string[] = [];
+      for (let i = 0; i < prepared.base64Data.length; i += CHUNK_CHAR_SIZE) {
+        chunks.push(prepared.base64Data.slice(i, i + CHUNK_CHAR_SIZE));
+      }
+      if (chunks.length === 0) {
+        throw new Error('Prepared cloud backup archive is empty.');
+      }
+
+      const cloudBackupId = sanitizeNoteId(`cbk_${Date.now()}_${prepared.sha256.slice(0, 8)}`);
+      const metaPath = `stores/${storeId}/cloudBackups/${cloudBackupId}`;
+
+      setSyncProgress({
+        active: true,
+        operation: 'upload',
+        percent: 45,
+        currentStep: 2,
+        totalSteps: 3,
+        currentTable: `Uploading ${prepared.filename} (${chunks.length} verified chunk(s))...`,
+        message: `Uploading full SQLite snapshot (${(prepared.fileSizeBytes / 1024).toFixed(1)} KB, SHA-256 verified)...`,
+      });
+
+      try {
+        await setDoc(doc(db, 'stores', storeId, 'cloudBackups', cloudBackupId), {
+          cloudBackupId,
+          storeId,
+          ownerUid: firebaseUser.uid,
+          filename: prepared.filename.slice(0, 180),
+          fileSizeBytes: prepared.fileSizeBytes,
+          sha256: prepared.sha256,
+          totalChunks: chunks.length,
+          tablesCount: Number(prepared.verification?.tablesCount || 0),
+          itemsCount: Number(prepared.verification?.coreCounts?.items || 0),
+          accountsCount: Number(prepared.verification?.coreCounts?.accounts || 0),
+          salesCount: Number(prepared.verification?.coreCounts?.sales || 0),
+          purchasesCount: Number(prepared.verification?.coreCounts?.purchases || 0),
+          createdBy: (firebaseUser.email || firebaseUser.displayName || 'Super Admin').slice(0, 150),
+          status: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const chunkId = `chunk_${String(idx).padStart(4, '0')}`;
+          const chunkPath = `${metaPath}/chunks/${chunkId}`;
+          try {
+            await setDoc(doc(db, 'stores', storeId, 'cloudBackups', cloudBackupId, 'chunks', chunkId), {
+              chunkId,
+              cloudBackupId,
+              storeId,
+              ownerUid: firebaseUser.uid,
+              chunkIndex: idx,
+              totalChunks: chunks.length,
+              dataBase64: chunks[idx],
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (chunkErr) {
+            const info = buildFirestoreErrorInfo(chunkErr, OperationType.WRITE, chunkPath);
+            setLastFirestoreError(info);
+            throw chunkErr;
+          }
+        }
+      } catch (fsErr) {
+        const info = buildFirestoreErrorInfo(fsErr, OperationType.WRITE, metaPath);
+        setLastFirestoreError(info);
+        throw fsErr;
+      }
+
+      await fetchCloudDatabaseBackups();
+      await refreshLocalSyncStatus();
+
+      setSyncProgress({
+        active: false,
+        operation: null,
+        percent: 100,
+        currentStep: 3,
+        totalSteps: 3,
+        currentTable: 'Completed',
+        message: `Full .db backup "${prepared.filename}" uploaded safely to Cloud.`,
+      });
+      setLastActionNotice({
+        type: 'success',
+        message: `Uploaded full verified SQLite backup "${prepared.filename}" (${(
+          prepared.fileSizeBytes / 1024
+        ).toFixed(1)} KB, SHA-256: ${prepared.sha256.slice(0, 12)}...) to Cloud.`,
+      });
+      return true;
+    } catch (error) {
+      const msg = trimTrailingDot(error instanceof Error ? error.message : String(error));
+      setSyncProgress({
+        active: false,
+        operation: null,
+        percent: 0,
+        currentStep: 0,
+        totalSteps: 0,
+        currentTable: '',
+        message: '',
+      });
+      setLastActionNotice({
+        type: 'error',
+        message: `Cloud .db backup upload failed: ${msg}`,
+      });
+      return false;
+    }
+  }, [
+    ensureWorkspaceForManualSync,
+    fetchCloudDatabaseBackups,
+    firebaseUser,
+    isSuperAdmin,
+    refreshLocalSyncStatus,
+  ]);
+
+  const downloadAndVerifyCloudDatabaseBackup = useCallback(
+    async (cloudBackupId: string): Promise<StagedCloudDatabaseRestore | null> => {
+      setLastFirestoreError(null);
+      setLastActionNotice(null);
+
+      if (!isSuperAdmin || !firebaseUser) {
+        setLastActionNotice({
+          type: 'error',
+          message: 'Super Admin Google Cloud sign-in is required to download cloud backups.',
+        });
+        return null;
+      }
+
+      setSyncProgress({
+        active: true,
+        operation: 'restore',
+        percent: 20,
+        currentStep: 1,
+        totalSteps: 2,
+        currentTable: 'Downloading Cloud Backup Snapshot (.db)...',
+        message: 'Fetching verified chunks from Firebase Cloud (local database remains untouched)...',
+      });
+
+      try {
+        const storeId = await ensureWorkspaceForManualSync(firebaseUser);
+        const meta = cloudDbBackups.find((b) => b.cloudBackupId === cloudBackupId);
+        if (!meta) {
+          throw new Error('Selected cloud backup metadata was not found.');
+        }
+
+        const chunksPath = `stores/${storeId}/cloudBackups/${cloudBackupId}/chunks`;
+        const chunksCol = collection(db, 'stores', storeId, 'cloudBackups', cloudBackupId, 'chunks');
+        let cSnap;
+        try {
+          cSnap = await getDocs(query(chunksCol, where('ownerUid', '==', firebaseUser.uid), limit(500)));
+        } catch (chunkListErr) {
+          const info = buildFirestoreErrorInfo(chunkListErr, OperationType.LIST, chunksPath);
+          console.error('Firestore Error: ', JSON.stringify(info));
+          setLastFirestoreError(info);
+          throw chunkListErr;
+        }
+        const chunkList: Array<{ chunkIndex: number; dataBase64: string }> = [];
+        cSnap.forEach((docSnap) => {
+          const dat = docSnap.data();
+          chunkList.push({
+            chunkIndex: Number(dat.chunkIndex || 0),
+            dataBase64: String(dat.dataBase64 || ''),
+          });
+        });
+        chunkList.sort((a, b) => a.chunkIndex - b.chunkIndex);
+
+        if (chunkList.length === 0 || (meta.totalChunks > 0 && chunkList.length < meta.totalChunks)) {
+          throw new Error(
+            `Cloud backup download incomplete (received ${chunkList.length} of ${meta.totalChunks} chunks). Local database untouched.`
+          );
+        }
+
+        const base64Data = chunkList.map((c) => c.dataBase64).join('');
+        setSyncProgress({
+          active: true,
+          operation: 'restore',
+          percent: 70,
+          currentStep: 2,
+          totalSteps: 2,
+          currentTable: 'Verifying SHA-256 & SQLite Integrity...',
+          message: 'Staging downloaded cloud backup and running PRAGMA integrity_check before restore...',
+        });
+
+        const staged = await api.stageDownloadedCloudBackup({
+          filename: meta.filename,
+          base64Data,
+          expectedSha256: meta.sha256 || undefined,
+        });
+
+        const stagedInfo: StagedCloudDatabaseRestore = {
+          backupId: staged.backupId,
+          stagedFilename: staged.stagedFilename,
+          sha256: staged.sha256 || meta.sha256,
+          tablesCount: staged.verification?.tablesCount || meta.tablesCount,
+          coreCounts: staged.verification?.coreCounts || {},
+          message: staged.message,
+        };
+        setStagedCloudDbRestore(stagedInfo);
+        setSyncProgress({
+          active: false,
+          operation: null,
+          percent: 100,
+          currentStep: 2,
+          totalSteps: 2,
+          currentTable: 'Ready for Confirmation',
+          message: staged.message,
+        });
+        setLastActionNotice({
+          type: 'info',
+          message: `${staged.message} Your live local database has NOT been modified yet.`,
+        });
+        return stagedInfo;
+      } catch (error) {
+        const msg = trimTrailingDot(error instanceof Error ? error.message : String(error));
+        setSyncProgress({
+          active: false,
+          operation: null,
+          percent: 0,
+          currentStep: 0,
+          totalSteps: 0,
+          currentTable: '',
+          message: '',
+        });
+        setLastActionNotice({
+          type: 'error',
+          message: `Cloud backup download/verification failed: ${msg}`,
+        });
+        return null;
+      }
+    },
+    [cloudDbBackups, ensureWorkspaceForManualSync, firebaseUser, isSuperAdmin]
+  );
+
+  const confirmStagedCloudDatabaseRestore = useCallback(
+    async (confirmationText: string): Promise<boolean> => {
+      if (!stagedCloudDbRestore) return false;
+      try {
+        const res = await api.executeLocalRestore({
+          backup_id: stagedCloudDbRestore.backupId,
+          staged_file_name: stagedCloudDbRestore.stagedFilename,
+          confirmation_text: confirmationText.trim().toUpperCase(),
+        });
+        setStagedCloudDbRestore(null);
+        await refreshLocalSyncStatus();
+        setLastActionNotice({
+          type: 'success',
+          message: res.message || 'Database restored safely from verified Cloud Backup!',
+        });
+        window.dispatchEvent(new CustomEvent('ams-data-synchronized'));
+        return true;
+      } catch (err) {
+        setLastActionNotice({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Restore failed',
+        });
+        return false;
+      }
+    },
+    [refreshLocalSyncStatus, stagedCloudDbRestore]
+  );
+
   return (
     <FirebaseContext.Provider
       value={{
@@ -1159,12 +1850,15 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         firestoreDatabaseId: firebaseConfig.firestoreDatabaseId || '(default)',
         activeStoreId,
         syncNotes,
+        cloudDbBackups,
+        stagedCloudDbRestore,
         localSyncStatus,
         compareReport,
         syncProgress,
         lastActionNotice,
         clearLastFirestoreError,
         clearActionNotice,
+        clearStagedCloudDbRestore,
         signInWithGoogle,
         signOutFirebase,
         recheckConnection,
@@ -1173,6 +1867,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         runTwoWayManualSync,
         uploadLocalBusinessDataToFirebase,
         restoreBusinessDataFromFirebase,
+        fetchCloudDatabaseBackups,
+        uploadFullDatabaseBackupToCloud,
+        downloadAndVerifyCloudDatabaseBackup,
+        confirmStagedCloudDatabaseRestore,
         clearSyncErrors,
         createSyncCheckpointNote,
         archiveSyncCheckpointNote,

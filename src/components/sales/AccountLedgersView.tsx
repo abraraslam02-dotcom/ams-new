@@ -425,7 +425,7 @@ export const AccountLedgersView: React.FC<AccountLedgersViewProps> = ({ ledgerTy
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+          <table className="w-full text-left border-collapse text-xs ams-ledger-no-repeat">
             <thead className="bg-slate-900 text-white uppercase text-[10px]">
               <tr>
                 <th className="px-3 py-2.5">Date</th>

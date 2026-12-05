@@ -33,10 +33,12 @@ const envScope: 'production' | 'development' | 'test' =
     : 'development';
 
 const defaultDbFilename =
-  envScope === 'test' ? 'ams_medical.test.db' : 'ams_medical.db';
+  envScope === 'test' ? 'ams.test.db' : 'ams.db';
 
-export const WINDOWS_PERMANENT_DB_DIR = 'D:\\AbrarMedicalStore\\Database';
-export const WINDOWS_PERMANENT_BACKUP_DIR = 'D:\\AbrarMedicalStore\\Backups';
+export const WINDOWS_PERMANENT_DB_DIR = 'D:\\AbrarMedical\\Data';
+export const WINDOWS_PERMANENT_BACKUP_DIR = 'D:\\AbrarMedical\\Backups';
+export const LEGACY_WINDOWS_DB_PATH = 'D:\\AbrarMedicalStore\\Database\\ams_medical.db';
+export const LEGACY_LINUX_DB_PATH = path.resolve(workspaceRoot, 'data', 'ams_medical.db');
 
 /**
  * Rejects temporary OS folders or temporary build directories so the primary database
@@ -71,9 +73,9 @@ const rawEnvDbPath = process.env.DATABASE_PATH
   ? path.resolve(workspaceRoot, process.env.DATABASE_PATH)
   : '';
 
-// On Windows, permanently store primary database in D:\AbrarMedicalStore\Database\ams_medical.db
-// (never inside temp folders or build directories). On non-Windows (Linux/Cloud Run), preserve
-// the existing workspace permanent data directory.
+// On Windows, permanently store primary database in D:\AbrarMedical\Data\ams.db
+// (never inside temp folders or build directories). On non-Windows (Linux/container), use
+// the workspace permanent data directory (data/ams.db).
 const defaultPermanentDbDir = isWindows
   ? WINDOWS_PERMANENT_DB_DIR
   : path.resolve(workspaceRoot, 'data');
@@ -190,7 +192,9 @@ export const config = {
   envScope,
   isWindows,
   isPublishedCloudRun,
-  seedDatabasePath: path.resolve(workspaceRoot, 'data', 'ams_medical.db'),
+  seedDatabasePath: LEGACY_LINUX_DB_PATH,
+  legacyWindowsDatabasePath: LEGACY_WINDOWS_DB_PATH,
+  legacyLinuxDatabasePath: LEGACY_LINUX_DB_PATH,
   databasePath: permanentDatabasePath,
   primaryDatabaseDir: path.dirname(permanentDatabasePath),
   primaryBackupDir: permanentBackupDirectory,

@@ -44,12 +44,15 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
     projectId,
     activeStoreId,
     syncNotes,
+    cloudDbBackups,
+    stagedCloudDbRestore,
     localSyncStatus,
     compareReport,
     syncProgress,
     lastActionNotice,
     clearLastFirestoreError,
     clearActionNotice,
+    clearStagedCloudDbRestore,
     signInWithGoogle,
     signOutFirebase,
     recheckConnection,
@@ -58,15 +61,44 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
     runTwoWayManualSync,
     uploadLocalBusinessDataToFirebase,
     restoreBusinessDataFromFirebase,
+    fetchCloudDatabaseBackups,
+    uploadFullDatabaseBackupToCloud,
+    downloadAndVerifyCloudDatabaseBackup,
+    confirmStagedCloudDatabaseRestore,
     clearSyncErrors,
   } = useFirebase();
 
   const [activeTab, setActiveTab] = useState<ManualSyncOptionTab>('upload_restore');
   const [showRestoreConfirmModal, setShowRestoreConfirmModal] = useState(false);
+  const [loadingCloudSnapshots, setLoadingCloudSnapshots] = useState(false);
+  const [cloudRestoreConfirmText, setCloudRestoreConfirmText] = useState('');
+  const [confirmingStagedCloudRestore, setConfirmingStagedCloudRestore] = useState(false);
 
   useEffect(() => {
     void refreshLocalSyncStatus();
   }, [refreshLocalSyncStatus]);
+
+  const handleLoadCloudSnapshots = async () => {
+    setLoadingCloudSnapshots(true);
+    try {
+      await fetchCloudDatabaseBackups();
+    } finally {
+      setLoadingCloudSnapshots(false);
+    }
+  };
+
+  const handleConfirmStagedCloudDbRestore = async () => {
+    if (!stagedCloudDbRestore || confirmingStagedCloudRestore) return;
+    setConfirmingStagedCloudRestore(true);
+    try {
+      const ok = await confirmStagedCloudDatabaseRestore(cloudRestoreConfirmText);
+      if (ok) {
+        setCloudRestoreConfirmText('');
+      }
+    } finally {
+      setConfirmingStagedCloudRestore(false);
+    }
+  };
 
   const summary = localSyncStatus?.businessDataSummary;
   const syncErrors = localSyncStatus?.syncErrors || [];
@@ -125,9 +157,9 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
             <p className="text-xs text-slate-300 mt-0.5">
               All Sales, Purchases, Inventory, Accounts &amp; Ledgers save directly to Local SQLite (
               <span className="font-mono text-emerald-300">
-                {localSyncStatus?.dDriveDatabasePath || 'D:\\AbrarMedicalStore\\Database\\ams_medical.db'}
+                {localSyncStatus?.dDriveDatabasePath || 'D:\\AbrarMedical\\Data\\ams.db'}
               </span>
-              ). Firebase is the sole cloud sync engine and runs strictly on Super Admin Manual Sync.
+              ). Firebase cloud backup &amp; sync are optional and run strictly on manual trigger.
             </p>
           </div>
         </div>
@@ -520,6 +552,124 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
               </div>
             </div>
 
+            {/* FULL SQLITE DATABASE CLOUD BACKUP ARCHIVE (.db) */}
+            <div className="rounded-xl border border-slate-300 bg-white p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-xs font-bold bg-slate-900 text-white">
+                    <Database className="w-3.5 h-3.5 text-sky-400" />
+                    Full SQLite Database Cloud Backup (.db Transfer Archive)
+                  </span>
+                  <h4 className="text-sm font-bold text-slate-900 mt-1.5">
+                    Upload or Download Complete Verified <code className="font-mono">ams.db</code> Snapshots
+                  </h4>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Creates a WAL-checkpointed <code className="font-mono">.db</code> snapshot with SHA-256 verification. Never uploads an empty local database over valid cloud backups, and verifies every downloaded snapshot before asking your confirmation to restore.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void uploadFullDatabaseBackupToCloud()}
+                    disabled={!firebaseUser || !isSuperAdmin || syncProgress.active}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    Upload Verified .db to Cloud
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadCloudSnapshots()}
+                    disabled={!firebaseUser || loadingCloudSnapshots || syncProgress.active}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-800 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingCloudSnapshots ? 'animate-spin' : ''}`} />
+                    {loadingCloudSnapshots ? 'Loading...' : `List Cloud .db Snapshots (${cloudDbBackups.length})`}
+                  </button>
+                </div>
+              </div>
+
+              {cloudDbBackups.length > 0 && (
+                <div className="space-y-2 max-h-56 overflow-y-auto pt-1">
+                  {cloudDbBackups.map((bk) => (
+                    <div
+                      key={bk.cloudBackupId}
+                      className="p-3 rounded-lg border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-mono font-bold text-slate-900 truncate">
+                          {bk.filename} ({(bk.fileSizeBytes / 1024).toFixed(1)} KB)
+                        </div>
+                        <div className="text-[11px] text-slate-600">
+                          {new Date(bk.createdAtIso).toLocaleString()} • {bk.tablesCount} tables • {bk.itemsCount} items • {bk.accountsCount} accounts • {bk.salesCount} sales • SHA-256: <span className="font-mono">{bk.sha256.slice(0, 12)}...</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!firebaseUser || !isSuperAdmin || syncProgress.active}
+                        onClick={() => void downloadAndVerifyCloudDatabaseBackup(bk.cloudBackupId)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed shrink-0"
+                      >
+                        <CloudDownload className="w-3.5 h-3.5" />
+                        Download &amp; Verify
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {stagedCloudDbRestore && (
+                <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-4 space-y-3 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-extrabold text-amber-950 text-sm">
+                        Verified Cloud Backup Staged — Confirmation Required
+                      </div>
+                      <p className="text-amber-900 mt-0.5">{stagedCloudDbRestore.message}</p>
+                      <div className="mt-1.5 font-mono text-[11px] text-amber-950">
+                        File: {stagedCloudDbRestore.stagedFilename} • SHA-256: {stagedCloudDbRestore.sha256.slice(0, 16)}... • Tables: {stagedCloudDbRestore.tablesCount} • Items: {stagedCloudDbRestore.coreCounts.items ?? 0} • Accounts: {stagedCloudDbRestore.coreCounts.accounts ?? 0} • Sales: {stagedCloudDbRestore.coreCounts.sales ?? 0}
+                      </div>
+                      <p className="text-[11px] font-bold text-emerald-800 mt-1">
+                        Your active local SQLite database has NOT been modified yet. A safety backup will be saved automatically before restoring.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearStagedCloudDbRestore();
+                        setCloudRestoreConfirmText('');
+                      }}
+                      className="text-xs font-bold text-slate-600 underline cursor-pointer shrink-0"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={cloudRestoreConfirmText}
+                      onChange={(e) => setCloudRestoreConfirmText(e.target.value)}
+                      placeholder="Type RESTORE DATA to confirm"
+                      className="px-3 py-2 rounded-lg border border-amber-400 bg-white font-mono text-xs w-64"
+                    />
+                    <button
+                      type="button"
+                      disabled={
+                        confirmingStagedCloudRestore ||
+                        cloudRestoreConfirmText.trim().toUpperCase() !== 'RESTORE DATA'
+                      }
+                      onClick={() => void handleConfirmStagedCloudDbRestore()}
+                      className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white font-extrabold text-xs cursor-pointer"
+                    >
+                      {confirmingStagedCloudRestore ? 'Restoring Database...' : 'Create Safety Backup & Restore Now'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* Quick Summary of Business Transactions Ready in Local SQLite */}
             {summary && (
               <div className="rounded-xl border border-slate-200 p-4 bg-white">
@@ -702,7 +852,7 @@ export const FirebaseCloudPanel: React.FC<FirebaseCloudPanelProps> = () => {
                   Local SQLite (better-sqlite3)
                 </div>
                 <div className="text-[11px] font-mono text-emerald-800 mt-1 break-all">
-                  {localSyncStatus?.databasePath || '/app/applet/data/ams_medical.db'}
+                  {localSyncStatus?.databasePath || 'data/ams.db'}
                 </div>
               </div>
 
