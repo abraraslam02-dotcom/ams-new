@@ -15,8 +15,6 @@ import {
   createDatabaseBackup,
   verifyBackupFile,
   restoreDatabaseFromBackup,
-  prepareCloudBackupTransfer,
-  stageDownloadedCloudBackup,
   triggerPreChangeBackupIfEnabled,
   logSystemError,
   getLocalNetworkAddresses,
@@ -3281,7 +3279,7 @@ systemRouter.post(
 
 /**
  * POST /api/system/d-drive-backup
- * Independent D-Drive Local Backup (creates verified .db backup, checks D:\AbrarMedical\Backups writability,
+ * Independent D-Drive Local Backup (creates verified .db backup, checks D:\AbrarMedicalStore\Backups writability,
  * and returns exact path + status or browser File System Access save metadata).
  */
 systemRouter.post(
@@ -3316,7 +3314,7 @@ systemRouter.post(
 
 /**
  * POST /api/system/d-drive-backup/confirm
- * Confirms the result of the browser File System Access save to the user's Windows D:\AbrarMedical\Backups folder.
+ * Confirms the result of the browser File System Access save to the user's Windows D:\AbrarMedicalStore\Backups folder.
  */
 systemRouter.post(
   '/d-drive-backup/confirm',
@@ -3842,74 +3840,6 @@ systemRouter.post(
         success: false,
         error: msg,
       });
-    }
-  }
-);
-
-/**
- * POST /api/system/cloud-backup/prepare
- * Prepares an integrity-verified local .db backup snapshot (with SHA-256) for manual cloud upload.
- * Blocks empty local databases from overwriting valid cloud backups.
- */
-systemRouter.post(
-  '/cloud-backup/prepare',
-  authenticateToken,
-  (req: AuthenticatedRequest, res: Response) => {
-    if (!canAdministerSystem(req)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Access Denied: Only authorized administrators can prepare cloud backup uploads.',
-      });
-    }
-    try {
-      const backupId = req.body?.backupId ? Number(req.body.backupId) : undefined;
-      const filename = req.body?.filename ? String(req.body.filename) : undefined;
-      const prepared = prepareCloudBackupTransfer({
-        backupId,
-        filename,
-        initiatedBy: req.user?.username || 'Super Admin',
-      });
-      return res.json(prepared);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return res.status(400).json({ success: false, error: msg });
-    }
-  }
-);
-
-/**
- * POST /api/system/cloud-backup/stage-downloaded
- * Verifies SHA-256 and SQLite integrity + core tables of a manually downloaded cloud backup file
- * before staging it for explicit user-confirmed restore (never replaces active DB automatically).
- */
-systemRouter.post(
-  '/cloud-backup/stage-downloaded',
-  authenticateToken,
-  (req: AuthenticatedRequest, res: Response) => {
-    if (!canAdministerSystem(req)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Access Denied: Only authorized administrators can stage cloud backup downloads.',
-      });
-    }
-    try {
-      const base64Data = String(req.body?.base64Data || '');
-      const expectedSha256 = req.body?.expectedSha256 ? String(req.body.expectedSha256) : undefined;
-      const filename = req.body?.filename ? String(req.body.filename) : undefined;
-      const staged = stageDownloadedCloudBackup({
-        filename,
-        expectedSha256,
-        base64Data,
-        downloadedBy: req.user?.username || 'Super Admin',
-      });
-      return res.json({
-        ...staged,
-        success: true,
-        message: `Cloud backup "${staged.stagedFilename}" downloaded and verified (${staged.verification.tablesCount} tables, integrity: ${staged.verification.integrityCheck}). Ready for explicit Restore confirmation.`,
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return res.status(400).json({ success: false, error: msg });
     }
   }
 );

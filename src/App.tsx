@@ -32,7 +32,7 @@ import {
 import { StaffAndDeliveryWorkspaceView } from './components/staff/StaffAndDeliveryWorkspaceView';
 import { CashBookModuleView } from './components/accounting/CashBookModuleView';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { FirebaseProvider } from './context/FirebaseContext';
+import { FirebaseProvider, useFirebase } from './context/FirebaseContext';
 import { LoginScreen } from './components/auth/LoginScreen';
 import { UserManagementView } from './components/admin/UserManagementView';
 import { MoreOptionsView } from './components/views/MoreOptionsView';
@@ -86,6 +86,14 @@ function AppContent() {
     refreshAuth,
     logout,
   } = useAuth();
+  const {
+    firebaseUser,
+    isAuthReady: firebaseAuthReady,
+    isSigningIn: firebaseSigningIn,
+    signInWithGoogle: signInFirebaseWithGoogle,
+    localSyncStatus,
+  } = useFirebase();
+  const [cloudBannerDismissed, setCloudBannerDismissed] = useState<boolean>(false);
 
   const [activeTab, setActiveTab] = useState<NavTabId>(() => getInitialLandingTab());
   const [previousTab, setPreviousTab] = useState<NavTabId>(() => getInitialLandingTab());
@@ -185,6 +193,7 @@ function AppContent() {
   const [, setHealth] = useState<HealthResponse | null>(null);
   const [operatingModeStatus, setOperatingModeStatus] = useState<OperatingModeStatus | null>(null);
   const [diagnostics, setDiagnostics] = useState<DatabaseDiagnostics | null>(null);
+  const [syncOnline, setSyncOnline] = useState<boolean>(() => offlineSyncManager.getState().isOnline);
   const [tables, setTables] = useState<TableDetail[]>([]);
   const [settings, setSettings] = useState<CompanySettings | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -194,6 +203,12 @@ function AppContent() {
     databaseIdentity?: string;
   } | null>(null);
   const [reconnectingDb, setReconnectingDb] = useState<boolean>(false);
+
+  useEffect(() => {
+    return offlineSyncManager.subscribe((state) => {
+      setSyncOnline(state.isOnline);
+    });
+  }, []);
 
   // Enforce Super Admin and Individual User RBAC Permissions
   const canAccessTab = useCallback(
@@ -426,11 +441,18 @@ function AppContent() {
 
   useEffect(() => {
     const onDbErr = (e: Event) => {
+      try {
+        if (window.localStorage.getItem('ams_system_operating_mode') === 'OFFLINE') {
+          return;
+        }
+      } catch {
+        // ignore storage error
+      }
       const detail = (e as CustomEvent<{ message?: string; databaseIdentity?: string }>).detail;
       setDbConnectionIssue({
         message:
           detail?.message ||
-          'Primary Local SQLite database (D:\\AbrarMedical\\Data\\ams.db) or Local Server cannot be reached.',
+          'Current active database cannot be reached. Reconnect to resume using the same database.',
         databaseIdentity: detail?.databaseIdentity,
       });
     };
@@ -441,15 +463,6 @@ function AppContent() {
       const detail = (e as CustomEvent<{ mode?: string; status?: OperatingModeStatus }>).detail;
       if (detail?.status) {
         setOperatingModeStatus(detail.status);
-        if (detail.status.storage?.localDbConnected === false) {
-          setDbConnectionIssue({
-            message:
-              detail.status.storage.warning ||
-              'Primary Local SQLite database is disconnected.',
-            databaseIdentity: detail.status.storage.activeDatabasePath,
-          });
-          return;
-        }
       }
       if (detail?.mode === 'OFFLINE') {
         setDbConnectionIssue(null);
@@ -1016,7 +1029,7 @@ function AppContent() {
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
           roleName={user?.role}
-          databaseConnected={Boolean(diagnostics?.connected)}
+          databaseConnected={Boolean(diagnostics?.connected || syncOnline)}
           totalTables={tables.length}
           hasUnsavedInvoiceItems={hasUnsavedInvoiceItems}
         />
@@ -1051,6 +1064,15 @@ function AppContent() {
               <RefreshCw className={`w-3.5 h-3.5 ${reconnectingDb ? 'animate-spin' : ''}`} />
               <span>{reconnectingDb ? 'Reconnecting...' : 'Reconnect to Same Database'}</span>
             </button>
+<button
+  type="button"
+  onClick={() => setDbConnectionIssue(null)}
+  className="px-2 py-1.5 rounded-lg bg-rose-800 text-white hover:bg-rose-900 text-lg font-bold"
+  aria-label="Close warning"
+  title="Close warning"
+>
+  ×
+</button>
           </div>
         )}
 
@@ -1070,6 +1092,44 @@ function AppContent() {
             compact={false}
           />
         )}
+
+
+        {/* Non-blocking Manual Cloud Backup Prompt Banner */}
+        {!isFullScreenInvoice &&
+          firebaseAuthReady &&
+          !firebaseUser &&
+          !cloudBannerDismissed && (
+            <div className="bg-amber-50 border-b border-amber-200 text-amber-950 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0 print:hidden">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  {localSyncStatus &&
+                  localSyncStatus.businessDataSummary.salesCount === 0 &&
+                  localSyncStatus.businessDataSummary.purchasesCount === 0 &&
+                  localSyncStatus.businessDataSummary.itemsCount == 0
+                    ? 'Fresh database detected with 0 transactions. Connect your Google Account if you want to manually restore saved Firestore transactions.'
+                    : 'Manual Firestore Cloud Backup is disconnected. Connect your Google Account when you want to manually upload or restore data.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={firebaseSigningIn}
+                  onClick={() => void signInFirebaseWithGoogle()}
+                  className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {firebaseSigningIn ? 'Connecting...' : 'Connect Google Cloud Sync'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCloudBannerDismissed(true)}
+                  className="px-2 py-1 rounded text-amber-800 hover:bg-amber-100 font-semibold cursor-pointer"
+                >
+                  Later
+                </button>
+              </div>
+            </div>
+          )}
 
         {/* Non-Destructive Quick Account & Voucher Shortcuts Bar */}
         {!isSalesInvoiceTab &&

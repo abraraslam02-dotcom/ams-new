@@ -76,8 +76,12 @@ export function formatItemCodeFromParts(
  * so that sequence numbers never go backwards and deleted codes are never reused.
  */
 export function syncItemCodeSequenceWithExistingData(db: Database.Database): void {
+  const existingSeq = db
+    .prepare("SELECT prefix, last_number, pad_length FROM item_code_sequences WHERE sequence_key = 'DEFAULT'")
+    .get() as { prefix: string; last_number: number; pad_length: number } | undefined;
+
   const existingItems = db
-    .prepare('SELECT id, item_code FROM items ORDER BY id ASC')
+    .prepare('SELECT id, item_code FROM items')
     .all() as Array<{ id: number; item_code: string }>;
 
   const insertHistory = db.prepare(`
@@ -85,79 +89,70 @@ export function syncItemCodeSequenceWithExistingData(db: Database.Database): voi
     VALUES (?, ?, ?)
   `);
 
-  let latestPrefix = '';
-  let latestPadLength = 0;
-  let hasItems = false;
-
   const maxByPrefix = new Map<string, number>();
-  let globalMaxNumeric = 0;
+  let highestObservedNumber = -1;
+  let highestObservedPrefix = existingSeq?.prefix ?? '';
+  let highestObservedPadLength = existingSeq?.pad_length ?? 0;
+
+  const considerCode = (rawCode: string, storedNumber = 0): void => {
+    const parsed = parseItemCodePattern(rawCode);
+    if (!parsed) return;
+
+    const number = Math.max(parsed.num, Number(storedNumber || 0));
+    const key = parsed.prefix.toUpperCase();
+    maxByPrefix.set(key, Math.max(maxByPrefix.get(key) || 0, number));
+
+    // Select the prefix belonging to the highest numeric ItemCode, not the
+    // last row returned by SQLite (which may simply be the last inserted item).
+    const currentPrefixMatches = parsed.prefix.toUpperCase() === highestObservedPrefix.toUpperCase();
+    const existingPrefixMatches = parsed.prefix.toUpperCase() === String(existingSeq?.prefix ?? '').toUpperCase();
+    if (
+      number > highestObservedNumber ||
+      (number === highestObservedNumber && existingPrefixMatches && !currentPrefixMatches)
+    ) {
+      highestObservedNumber = number;
+      highestObservedPrefix = parsed.prefix;
+      highestObservedPadLength = parsed.padLength;
+    } else if (number === highestObservedNumber && currentPrefixMatches) {
+      highestObservedPadLength = Math.max(highestObservedPadLength, parsed.padLength);
+    }
+  };
 
   for (const row of existingItems) {
     const code = String(row.item_code || '').trim();
     if (!code) continue;
     const parsed = parseItemCodePattern(code);
-    const seqNum = parsed ? parsed.num : 0;
-    insertHistory.run(code, seqNum, row.id);
-
-    if (parsed) {
-      hasItems = true;
-      latestPrefix = parsed.prefix;
-      latestPadLength = parsed.padLength;
-      const key = parsed.prefix.toUpperCase();
-      const prevMax = maxByPrefix.get(key) || 0;
-      if (parsed.num > prevMax) {
-        maxByPrefix.set(key, parsed.num);
-      }
-      if (parsed.num > globalMaxNumeric) {
-        globalMaxNumeric = parsed.num;
-      }
-    }
+    insertHistory.run(code, parsed?.num ?? 0, row.id);
+    considerCode(code, parsed?.num ?? 0);
   }
 
-  // Also check item_code_history in case items were deleted previously
+  // Include historical codes so a deleted item code is not reused.
   const historyRows = db
     .prepare('SELECT item_code, sequence_number FROM item_code_history')
     .all() as Array<{ item_code: string; sequence_number: number }>;
 
-  for (const h of historyRows) {
-    const parsed = parseItemCodePattern(h.item_code);
-    const num = Math.max(Number(h.sequence_number || 0), parsed ? parsed.num : 0);
-    if (parsed) {
-      const key = parsed.prefix.toUpperCase();
-      const prevMax = maxByPrefix.get(key) || 0;
-      if (num > prevMax) {
-        maxByPrefix.set(key, num);
-      }
-    }
-    if (num > globalMaxNumeric) {
-      globalMaxNumeric = num;
-    }
+  for (const row of historyRows) {
+    considerCode(row.item_code, row.sequence_number);
   }
 
-  const existingSeq = db
-    .prepare("SELECT prefix, last_number, pad_length FROM item_code_sequences WHERE sequence_key = 'DEFAULT'")
-    .get() as { prefix: string; last_number: number; pad_length: number } | undefined;
-
-  const activePrefix = hasItems ? latestPrefix : existingSeq?.prefix ?? '';
-  const activePadLength = hasItems ? latestPadLength : existingSeq?.pad_length ?? 0;
+  const hasObservedCode = highestObservedNumber >= 0;
+  const activePrefix = hasObservedCode ? highestObservedPrefix : (existingSeq?.prefix ?? '');
+  const activePadLength = hasObservedCode ? highestObservedPadLength : (existingSeq?.pad_length ?? 0);
   const prefixMax = maxByPrefix.get(activePrefix.toUpperCase()) || 0;
+  const storedNumberForSamePrefix =
+    String(existingSeq?.prefix ?? '').toUpperCase() === activePrefix.toUpperCase()
+      ? Number(existingSeq?.last_number || 0)
+      : 0;
 
-  let highestNumber = Math.max(
-    existingSeq?.last_number || 0,
-    prefixMax,
-    activePrefix === '' ? globalMaxNumeric : prefixMax
-  );
-
-  if (highestNumber <= 0) {
-    highestNumber = DEFAULT_BASE_NUMBER;
-  }
+  let highestNumber = Math.max(storedNumberForSamePrefix, prefixMax);
+  if (highestNumber <= 0) highestNumber = DEFAULT_BASE_NUMBER;
 
   db.prepare(`
     INSERT INTO item_code_sequences (sequence_key, prefix, last_number, pad_length, updated_at)
     VALUES ('DEFAULT', ?, ?, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(sequence_key) DO UPDATE SET
       prefix = excluded.prefix,
-      last_number = MAX(item_code_sequences.last_number, excluded.last_number),
+      last_number = excluded.last_number,
       pad_length = excluded.pad_length,
       updated_at = CURRENT_TIMESTAMP
   `).run(activePrefix, highestNumber, activePadLength);

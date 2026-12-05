@@ -11,7 +11,6 @@ import {
   updatePersistedOperatingModeState,
   type SystemOperatingMode,
   type LocalBackupStatus,
-  type RestoreStatus,
   type DDriveBackupStatus,
   type CloudSyncStatus,
 } from './operatingModeStore.ts';
@@ -64,10 +63,6 @@ export interface OperatingModeFullStatus {
   lastBackupSizeBytes: number;
   lastBackupSha256: string | null;
   lastBackupError: string | null;
-  lastRestoreAt: string | null;
-  lastRestoreFilename: string | null;
-  lastRestoreStatus: RestoreStatus;
-  lastRestoreMessage: string | null;
   dDriveBackupStatus: DDriveBackupStatus;
   dDriveBackupPath: string | null;
   dDriveBackupError: string | null;
@@ -299,14 +294,10 @@ export function getOperatingModeFullStatus(): OperatingModeFullStatus {
     lastBackupSizeBytes: state.lastBackupSizeBytes,
     lastBackupSha256: state.lastBackupSha256,
     lastBackupError: state.lastBackupError,
-    lastRestoreAt: state.lastRestoreAt || null,
-    lastRestoreFilename: state.lastRestoreFilename || null,
-    lastRestoreStatus: state.lastRestoreStatus || 'Not Run',
-    lastRestoreMessage: state.lastRestoreMessage || null,
     dDriveBackupStatus: state.dDriveBackupStatus || 'Not Run',
     dDriveBackupPath: state.dDriveBackupPath || null,
     dDriveBackupError: state.dDriveBackupError || null,
-    dDriveConfiguredFolder: state.dDriveConfiguredFolder || 'D:\\AbrarMedical\\Backups',
+    dDriveConfiguredFolder: state.dDriveConfiguredFolder || 'D:\\AbrarMedicalStore\\Backups',
     dDriveFolderCheck: dDriveCheck,
     cloudSyncStatus: state.cloudSyncStatus,
     lastSuccessfulCloudSyncAt: state.lastSuccessfulCloudSyncAt,
@@ -721,7 +712,7 @@ export function executeIndependentDDriveBackup(params: {
       status: backup.writtenDirectlyToDDrive ? 'SUCCESS' : 'WARNING',
       details: backup.writtenDirectlyToDDrive
         ? `Verified D Drive backup created at ${backup.dDriveExactFilePath} (${backup.file_size_bytes} bytes, SHA-256: ${backup.sha256})`
-        : `Verified backup ${backup.filename} created (${backup.file_size_bytes} bytes). Direct D Drive status: ${backup.dDriveError || 'Pending browser save to D:\\AbrarMedical\\Backups'}`,
+        : `Verified backup ${backup.filename} created (${backup.file_size_bytes} bytes). Direct D Drive status: ${backup.dDriveError || 'Pending browser save to D:\\AbrarMedicalStore\\Backups'}`,
     });
 
     const message = backup.writtenDirectlyToDDrive
@@ -757,7 +748,7 @@ export function executeIndependentDDriveBackup(params: {
 }
 
 /**
- * Confirms the result of the browser File System Access save to the user's Windows D:\AbrarMedical\Backups folder.
+ * Confirms the result of the browser File System Access save to the user's Windows D:\AbrarMedicalStore\Backups folder.
  */
 export function confirmBrowserDDriveBackupSave(params: {
   success: boolean;

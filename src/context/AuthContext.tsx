@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { User, ModulePermission } from '../types/auth';
 import { api } from '../services/api';
+import { offlineSyncManager } from '../services/offlineSyncManager';
 
 interface AuthContextType {
   user: User | null;

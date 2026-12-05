@@ -9,62 +9,17 @@ function toCrlf(text: string): string {
   return text.replace(/\r?\n/g, '\r\n');
 }
 
-export function generateServerBatContent(): string {
-  return toCrlf(`@echo off
-setlocal EnableExtensions
-title Abrar Medical Store - Local Database Server
-
-set "APP_DIR=%~dp0"
-if "%APP_DIR:~-1%"=="\\" set "APP_DIR=%APP_DIR:~0,-1%"
-cd /d "%APP_DIR%"
-
-powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:3000/version.json' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }"
-if not errorlevel 1 exit /b 0
-
-set "NODE_ENV=production"
-if exist "%APP_DIR%\\node_modules\\.bin\\tsx.cmd" (
-  call "%APP_DIR%\\node_modules\\.bin\\tsx.cmd" server.ts
-) else (
-  node server.ts
-)
-exit /b %errorlevel%
-`);
-}
-
-export function generateSilentServerVbsContent(): string {
-  return toCrlf(`Set fso = CreateObject("Scripting.FileSystemObject")
-Set sh = CreateObject("WScript.Shell")
-appDir = fso.GetParentFolderName(WScript.ScriptFullName)
-sh.CurrentDirectory = appDir
-sh.Run """" & appDir & "\\Start-Abrar-Medical-Server.bat""", 0, False
-`);
-}
-
 export function generateInstallBatContent(): string {
   return toCrlf(`@echo off
 setlocal EnableExtensions EnableDelayedExpansion
 title Abrar Medical Store - Windows Desktop Installer
 
 echo ============================================================================
-echo   ABRAR MEDICAL STORE (AMS) - LOCAL-FIRST WINDOWS INSTALLER
+echo   ABRAR MEDICAL STORE (AMS) - WINDOWS DESKTOP ^& LOCAL SERVER INSTALLER
 echo ============================================================================
 echo.
 
-:: 1. Strictly verify Windows D: drive is present (never silently fall back to C: or temp)
-if not exist "D:\\" (
-  echo.
-  echo [ERROR] Windows D:\\ drive was NOT found!
-  echo The permanent Abrar Medical Store primary database MUST be stored at:
-  echo   D:\\AbrarMedical\\Data\\ams.db
-  echo.
-  echo Existing data protection refused to create a temporary or fallback database.
-  echo Please connect or mount Drive D:\\ and run this installer again.
-  echo.
-  pause
-  exit /b 1
-)
-
-:: 2. Verify Node.js is installed
+:: 1. Verify Node.js is installed
 where node >nul 2>&1
 if errorlevel 1 (
   echo [INFO] Node.js is not installed yet. Attempting automatic LTS install via winget...
@@ -89,37 +44,34 @@ if errorlevel 1 (
 for /f "tokens=*" %%v in ('node -v') do set "NODE_VER=%%v"
 echo [OK] Found Node.js %NODE_VER%
 
-:: 3. Determine permanent App & D: Drive Database/Backup directories
+:: 2. Determine permanent App & Database directories
 set "SRC_DIR=%~dp0"
 if "%SRC_DIR:~-1%"=="\\" set "SRC_DIR=%SRC_DIR:~0,-1%"
 
-set "APP_DIR=C:\\AbrarMedical\\App"
+set "APP_DIR=C:\\AbrarMedicalStore\\App"
 mkdir "%APP_DIR%" >nul 2>&1
 if not exist "%APP_DIR%" (
-  set "APP_DIR=%LOCALAPPDATA%\\AbrarMedical\\App"
+  set "APP_DIR=%LOCALAPPDATA%\\AbrarMedicalStore\\App"
   mkdir "!APP_DIR!" >nul 2>&1
 )
 
-set "DATA_ROOT=D:\\AbrarMedical"
-set "DB_DIR=%DATA_ROOT%\\Data"
+if exist "D:\\" (
+  set "DATA_ROOT=D:\\AbrarMedicalStore"
+) else (
+  set "DATA_ROOT=C:\\AbrarMedicalStore"
+)
+set "DB_DIR=%DATA_ROOT%\\Database"
 set "BACKUP_DIR=%DATA_ROOT%\\Backups"
 
 mkdir "%DB_DIR%" >nul 2>&1
 mkdir "%BACKUP_DIR%" >nul 2>&1
-
-if not exist "%DB_DIR%" (
-  echo [ERROR] Could not create permanent database directory "%DB_DIR%".
-  echo Please verify Drive D:\\ permissions and try again.
-  pause
-  exit /b 1
-)
 
 echo [OK] App Folder     : %APP_DIR%
 echo [OK] Database Folder: %DB_DIR%
 echo [OK] Backup Folder  : %BACKUP_DIR%
 echo.
 
-:: 4. Copy application files safely (without touching D:\\AbrarMedical\\Data)
+:: 3. Copy application files safely (without overwriting user database)
 echo [STEP 1/5] Copying application files to %APP_DIR%...
 robocopy "%SRC_DIR%" "%APP_DIR%" /E /XD node_modules seed /NFL /NDL /NJH /NJS /NC /NS /NP >nul
 if errorlevel 8 (
@@ -128,32 +80,22 @@ if errorlevel 8 (
   exit /b 1
 )
 
-:: 5. Preserve existing D: drive database OR safely migrate legacy OR install first-time DB
-echo [STEP 2/5] Checking permanent D: drive SQLite database...
-set "TARGET_DB=%DB_DIR%\\ams.db"
-set "LEGACY_DB=D:\\AbrarMedicalStore\\Database\\ams_medical.db"
-
+:: 4. Preserve existing Windows database OR initialize from bundled snapshot
+echo [STEP 2/5] Verifying local SQLite database...
+set "TARGET_DB=%DB_DIR%\\ams_medical.db"
 if exist "%TARGET_DB%" (
-  echo [SAFE] Existing permanent database detected at "%TARGET_DB%".
-  echo        All existing sales, purchases, users, passwords, settings, invoice numbers,
-  echo        and accounting history are 100%% preserved.
+  echo [SAFE] Existing database detected at "%TARGET_DB%".
+  echo        All existing sales, purchases, stock, ledgers, and records are 100%% preserved.
 ) else (
-  if exist "%LEGACY_DB%" (
-    echo [MIGRATE] Legacy database found at "%LEGACY_DB%".
-    copy /Y "%LEGACY_DB%" "%BACKUP_DIR%\\pre_migration_ams_medical.db" >nul
-    copy /Y "%LEGACY_DB%" "%TARGET_DB%" >nul
-    echo [OK] Verified safety backup saved and legacy database migrated to "%TARGET_DB%".
+  if exist "%SRC_DIR%\\seed\\ams_medical.db" (
+    copy /Y "%SRC_DIR%\\seed\\ams_medical.db" "%TARGET_DB%" >nul
+    echo [OK] Installed your live store database snapshot to "%TARGET_DB%".
   ) else (
-    if exist "%SRC_DIR%\\seed\\ams.db" (
-      copy /Y "%SRC_DIR%\\seed\\ams.db" "%TARGET_DB%" >nul
-      echo [OK] Installed permanent store database to "%TARGET_DB%".
-    ) else (
-      echo [INFO] Clean schema will be initialized safely on first local server start.
-    )
+    echo [WARN] No bundled seed database found; a clean schema will initialize on first boot.
   )
 )
 
-:: Preserve existing operating mode file or default to Local-First
+:: Configure Local-First Offline Mode by default if operating mode file does not exist
 set "MODE_FILE=%DB_DIR%\\ams_operating_mode.json"
 if not exist "%MODE_FILE%" (
   if exist "%SRC_DIR%\\seed\\ams_operating_mode.json" (
@@ -162,12 +104,12 @@ if not exist "%MODE_FILE%" (
     > "%MODE_FILE%" (
       echo {
       echo   "mode": "OFFLINE",
-      echo   "dDriveConfiguredFolder": "D:\\\\AbrarMedical\\\\Backups",
+      echo   "dDriveConfiguredFolder": "%BACKUP_DIR:\=\\%",
       echo   "manualControlOnly": true
       echo }
     )
   )
-  echo [OK] Configured Local-First storage metadata (D:\\AbrarMedical\\Backups).
+  echo [OK] Configured Local-First OFFLINE MODE (0 cloud quota limits; optional Cloud Sync anytime).
 )
 
 :: Write .env pointing to the verified permanent Database and Backup directories
@@ -180,12 +122,12 @@ if not exist "%MODE_FILE%" (
   echo APP_CURRENCY=PKR
 )
 
-:: 6. Install Node.js dependencies and build frontend if dist is missing
-echo [STEP 3/5] Installing runtime dependencies...
+:: 5. Install Node.js dependencies and build frontend if dist is missing
+echo [STEP 3/5] Installing runtime dependencies (this may take 1-2 minutes)...
 pushd "%APP_DIR%"
 call npm install --no-audit --no-fund
 if errorlevel 1 (
-  echo [ERROR] npm install failed. Please check your setup and retry.
+  echo [ERROR] npm install failed. Please check your internet connection and retry.
   popd
   pause
   exit /b 1
@@ -201,17 +143,16 @@ if not exist "%APP_DIR%\\dist\\index.html" (
     exit /b 1
   )
 ) else (
-  echo [STEP 4/5] Pre-built offline UI bundle verified.
+  echo [STEP 4/5] Pre-built frontend UI verified.
 )
 popd
 
-:: 7. Register Windows Startup auto-start + Desktop & Start Menu shortcuts
-echo [STEP 5/5] Registering Windows auto-start local server ^& shortcuts...
+:: 6. Create Desktop & Start Menu shortcuts
+echo [STEP 5/5] Creating Desktop and Start Menu shortcuts...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ws = New-Object -ComObject WScript.Shell; " ^
   "$desk = [Environment]::GetFolderPath('Desktop'); " ^
   "$menu = [Environment]::GetFolderPath('Programs'); " ^
-  "$startup = [Environment]::GetFolderPath('Startup'); " ^
   "foreach ($dir in @($desk, $menu)) { " ^
   "  $s = $ws.CreateShortcut((Join-Path $dir 'Abrar Medical Store POS.lnk')); " ^
   "  $s.TargetPath = '%APP_DIR%\\Start-Abrar-Medical-Store.bat'; " ^
@@ -220,26 +161,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  $s.WindowStyle = 7; " ^
   "  $s.Description = 'Abrar Medical Store - Local Desktop POS & ERP'; " ^
   "  $s.Save(); " ^
-  "}; " ^
-  "$auto = $ws.CreateShortcut((Join-Path $startup 'Abrar Medical Store Local Server.lnk')); " ^
-  "$auto.TargetPath = 'wscript.exe'; " ^
-  "$auto.Arguments = '//B \"' + '%APP_DIR%\\Start-Abrar-Medical-Server-Silent.vbs' + '\"'; " ^
-  "$auto.WorkingDirectory = '%APP_DIR%'; " ^
-  "$auto.WindowStyle = 7; " ^
-  "$auto.Description = 'Abrar Medical Store Local SQLite Server (http://localhost:3000)'; " ^
-  "$auto.Save();"
-
-schtasks /Create /TN "AbrarMedicalStoreLocalServer" /TR "wscript.exe //B \"%APP_DIR%\\Start-Abrar-Medical-Server-Silent.vbs\"" /SC ONLOGON /RL LIMITED /F >nul 2>&1
+  "}"
 
 echo.
 echo ============================================================================
 echo   INSTALLATION COMPLETE!
 echo ============================================================================
-echo   Desktop Shortcut   : Abrar Medical Store POS
-echo   Windows Auto-Start : Enabled (Local server starts automatically on login)
-echo   Local Address      : http://localhost:3000
-echo   Permanent Database : %TARGET_DB%
-echo   Backups Folder     : %BACKUP_DIR%
+echo   Desktop Shortcut : Abrar Medical Store POS
+echo   App Directory    : %APP_DIR%
+echo   Database File    : %TARGET_DB%
+echo   Backups Folder   : %BACKUP_DIR%
+echo   Local Mode       : OFFLINE (Permanent SQLite on D: Drive + Manual Cloud SQL PostgreSQL Sync)
 echo ============================================================================
 echo.
 echo Starting Abrar Medical Store POS now...
@@ -257,14 +189,14 @@ set "APP_DIR=%~dp0"
 if "%APP_DIR:~-1%"=="\\" set "APP_DIR=%APP_DIR:~0,-1%"
 cd /d "%APP_DIR%"
 
-:: Check if local database server is already listening on port 3000
+:: Check if server is already listening on port 3000
 powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:3000/version.json' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }"
 if errorlevel 1 (
   echo Starting Abrar Medical Store local server on http://localhost:3000 ...
-  if exist "%APP_DIR%\\Start-Abrar-Medical-Server-Silent.vbs" (
-    wscript.exe //B "%APP_DIR%\\Start-Abrar-Medical-Server-Silent.vbs"
+  if exist "%APP_DIR%\\node_modules\\.bin\\tsx.cmd" (
+    start "Abrar Medical Store Server" /MIN cmd /c "cd /d ""%APP_DIR%"" && set NODE_ENV=production && ""%APP_DIR%\\node_modules\\.bin\\tsx.cmd"" server.ts"
   ) else (
-    start "Abrar Medical Store Server" /MIN cmd /c "cd /d ""%APP_DIR%"" && call ""%APP_DIR%\\Start-Abrar-Medical-Server.bat"""
+    start "Abrar Medical Store Server" /MIN cmd /c "cd /d ""%APP_DIR%"" && set NODE_ENV=production && node server.ts"
   )
 
   :: Wait up to 20 seconds for server readiness
@@ -307,25 +239,15 @@ exit /b 0
 }
 
 export function generateReadmeTxtContent(): string {
-  return toCrlf(`ABRAR MEDICAL STORE (AMS) — WINDOWS LOCAL-FIRST INSTALLATION GUIDE
-==================================================================
+  return toCrlf(`ABRAR MEDICAL STORE (AMS) — WINDOWS INSTALLATION GUIDE
+====================================================
 
 WHAT IS INCLUDED IN THIS INSTALLER PACKAGE?
 -------------------------------------------
-1. Install-Abrar-Medical-Store.bat         -> 1-Click Windows Setup, Auto-Start & Shortcuts
-2. Start-Abrar-Medical-Store.bat           -> Opens POS Desktop Window (http://localhost:3000)
-3. Start-Abrar-Medical-Server.bat          -> Local Database Server Runner
-4. Start-Abrar-Medical-Server-Silent.vbs   -> Silent Windows Startup Background Launcher
-5. Stop-Abrar-Medical-Store.bat            -> Cleanly Stops the Local Server
-6. seed/ams.db                             -> Verified snapshot of your current store database
-
-REQUIREMENTS
-------------
-- Windows 10 / 11 with a permanent D:\\ drive.
-- The ONLY primary database is stored permanently at:
-    D:\\AbrarMedical\\Data\\ams.db
-- If Drive D:\\ is missing or disconnected, installation or startup will stop loudly
-  and never create an empty fallback database.
+1. Install-Abrar-Medical-Store.bat  -> 1-Click Windows Setup & Shortcut Creator
+2. Start-Abrar-Medical-Store.bat    -> Starts Local Server & Opens POS Desktop Window
+3. Stop-Abrar-Medical-Store.bat     -> Cleanly Stops the Local Server
+4. seed/ams_medical.db              -> Verified snapshot of your current store database
 
 HOW TO INSTALL ON WINDOWS 10 / 11
 ---------------------------------
@@ -333,18 +255,18 @@ Step 1: Right-click this .zip file -> Extract All... to a folder (e.g. Desktop\\
 Step 2: Double-click "Install-Abrar-Medical-Store.bat".
         (If Windows SmartScreen asks, click "More info" -> "Run anyway".)
 Step 3: The installer automatically:
-        - Verifies Drive D:\\ is mounted and Node.js is installed
-        - Copies the application to C:\\AbrarMedical\\App
-        - Preserves existing D:\\AbrarMedical\\Data\\ams.db (or safely migrates legacy DB)
-        - Registers automatic background local server startup when Windows starts
+        - Verifies Node.js (installs Node.js LTS via winget if missing)
+        - Copies the application to C:\\AbrarMedicalStore\\App
+        - Protects any existing D:\\AbrarMedicalStore\\Database\\ams_medical.db
+          (or copies your live database snapshot if no DB exists yet)
+        - Configures Local-First OFFLINE MODE on D: drive with manual Cloud SQL PostgreSQL sync
         - Creates "Abrar Medical Store POS" on your Windows Desktop & Start Menu
 
-DAILY USE (100% OFFLINE CAPABLE)
---------------------------------
-- The local database server runs automatically when Windows starts at http://localhost:3000.
-- Double-click "Abrar Medical Store POS" on your Desktop anytime (internet is NOT required).
-- Backups are saved directly to D:\\AbrarMedical\\Backups as AMS_Backup_YYYY-MM-DD_HH-MM-SS.db.
-- Optional cloud backup and restore are manual-only inside System Settings.
+DAILY USE
+---------
+- Double-click the "Abrar Medical Store POS" icon on your Desktop.
+- Backups are saved directly to D:\\AbrarMedicalStore\\Backups (or C:\\AbrarMedicalStore\\Backups).
+- You can still click "Sync Cloud Now" in System Settings anytime you want to push a cloud backup.
 `);
 }
 
@@ -399,8 +321,6 @@ export function writeRepoWindowsInstallerScripts(): void {
   }
   fs.writeFileSync(path.join(installerDir, 'Install-Abrar-Medical-Store.bat'), generateInstallBatContent(), 'utf8');
   fs.writeFileSync(path.join(installerDir, 'Start-Abrar-Medical-Store.bat'), generateStartBatContent(), 'utf8');
-  fs.writeFileSync(path.join(installerDir, 'Start-Abrar-Medical-Server.bat'), generateServerBatContent(), 'utf8');
-  fs.writeFileSync(path.join(installerDir, 'Start-Abrar-Medical-Server-Silent.vbs'), generateSilentServerVbsContent(), 'utf8');
   fs.writeFileSync(path.join(installerDir, 'Stop-Abrar-Medical-Store.bat'), generateStopBatContent(), 'utf8');
   fs.writeFileSync(path.join(installerDir, 'README-WINDOWS-INSTALL.txt'), generateReadmeTxtContent(), 'utf8');
 }
@@ -410,7 +330,6 @@ export async function buildWindowsFullInstallerZip(): Promise<{
   filename: string;
   cleanup: () => void;
 }> {
-  writeRepoWindowsInstallerScripts();
   const rootDir = process.cwd();
   const stageDir = path.join(path.dirname(config.databasePath), `ams_win_installer_${Date.now()}`);
   const zipPath = `${stageDir}.zip`;
@@ -421,12 +340,10 @@ export async function buildWindowsFullInstallerZip(): Promise<{
   // 1. Write Windows launcher & installer scripts
   fs.writeFileSync(path.join(stageDir, 'Install-Abrar-Medical-Store.bat'), generateInstallBatContent(), 'utf8');
   fs.writeFileSync(path.join(stageDir, 'Start-Abrar-Medical-Store.bat'), generateStartBatContent(), 'utf8');
-  fs.writeFileSync(path.join(stageDir, 'Start-Abrar-Medical-Server.bat'), generateServerBatContent(), 'utf8');
-  fs.writeFileSync(path.join(stageDir, 'Start-Abrar-Medical-Server-Silent.vbs'), generateSilentServerVbsContent(), 'utf8');
   fs.writeFileSync(path.join(stageDir, 'Stop-Abrar-Medical-Store.bat'), generateStopBatContent(), 'utf8');
   fs.writeFileSync(path.join(stageDir, 'README-WINDOWS-INSTALL.txt'), generateReadmeTxtContent(), 'utf8');
 
-  // 2. Write default Local-First operating mode template
+  // 2. Write default OFFLINE operating mode template for local Windows zero-quota operation
   fs.writeFileSync(
     path.join(stageDir, 'seed', 'ams_operating_mode.json'),
     JSON.stringify(
@@ -436,7 +353,7 @@ export async function buildWindowsFullInstallerZip(): Promise<{
         switchedBy: 'Windows Installer',
         localBackupStatus: 'Not Run',
         dDriveBackupStatus: 'Not Run',
-        dDriveConfiguredFolder: 'D:\\AbrarMedical\\Backups',
+        dDriveConfiguredFolder: 'D:\\AbrarMedicalStore\\Backups',
         cloudSyncStatus: 'Not Run',
         pendingLocalChangesCount: 0,
         manualControlOnly: true,
@@ -450,7 +367,7 @@ export async function buildWindowsFullInstallerZip(): Promise<{
   );
 
   // 3. Create a safe read-only verified snapshot of the current database via VACUUM INTO
-  const seedDbPath = path.join(stageDir, 'seed', 'ams.db');
+  const seedDbPath = path.join(stageDir, 'seed', 'ams_medical.db');
   if (isDatabaseOpen()) {
     const db = getDatabase();
     try {

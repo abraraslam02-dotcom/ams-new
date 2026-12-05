@@ -1,0 +1,14 @@
+AMS - Windows par install karne ke 3 kaam
+==========================================
+1) Apni Abrar_Backup.db file ko "seed" folder mein rakhein aur naam
+   badal kar  ams_medical.db  kar dein.   (seed\ams_medical.db)
+2) Install-Abrar-Medical-Store.bat par double-click karein
+   (internet chahiye, 1-2 minute lagte hain).
+3) Desktop par bane "Abrar Medical Store POS" icon se app kholein.
+
+Data D:\AbrarMedicalStore\Database mein rahega. Restart par wahi data
+dobara khulega. Cloud sync sirf manual rahega.
+
+Agar D:\AbrarMedicalStore\Database\ams_medical.db pehle se bani ho
+(khali bhi), installer usay nahi chhoota. Us surat mein pehle app band
+karke wo khali file delete kar dein, phir install dobara chalayein.

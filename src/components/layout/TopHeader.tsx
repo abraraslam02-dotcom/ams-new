@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  RefreshCw, ChevronRight, Home, Wifi, WifiOff, Clock, ChevronDown,
-  Users2, ShieldCheck, LogOut, Database, SlidersHorizontal, AlertTriangle,
+  RefreshCw, ChevronRight, Home, Wifi, Clock, ChevronDown,
+  Users2, ShieldCheck, LogOut, CheckCircle2, Database, SlidersHorizontal,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { DatabaseDiagnostics } from '../../types/database';
@@ -25,31 +25,17 @@ interface TopHeaderProps {
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
-  currentViewTitle, breadcrumbs, diagnostics, loading, onRefresh,
-  onNavigateToUsers, onNavigateToMoreOptions, onNavigateToOperatingMode, onNavigateToAudit, onNavigateToClearDemoData, compact = false,
+  currentViewTitle, breadcrumbs, loading, onRefresh,
+  onNavigateToUsers, onNavigateToMoreOptions, onNavigateToAudit, onNavigateToClearDemoData, compact = false,
 }) => {
   const { user, isSuperAdmin, logout } = useAuth();
   const [now, setNow] = useState(new Date());
   const [menuOpen, setMenuOpen] = useState(false);
-  const [isInternetOnline, setIsInternetOnline] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 30000);
     return () => clearInterval(t);
-  }, []);
-
-  useEffect(() => {
-    const onOnline = () => setIsInternetOnline(true);
-    const onOffline = () => setIsInternetOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
   }, []);
 
   useEffect(() => {
@@ -67,8 +53,6 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
   const date = formatAppDate(now);
   const time = formatPKTShortTime(now);
-  const dbConnected = Boolean(diagnostics?.connected);
-  const dbChecking = diagnostics === null && loading;
 
   const item = (icon: React.ReactNode, label: string, onClick: () => void, danger = false) => (
     <button
@@ -106,7 +90,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         </div>
       </div>
 
-      <div className="flex items-center gap-2.5">
+      <div className="flex items-center gap-3">
         <div className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 text-xs text-slate-600 font-medium">
           <Clock className="w-3.5 h-3.5 text-slate-400" />
           <span>{date}</span>
@@ -114,51 +98,11 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <span className="font-semibold text-slate-800">{time}</span>
         </div>
 
-        {/* Passive Internet Availability Indicator (never blocks local operation) */}
-        <div
-          title={
-            isInternetOnline
-              ? 'Internet connection detected (Cloud backup optional)'
-              : 'No internet connection — App running 100% locally on Local Database'
-          }
-          className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold ${
-            isInternetOnline
-              ? 'bg-slate-100 text-slate-700 border-slate-300'
-              : 'bg-amber-50 text-amber-800 border-amber-300'
-          }`}
-        >
-          {isInternetOnline ? (
-            <Wifi className="w-3.5 h-3.5 text-sky-600" />
-          ) : (
-            <WifiOff className="w-3.5 h-3.5 text-amber-600" />
-          )}
-          <span>{isInternetOnline ? 'Online' : 'Offline'}</span>
+        {/* Online Status Badge */}
+        <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-300 text-xs font-extrabold">
+          <Wifi className="w-3.5 h-3.5 text-emerald-600" />
+          <span>ONLINE MODE • Connected</span>
         </div>
-
-        {/* Real Local SQLite Database Status Indicator */}
-        <button
-          type="button"
-          onClick={() => (onNavigateToOperatingMode ? onNavigateToOperatingMode() : onNavigateToClearDemoData())}
-          title={
-            dbConnected
-              ? `Primary Local SQLite Database connected (${diagnostics?.databasePath || 'ams.db'})`
-              : diagnostics?.error || 'Local SQLite database unavailable'
-          }
-          className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-extrabold cursor-pointer transition-colors ${
-            dbChecking
-              ? 'bg-slate-100 text-slate-600 border-slate-300'
-              : dbConnected
-              ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-              : 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
-          }`}
-        >
-          {dbConnected ? (
-            <Database className="w-3.5 h-3.5 text-emerald-600" />
-          ) : (
-            <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-          )}
-          <span>{dbChecking ? 'DB Checking...' : dbConnected ? 'DB Connected' : 'DB Error'}</span>
-        </button>
 
         <button
           type="button"

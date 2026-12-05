@@ -31,6 +31,7 @@ import {
   Phone,
 } from 'lucide-react';
 import { api } from '../../services/api';
+import { offlineStorage } from '../../services/offlineStorage';
 import { useAuth } from '../../context/AuthContext';
 import {
   CashBookTransactionType,
@@ -113,9 +114,9 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
 
   // Date Range state (defaults to today)
   const todayStr = getPakistanDateISO();
-  const [startDate, setStartDate] = useState<string>(todayStr);
+  const [startDate, setStartDate] = useState<string>('2000-01-01');
   const [endDate, setEndDate] = useState<string>(todayStr);
-  const [activeDatePreset, setActiveDatePreset] = useState<'today' | 'yesterday' | 'week' | 'month' | 'custom'>('today');
+  const [activeDatePreset, setActiveDatePreset] = useState<'today' | 'yesterday' | 'week' | 'month' | 'custom'>('custom');
 
   // Active Tab
   const [activeTab, setActiveTab] = useState<
@@ -294,10 +295,19 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         page: registerPage,
         pageSize,
       });
-      setVouchers(res.data || []);
-      setTotalVouchers(res.totalCount || 0);
+      // Server responses use `data`; offline IndexedDB fallback uses `vouchers`.
+      const voucherRows = Array.isArray(res.data)
+        ? res.data
+        : Array.isArray(res.vouchers)
+          ? res.vouchers
+          : [];
+      setVouchers(voucherRows);
+      setTotalVouchers(
+        Number(res.totalCount ?? res.pagination?.total ?? voucherRows.length) || 0
+      );
     } catch (err: unknown) {
       console.error(err);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   }, [filterSearch, startDate, endDate, filterType, filterCategory, filterAccount, registerPage]);
 
@@ -904,14 +914,14 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
       const headId = Number(v?.head_account_id || 0);
       if (headId > 0) {
         try {
-          const accRes = await api.getAccountDetails(headId);
-          const matched = accRes?.account || accRes;
+          const localAccounts = await offlineStorage.getAll<any>('accounts');
+          const matched = localAccounts.find((a) => Number(a?.id) === headId);
           const phone = String(
             matched?.phone || matched?.mobile || matched?.whatsapp_number || ''
           ).trim();
           if (phone) return phone;
         } catch {
-          // ignore account lookup failure
+          // ignore IndexedDB lookup failure
         }
       }
       return syncPhone;

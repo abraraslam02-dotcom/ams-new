@@ -28,16 +28,17 @@ import {
   checkDatabaseConnection,
   getDatabase,
   closeDatabaseConnection,
-  isDatabaseOpen,
+  getWasDatabaseQuarantinedOnBoot,
 } from './server/db/connection.ts';
 import { ensureAuthTables } from './server/services/authService.ts';
 import { reconcileHeldAndDuplicateLedgerEntries } from './server/services/ledgerIntegrityService.ts';
 import {
   initCloudPersistence,
   cloudPersistenceMiddleware,
+  runPreDeploymentSafetyChecks,
   stopCloudPersistenceBackgroundLoop,
 } from './server/services/cloudPersistenceService.ts';
-import { getSystemOperatingMode } from './server/services/operatingModeStore.ts';
+import { isOfflineOperatingMode, getSystemOperatingMode } from './server/services/operatingModeStore.ts';
 import { syncModeMetadataToDb } from './server/services/operatingModeService.ts';
 import { handleServeProductImage } from './server/services/productMediaService.ts';
 import { getBuildMetadata } from './server/utils/buildInfo.ts';
@@ -88,49 +89,55 @@ async function startServer() {
     return counts;
   };
 
-  let dbStartupError: string | null = null;
+  let deferredBootVerificationForCloudRecovery = false;
 
   try {
     const activeDb = getDatabase();
-    const preBootCounts = captureCoreTableCounts(activeDb);
-    const migration = runMigrations();
-    console.log(`[AMS DB] ${migration.message}`);
-
-    const postBootCounts = captureCoreTableCounts(getDatabase());
-    const droppedTables = Object.keys(preBootCounts).filter(
-      (tbl) => preBootCounts[tbl] > 0 && postBootCounts[tbl] < preBootCounts[tbl]
-    );
-    if (droppedTables.length > 0) {
-      throw new Error(
-        `[AMS Publish Guard] Aborted boot because migration caused unexpected record drop in [${droppedTables.join(', ')}] (${JSON.stringify(preBootCounts)} -> ${JSON.stringify(postBootCounts)}).`
+    if (getWasDatabaseQuarantinedOnBoot()) {
+      deferredBootVerificationForCloudRecovery = true;
+      console.warn(
+        '[AMS DB] Local database file failed integrity verification and was safely quarantined. Please restore from a verified local backup or run manual Cloud SQL PostgreSQL sync.'
       );
+    } else {
+      const preBootCounts = captureCoreTableCounts(activeDb);
+      const migration = runMigrations();
+      console.log(`[AMS DB] ${migration.message}`);
+
+      const postBootCounts = captureCoreTableCounts(getDatabase());
+      const droppedTables = Object.keys(preBootCounts).filter(
+        (tbl) => preBootCounts[tbl] > 0 && postBootCounts[tbl] < preBootCounts[tbl]
+      );
+      if (droppedTables.length > 0) {
+        throw new Error(
+          `[AMS Publish Guard] Aborted boot because migration caused unexpected record drop in [${droppedTables.join(', ')}] (${JSON.stringify(preBootCounts)} -> ${JSON.stringify(postBootCounts)}).`
+        );
+      }
+
+      ensureAuthTables(getDatabase());
+      const auditReport = reconcileHeldAndDuplicateLedgerEntries();
+      if (
+        auditReport.removedNonPostedSaleJEs > 0 ||
+        auditReport.removedNonPostedPurchaseJEs > 0 ||
+        auditReport.removedDuplicateSaleJEs > 0 ||
+        auditReport.removedDuplicatePurchaseJEs > 0 ||
+        auditReport.recalculatedAccounts > 0
+      ) {
+        console.log('[AMS Ledger Audit]', auditReport);
+      }
+
+      const verifiedCounts = captureCoreTableCounts(getDatabase());
+      console.log(
+        `[AMS Publish Guard] Record count verification passed: items=${verifiedCounts.items}, accounts=${verifiedCounts.accounts}, sales=${verifiedCounts.sales}, purchases=${verifiedCounts.purchases}, inventory=${verifiedCounts.inventory}, users=${verifiedCounts.users}`
+      );
+
+      const connectionTest = checkDatabaseConnection();
+      console.log(`[AMS DB] Connection verification: ${connectionTest.connected ? 'SUCCESS' : 'FAILED'}`);
+      console.log(`[AMS DB] Storage: ${connectionTest.databasePath} (${connectionTest.fileSizeBytes} bytes)`);
+      console.log(`[AMS DB] Journal Mode: ${connectionTest.journalMode}, Foreign Keys: ${connectionTest.foreignKeysEnabled}`);
+      console.log(`[AMS DB] Verified Tables: ${connectionTest.tables.length} tables active and ready`);
     }
-
-    ensureAuthTables(getDatabase());
-    const auditReport = reconcileHeldAndDuplicateLedgerEntries();
-    if (
-      auditReport.removedNonPostedSaleJEs > 0 ||
-      auditReport.removedNonPostedPurchaseJEs > 0 ||
-      auditReport.removedDuplicateSaleJEs > 0 ||
-      auditReport.removedDuplicatePurchaseJEs > 0 ||
-      auditReport.recalculatedAccounts > 0
-    ) {
-      console.log('[AMS Ledger Audit]', auditReport);
-    }
-
-    const verifiedCounts = captureCoreTableCounts(getDatabase());
-    console.log(
-      `[AMS Publish Guard] Record count verification passed: items=${verifiedCounts.items}, accounts=${verifiedCounts.accounts}, sales=${verifiedCounts.sales}, purchases=${verifiedCounts.purchases}, inventory=${verifiedCounts.inventory}, users=${verifiedCounts.users}`
-    );
-
-    const connectionTest = checkDatabaseConnection();
-    console.log(`[AMS DB] Connection verification: ${connectionTest.connected ? 'SUCCESS' : 'FAILED'}`);
-    console.log(`[AMS DB] Storage: ${connectionTest.databasePath} (${connectionTest.fileSizeBytes} bytes)`);
-    console.log(`[AMS DB] Journal Mode: ${connectionTest.journalMode}, Foreign Keys: ${connectionTest.foreignKeysEnabled}`);
-    console.log(`[AMS DB] Verified Tables: ${connectionTest.tables.length} tables active and ready`);
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
-    dbStartupError = errorMsg;
     console.error(`[AMS DB ERROR] Migration or connection failed: ${errorMsg}`);
     if (errorMsg.includes('[AMS Publish Guard]') || errorMsg.includes('pre-migration safety backup')) {
       throw err;
@@ -453,34 +460,7 @@ self.addEventListener('fetch', (event) => {
     res.status(200).end(getDynamicSwScript());
   });
 
-  // Fail clearly with HTTP 503 if permanent local database is unavailable or failed integrity verification
-  app.use('/api', (req, res, next) => {
-    const urlPath = req.path || '';
-    if (
-      urlPath === '/system/health' ||
-      urlPath === '/system/reconnect-db' ||
-      urlPath === '/version'
-    ) {
-      return next();
-    }
-    if (!isDatabaseOpen()) {
-      const diag = checkDatabaseConnection();
-      if (!diag.connected) {
-        return res.status(503).json({
-          success: false,
-          dbConnectionError: true,
-          databasePath: config.databasePath,
-          error:
-            diag.error ||
-            dbStartupError ||
-            `Primary local database (${config.databasePath}) is unavailable. Ensure D: drive is connected and database integrity is valid.`,
-        });
-      }
-    }
-    return next();
-  });
-
-  // Track local SQLite mutations durably for optional manual Firebase sync
+  // Synchronize all API operations with permanent Cloud SQL database across Dev, Published, Computer & Mobile
   app.use('/api', cloudPersistenceMiddleware);
 
   // Serve uploaded Product & Variant pictures cleanly for <img> tags & print previews
@@ -665,14 +645,45 @@ self.addEventListener('fetch', (event) => {
 
   const server = app.listen(config.port, '0.0.0.0', () => {
     const activeOperatingMode = getSystemOperatingMode();
-    console.log(`[AMS Ready] Local Database Server listening on http://localhost:${config.port}`);
+    console.log(`[AMS Ready] Listening on http://0.0.0.0:${config.port}`);
     console.log(
-      `[AMS DB] Permanent Primary SQLite Database: ${config.databasePath} (Operating Mode: ${activeOperatingMode}, Local-First — Zero Cloud Dependency)`
+      `[AMS Mode] System Operating Mode: ${activeOperatingMode} MODE (Manual Control Only for Backup & Cloud Sync)`
     );
 
-    if (isDatabaseOpen()) {
-      void initCloudPersistence();
-      syncModeMetadataToDb();
+    syncModeMetadataToDb();
+
+    if (isOfflineOperatingMode()) {
+      console.log(
+        `[AMS Mode] Starting in OFFLINE MODE — using permanent local SQLite database (${config.databasePath}) with 0 Cloud Database requests.`
+      );
+    } else {
+      void (async () => {
+        try {
+          await initCloudPersistence();
+          const safetyReport = await runPreDeploymentSafetyChecks();
+          console.log(`[AMS Deployment Safety] ${safetyReport.message}`);
+          if (safetyReport.localIntegrityOk) {
+            const activeDbAfterSafety = getDatabase();
+            const hasCompanySettings = activeDbAfterSafety
+              .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='company_settings'")
+              .get();
+            if (!hasCompanySettings) {
+              runMigrations();
+            }
+            ensureAuthTables(getDatabase());
+            syncModeMetadataToDb();
+            if (deferredBootVerificationForCloudRecovery) {
+              const recoveredCounts = captureCoreTableCounts(getDatabase());
+              console.log(
+                `[AMS Publish Guard] Post-recovery record count verification passed: items=${recoveredCounts.items}, accounts=${recoveredCounts.accounts}, sales=${recoveredCounts.sales}, purchases=${recoveredCounts.purchases}, inventory=${recoveredCounts.inventory}, users=${recoveredCounts.users}`
+              );
+            }
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[AMS Cloud] Startup persistence check warning: ${msg}`);
+        }
+      })();
     }
   });
 

@@ -57,7 +57,7 @@ Status: TASK 1 (FOUNDATION ONLY) COMPLETED — READY FOR TASK 2 APPROVAL
 
 3. DATABASE TECHNOLOGY & ACTUAL CONNECTION STATUS:
 - Engine: SQLite v3 via better-sqlite3 driver.
-- Persistence: Stored permanently on disk at '${diagnostics?.databasePath || 'data/ams.db'}'.
+- Persistence: Stored permanently on disk at '${diagnostics?.databasePath || 'data/ams_medical.db'}'.
 - Actual Connection Status: ${diagnostics?.connected ? 'CONNECTED & VERIFIED' : 'DISCONNECTED'}
 - Physical File Size: ${formatBytes(diagnostics?.fileSizeBytes || 0)} (${diagnostics?.fileSizeBytes || 0} bytes).
 - Journal Mode: ${diagnostics?.journalMode || 'wal'} (Write-Ahead Logging for high concurrency).
@@ -211,7 +211,7 @@ Status: TASK 1 (FOUNDATION ONLY) COMPLETED — READY FOR TASK 2 APPROVAL
             </li>
             <li className="flex items-start gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-              <span><strong>Storage Path</strong>: <code>ams.db</code> ({formatBytes(diagnostics?.fileSizeBytes || 0)})</span>
+              <span><strong>Storage Path</strong>: <code>ams_medical.db</code> ({formatBytes(diagnostics?.fileSizeBytes || 0)})</span>
             </li>
             <li className="flex items-start gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />

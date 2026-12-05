@@ -28,6 +28,8 @@ import {
   OperatingModeStatus,
 } from '../../types/system';
 import { api } from '../../services/api';
+import { offlineStorage } from '../../services/offlineStorage';
+import { offlineSyncManager } from '../../services/offlineSyncManager';
 import { MasterResetAndLocalBackupPanel } from '../admin/MasterResetAndLocalBackupPanel';
 import { SuperAdminOperatingModePanel } from '../admin/SuperAdminOperatingModePanel';
 import { FirebaseCloudPanel } from '../firebase/FirebaseCloudPanel';
@@ -339,6 +341,10 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       setRestoring(true);
       setErrorMsg(null);
       const res = await api.restoreBackup(restoreTarget.id, 'RESTORE');
+      if ((res as any)?.dbResetEpoch) {
+        await offlineStorage.purgeBusinessDataForReset(String((res as any).dbResetEpoch));
+      }
+      await offlineSyncManager.refreshPendingCount().catch(() => {});
       setSuccessMsg(res.message);
       setRestoreTarget(null);
       setRestoreConfirmText('');

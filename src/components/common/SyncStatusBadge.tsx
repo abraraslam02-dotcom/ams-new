@@ -11,12 +11,8 @@ import {
   Smartphone,
   Laptop,
 } from 'lucide-react';
-import {
-  offlineSyncManager,
-  SyncState,
-  OfflineSyncItem,
-  normalizeRecordSyncStatus,
-} from '../../services/offlineSyncManager';
+import { offlineSyncManager, SyncState } from '../../services/offlineSyncManager';
+import { offlineStorage, OfflineSyncItem, normalizeRecordSyncStatus } from '../../services/offlineStorage';
 import { formatPKTTime } from '../../utils/formatters';
 import { useAuth } from '../../context/AuthContext';
 
@@ -31,7 +27,10 @@ export const SyncStatusBadge: React.FC = () => {
   useEffect(() => {
     const unsubscribe = offlineSyncManager.subscribe((state) => {
       setSyncState(state);
-      setPendingItems([]);
+      offlineStorage
+        .getPendingSyncItems()
+        .then((items) => setPendingItems(items))
+        .catch(() => setPendingItems([]));
     });
     return () => unsubscribe();
   }, []);
@@ -51,7 +50,12 @@ export const SyncStatusBadge: React.FC = () => {
   };
 
   const handleOpenModal = async () => {
-    setPendingItems([]);
+    try {
+      const items = await offlineStorage.getPendingSyncItems();
+      setPendingItems(items);
+    } catch {
+      setPendingItems([]);
+    }
     fetchTerminals();
     setModalOpen(true);
   };
@@ -60,7 +64,10 @@ export const SyncStatusBadge: React.FC = () => {
     if (!isSuperAdmin) return;
     setIsManualSyncing(true);
     await offlineSyncManager.syncNow({ manualTrigger: true });
-    setPendingItems([]);
+    try {
+      const items = await offlineStorage.getPendingSyncItems();
+      setPendingItems(items);
+    } catch {}
     fetchTerminals();
     setIsManualSyncing(false);
   };
@@ -79,7 +86,7 @@ export const SyncStatusBadge: React.FC = () => {
         <button
           onClick={handleOpenModal}
           className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-sky-50 text-sky-900 border border-sky-300 hover:bg-sky-100 transition-colors cursor-pointer shadow-2xs"
-          title="Saved to Local SQLite database. Cloud backup/sync runs only when manually triggered."
+          title="Local Saved in IndexedDB. Transactions are saved locally. Click Manual Sync when you choose to synchronize."
         >
           <CloudOff className="w-3.5 h-3.5 text-sky-600" />
           <span>Local Saved</span>
@@ -110,7 +117,7 @@ export const SyncStatusBadge: React.FC = () => {
         <button
           onClick={handleOpenModal}
           className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-300 hover:bg-rose-100 transition-colors cursor-pointer shadow-2xs"
-          title="Local Server Connection Issue — Local SQLite data preserved safely. Click to view and retry."
+          title="Sync Error — Local data preserved in IndexedDB. Click to view and retry."
         >
           <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
           <span>Sync Error</span>
@@ -252,7 +259,7 @@ export const SyncStatusBadge: React.FC = () => {
                   </span>
                   <div className="flex items-center gap-1.5 mt-1 text-slate-800 text-xs font-bold">
                     <Laptop className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>SQLite WAL (Local Server)</span>
+                    <span>IndexedDB + SQLite WAL</span>
                   </div>
                 </div>
               </div>

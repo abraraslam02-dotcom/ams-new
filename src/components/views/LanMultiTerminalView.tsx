@@ -20,7 +20,8 @@ import {
   Layers,
   FileText,
 } from 'lucide-react';
-import { offlineSyncManager, SyncState, OfflineSyncItem } from '../../services/offlineSyncManager';
+import { offlineSyncManager, SyncState } from '../../services/offlineSyncManager';
+import { offlineStorage, OfflineSyncItem } from '../../services/offlineStorage';
 import { formatAppDate } from '../../utils/formatters';
 import { useAuth } from '../../context/AuthContext';
 
@@ -93,7 +94,12 @@ export const LanMultiTerminalView: React.FC = () => {
   }, []);
 
   const refreshPendingQueue = async () => {
-    setPendingItems([]);
+    try {
+      const items = await offlineStorage.getPendingSyncItems();
+      setPendingItems(items);
+    } catch (e) {
+      console.error('Error fetching pending items:', e);
+    }
   };
 
   const fetchTerminalsAndLogs = async () => {
@@ -328,8 +334,8 @@ export const LanMultiTerminalView: React.FC = () => {
               <span className="text-emerald-700 font-semibold">Central Transaction Lock</span>
             </div>
             <div className="flex justify-between text-slate-600">
-              <span>Cloud Backup:</span>
-              <span className="text-slate-700">Manual Backup Only (Optional)</span>
+              <span>Cloud SQL Replication:</span>
+              <span className="text-slate-700">Automatic Background</span>
             </div>
           </div>
         </div>
@@ -479,9 +485,9 @@ export const LanMultiTerminalView: React.FC = () => {
             </p>
           </div>
           <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-1">
-            <strong className="text-slate-800 block">3. Local SQLite WAL Concurrency:</strong>
+            <strong className="text-slate-800 block">3. Offline Reconnection Safety:</strong>
             <p className="text-[11px]">
-              All LAN counters write through the local server&apos;s SQLite WAL transaction lock directly to the permanent primary database without browser storage split-brain.
+              If a counter temporarily disconnects from the LAN, invoices are stored in the local IndexedDB queue and automatically synced without duplicate postings upon reconnection.
             </p>
           </div>
         </div>

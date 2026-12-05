@@ -185,7 +185,7 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({
           <div className="p-3 rounded-lg bg-slate-50 border border-slate-100 space-y-1">
             <span className="text-slate-400 font-medium">Storage Path</span>
             <div className="font-mono text-slate-800 font-semibold break-all text-[11px]">
-              {diagnostics?.databasePath || 'data/ams.db'}
+              {diagnostics?.databasePath || 'data/ams_medical.db'}
             </div>
           </div>
 

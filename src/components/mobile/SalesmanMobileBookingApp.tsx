@@ -1187,6 +1187,21 @@ export const SalesmanMobileBookingApp: React.FC<{
         downloadStructuredExcelFile(unsubmittedList, excelFileName);
       }
 
+      if (!navigator.onLine) {
+        setBookings((prev) =>
+          prev.map((b) =>
+            unsubmittedList.some((sent) => sent.booking_number === b.booking_number)
+              ? { ...b, status: 'Pending Upload', finalized_at: b.finalized_at || new Date().toISOString() }
+              : b
+          )
+        );
+        setBanner({
+          type: 'info',
+          message: `Offline Mode: ${unsubmittedList.length} finalized booking(s) saved as "Pending Upload" and exported locally. They remain saved locally until a user performs a manual upload to Super Admin (${superAdminEmail}).`,
+        });
+        return;
+      }
+
       setSendingToAdmin(true);
       try {
         const res = await fetch('/api/enhancements/mobile/send-bookings', {

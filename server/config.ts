@@ -40,10 +40,6 @@ export const WINDOWS_PERMANENT_BACKUP_DIR = 'D:\\AbrarMedical\\Backups';
 export const LEGACY_WINDOWS_DB_PATH = 'D:\\AbrarMedicalStore\\Database\\ams_medical.db';
 export const LEGACY_LINUX_DB_PATH = path.resolve(workspaceRoot, 'data', 'ams_medical.db');
 
-/**
- * Rejects temporary OS folders or temporary build directories so the primary database
- * is never silently stored in volatile locations.
- */
 export function isTemporaryStoragePath(candidatePath: string): boolean {
   const rawForward = String(candidatePath || '').replace(/\\/g, '/').toLowerCase();
   const normalized = path.resolve(candidatePath).replace(/\\/g, '/').toLowerCase();
@@ -73,9 +69,6 @@ const rawEnvDbPath = process.env.DATABASE_PATH
   ? path.resolve(workspaceRoot, process.env.DATABASE_PATH)
   : '';
 
-// On Windows, permanently store primary database in D:\AbrarMedical\Data\ams.db
-// (never inside temp folders or build directories). On non-Windows (Linux/container), use
-// the workspace permanent data directory (data/ams.db).
 const defaultPermanentDbDir = isWindows
   ? WINDOWS_PERMANENT_DB_DIR
   : path.resolve(workspaceRoot, 'data');
@@ -106,11 +99,6 @@ export interface PermanentStorageValidation {
   warning: string | null;
 }
 
-/**
- * Verifies that the permanent storage drive/location is available before opening or writing.
- * On Windows, strictly checks D:\ drive availability and NEVER silently creates a fallback
- * empty replacement database on another drive or temp folder.
- */
 export function validatePermanentStorageLocation(): PermanentStorageValidation {
   const dbPath = permanentDatabasePath;
   const dbDir = path.dirname(dbPath);
@@ -209,4 +197,3 @@ export const config = {
   companyName: process.env.COMPANY_NAME || 'Abrar Medical Store',
   country: 'Pakistan',
 };
-

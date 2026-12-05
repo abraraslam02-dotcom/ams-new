@@ -28,7 +28,7 @@ export const SchemaExplorerView: React.FC<SchemaExplorerViewProps> = ({ tables }
             Database Schema & Relational Structure Registry
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Real-time introspection of all {tables.length} tables in <code className="font-mono text-slate-700 bg-slate-100 px-1 py-0.5 rounded">ams.db</code>.
+            Real-time introspection of all {tables.length} tables in <code className="font-mono text-slate-700 bg-slate-100 px-1 py-0.5 rounded">ams_medical.db</code>.
           </p>
         </div>
         <div className="flex items-center gap-2">

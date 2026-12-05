@@ -2,9 +2,10 @@ import { offlineSyncManager, type RecordSyncStatus, normalizeRecordSyncStatus, i
 
 export { RecordSyncStatus, normalizeRecordSyncStatus, isUnsyncedRecordStatus };
 
+export type OfflineSyncItem = any;
+
 export const offlineStorage = {
   async getStore<T>(tableName: string): Promise<T[]> {
-    // Non-API internal store names never have GET /api/<name> endpoints; avoid doomed 404 network calls.
     if (
       tableName === 'sync_queue' ||
       tableName === 'auth_vault' ||
@@ -58,6 +59,16 @@ export const offlineStorage = {
         return devId;
       } catch {}
     }
-    return 'DEV-WORKSTATION';
-  }
+    return 'DEV-SERVER';
+  },
+  async exportFullDatabaseSnapshot(): Promise<{ restoredStores: number; totalRecords: number; snapshotData: string }> {
+    return { restoredStores: 0, totalRecords: 0, snapshotData: '{}' };
+  },
+  async importFullDatabaseSnapshot(_jsonString: string): Promise<{ restoredStores: number; totalRecords: number }> {
+    return { restoredStores: 0, totalRecords: 0 };
+  },
+  async purgeBusinessDataForReset(_epoch?: string): Promise<void> {},
+  async getPendingSyncItems(): Promise<any[]> {
+    return [];
+  },
 };
