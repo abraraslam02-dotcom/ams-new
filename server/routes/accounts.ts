@@ -372,7 +372,14 @@ export function ensureTownRecord(
  * with existing party records (accounts.city, accounts.town_name) and towns.
  * Never deletes any existing party or town records.
  */
-export function ensureCitiesTableAndSync(db: ReturnType<typeof getDatabase>): void {
+let citiesSyncedOnce = false;
+
+export function ensureCitiesTableAndSync(db: ReturnType<typeof getDatabase>, force: boolean = false): void {
+  if (citiesSyncedOnce && !force) {
+    return;
+  }
+  citiesSyncedOnce = true;
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS cities (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -716,19 +723,13 @@ accountsRouter.get('/', (req: Request, res: Response) => {
     const sortCol = allowedSortColumns[String(sortBy)] || 'a.account_code';
     const sortDir = String(sortOrder).toLowerCase() === 'desc' ? 'DESC' : 'ASC';
 
+    const includeCounts = req.query.includeCounts !== 'false';
+
     const sql = `
       SELECT
         a.*,
         p.account_name as parent_account_name,
-        p.account_code as parent_account_code,
-        (SELECT COUNT(*) FROM accounts sub WHERE sub.parent_account_id = a.id) as sub_accounts_count,
-        (
-          (SELECT COUNT(*) FROM sales s WHERE s.customer_account_id = a.id) +
-          (SELECT COUNT(*) FROM sale_returns sr WHERE sr.customer_account_id = a.id) +
-          (SELECT COUNT(*) FROM purchases pu WHERE pu.supplier_account_id = a.id) +
-          (SELECT COUNT(*) FROM purchase_returns pr WHERE pr.supplier_account_id = a.id) +
-          (SELECT COUNT(*) FROM journal_entry_lines jl WHERE jl.account_id = a.id)
-        ) as linked_transactions_count
+        p.account_code as parent_account_code
       FROM accounts a
       LEFT JOIN accounts p ON p.id = a.parent_account_id
       ${whereClause}
@@ -736,6 +737,64 @@ accountsRouter.get('/', (req: Request, res: Response) => {
     `;
 
     const accounts = db.prepare(sql).all(...params) as AccountRow[];
+
+    if (includeCounts && accounts.length > 0) {
+      const subCounts = new Map<number, number>();
+      const linkedCounts = new Map<number, number>();
+      const addCount = (map: Map<number, number>, rows: Array<{ k: number; c: number }>) => {
+        for (const r of rows) {
+          const id = Number(r.k || 0);
+          if (id > 0) map.set(id, (map.get(id) || 0) + Number(r.c || 0));
+        }
+      };
+
+      addCount(
+        subCounts,
+        db
+          .prepare('SELECT parent_account_id AS k, COUNT(*) AS c FROM accounts WHERE parent_account_id IS NOT NULL GROUP BY parent_account_id')
+          .all() as Array<{ k: number; c: number }>
+      );
+      addCount(
+        linkedCounts,
+        db
+          .prepare('SELECT customer_account_id AS k, COUNT(*) AS c FROM sales WHERE customer_account_id IS NOT NULL GROUP BY customer_account_id')
+          .all() as Array<{ k: number; c: number }>
+      );
+      addCount(
+        linkedCounts,
+        db
+          .prepare('SELECT customer_account_id AS k, COUNT(*) AS c FROM sale_returns WHERE customer_account_id IS NOT NULL GROUP BY customer_account_id')
+          .all() as Array<{ k: number; c: number }>
+      );
+      addCount(
+        linkedCounts,
+        db
+          .prepare('SELECT supplier_account_id AS k, COUNT(*) AS c FROM purchases WHERE supplier_account_id IS NOT NULL GROUP BY supplier_account_id')
+          .all() as Array<{ k: number; c: number }>
+      );
+      addCount(
+        linkedCounts,
+        db
+          .prepare('SELECT supplier_account_id AS k, COUNT(*) AS c FROM purchase_returns WHERE supplier_account_id IS NOT NULL GROUP BY supplier_account_id')
+          .all() as Array<{ k: number; c: number }>
+      );
+      addCount(
+        linkedCounts,
+        db
+          .prepare('SELECT account_id AS k, COUNT(*) AS c FROM journal_entry_lines WHERE account_id IS NOT NULL GROUP BY account_id')
+          .all() as Array<{ k: number; c: number }>
+      );
+
+      for (const acc of accounts) {
+        acc.sub_accounts_count = subCounts.get(Number(acc.id)) || 0;
+        acc.linked_transactions_count = linkedCounts.get(Number(acc.id)) || 0;
+      }
+    } else {
+      for (const acc of accounts) {
+        acc.sub_accounts_count = 0;
+        acc.linked_transactions_count = 0;
+      }
+    }
 
     // Summary statistics across all accounts in database
     const statsRow = db

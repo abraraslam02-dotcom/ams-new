@@ -120,6 +120,9 @@ function openAndConfigureSqlite(dbPath: string, verifyIntegrity: boolean): Datab
     handle.pragma('journal_mode = WAL');
     handle.pragma('synchronous = NORMAL');
     handle.pragma('foreign_keys = ON');
+    handle.pragma('cache_size = -64000');
+    handle.pragma('temp_store = MEMORY');
+    handle.pragma('mmap_size = 268435456');
 
     if (verifyIntegrity && !verifyOpenedDatabaseIntegrity(handle)) {
       throw new Error('database disk image is malformed (PRAGMA integrity_check failed)');

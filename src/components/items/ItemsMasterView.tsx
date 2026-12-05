@@ -78,6 +78,8 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
   const [isImportModalOpen, setIsImportModalOpen] = useState<boolean>(initialOpenImport);
   const [deletingItem, setDeletingItem] = useState<Item | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
+  const [deleteBlockedByHistory, setDeleteBlockedByHistory] = useState<boolean>(false);
 
   // View Switcher: Item Registration vs Item Master Datasheet
   const [viewMode, setViewMode] = useState<'registration' | 'datasheet'>('registration');
@@ -157,14 +159,42 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
     if (!deletingItem) return;
     try {
       setIsDeleting(true);
+      setDeleteModalError(null);
+      setDeleteBlockedByHistory(false);
       await api.deleteItem(deletingItem.id);
       setSuccessNotice(`Item "${deletingItem.item_name}" (${deletingItem.item_code}) has been permanently deleted.`);
       setDeletingItem(null);
       fetchItems();
       setTimeout(() => setSuccessNotice(null), 3500);
     } catch (err: unknown) {
+      const typedErr = err as Error & { blockedByHistory?: boolean };
       const errorMsg = err instanceof Error ? err.message : String(err);
-      setError(errorMsg);
+      setDeleteModalError(errorMsg);
+      setDeleteBlockedByHistory(
+        Boolean(typedErr?.blockedByHistory) || errorMsg.toLowerCase().includes('inactive')
+      );
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const handleSetInactiveInstead = async () => {
+    if (!deletingItem) return;
+    try {
+      setIsDeleting(true);
+      setDeleteModalError(null);
+      await api.updateItem(deletingItem.id, {
+        ...deletingItem,
+        status: 'Inactive',
+      });
+      setSuccessNotice(`Item "${deletingItem.item_name}" (${deletingItem.item_code}) marked as Inactive.`);
+      setDeletingItem(null);
+      setDeleteBlockedByHistory(false);
+      fetchItems();
+      setTimeout(() => setSuccessNotice(null), 3500);
+    } catch (err: unknown) {
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      setDeleteModalError(errorMsg);
     } finally {
       setIsDeleting(false);
     }
@@ -986,7 +1016,11 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => setDeletingItem(item)}
+                            onClick={() => {
+                              setDeleteModalError(null);
+                              setDeleteBlockedByHistory(false);
+                              setDeletingItem(item);
+                            }}
                             className="p-1.5 rounded-md text-slate-400 hover:text-rose-700 hover:bg-rose-50 transition-colors cursor-pointer"
                             title="Delete Item"
                           >
@@ -1067,15 +1101,36 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
               Are you sure you want to permanently delete this item from the Items Master database?
             </p>
 
-            <div className="flex items-center justify-end gap-2.5 pt-2">
+            {deleteModalError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{deleteModalError}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setDeletingItem(null)}
+                onClick={() => {
+                  setDeletingItem(null);
+                  setDeleteModalError(null);
+                  setDeleteBlockedByHistory(false);
+                }}
                 disabled={isDeleting}
                 className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
               >
                 Cancel
               </button>
+              {deleteBlockedByHistory && (
+                <button
+                  type="button"
+                  onClick={handleSetInactiveInstead}
+                  disabled={isDeleting}
+                  className="px-4 py-2 text-xs font-bold bg-amber-600 hover:bg-amber-500 text-white rounded-lg shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {isDeleting ? 'Updating...' : 'Set Status to Inactive'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleConfirmDelete}

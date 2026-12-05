@@ -7,6 +7,7 @@ import {
   allocateNextItemCode,
   ensureItemCodeSequenceTable,
 } from '../utils/itemCodeGenerator.ts';
+import { renameItemCodesSafely } from '../utils/itemCodeRename.ts';
 import { saveProductImage, deleteUnusedProductImage } from '../services/productMediaService.ts';
 import {
   getNextVariantCodeForItem,
@@ -1728,6 +1729,68 @@ itemsRouter.post('/', (req: Request, res: Response) => {
 });
 
 /**
+ * POST /api/items/rename-codes
+ * Safely renames one or more item codes across items, item_code_history, sequences, and all linked tables.
+ */
+itemsRouter.post('/rename-codes', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const rawMappings = Array.isArray(req.body?.mappings) ? req.body.mappings : [];
+    const dryRun = Boolean(req.body?.dryRun);
+
+    if (rawMappings.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No item code mappings provided.',
+      });
+    }
+
+    const mappings = rawMappings
+      .map((entry: Record<string, unknown>) => ({
+        oldCode: String(entry?.oldCode || entry?.old_code || '').trim(),
+        newCode: String(entry?.newCode || entry?.new_code || '').trim(),
+      }))
+      .filter((m: { oldCode: string; newCode: string }) => m.oldCode && m.newCode);
+
+    if (mappings.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Each mapping must include non-empty oldCode and newCode values.',
+      });
+    }
+
+    if (!dryRun) {
+      triggerPreChangeBackupIfEnabled(
+        `Batch Item Code Rename (${mappings.length} code(s))`,
+        undefined
+      );
+    }
+
+    const result = renameItemCodesSafely(db, mappings, {
+      dryRun,
+      recalculateSequence: true,
+    });
+
+    if (!result.success) {
+      return res.status(409).json({
+        ...result,
+        error: result.conflicts[0]?.reason || 'Item code conflict detected.',
+      });
+    }
+
+    return res.json({
+      ...result,
+      message: dryRun
+        ? `Dry run complete: ${result.applied.length} item code rename(s) ready.`
+        : `Safely renamed ${result.applied.length} item code(s) across catalog and linked records.`,
+    });
+  } catch (error: unknown) {
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    return res.status(500).json({ success: false, error: `Failed to rename item codes: ${errorMsg}` });
+  }
+});
+
+/**
  * PUT /api/items/bulk-update
  * Controlled bulk datasheet update:
  * - Updates ONLY modified fields per item ID
@@ -2384,57 +2447,74 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
         : String(existingItem.item_name_urdu ?? '').trim() || convertEnglishItemNameToUrdu(resolvedItemName);
     const resolvedCategory = classifyItemCategory(resolvedItemName);
 
-    db.prepare(updateSql).run(
-      cleanCode,
-      resolvedCompany,
-      resolvedItemName,
-      resolvedItemNameUrdu,
-      generic_name !== undefined ? (generic_name ? String(generic_name).trim() : null) : existingItem.generic_name,
-      resolvedCategory,
-      finalPacking,
-      packingConfig.carton,
-      packingConfig.boxes_per_carton,
-      packingConfig.strips_per_box,
-      packingConfig.tablets_per_strip,
-      packingConfig.units_per_strip,
-      packingConfig.units_per_pack,
-      packingConfig.purchase_unit,
-      nextBarcode,
-      pPrice,
-      tPrice,
-      wPrice,
-      rPrice,
-      lRate,
-      dPercent,
-      updatedTaxCfg.tax_type,
-      updatedTaxCfg.tax_value,
-      updatedTaxCfg.tax_percent,
-      oStock,
-      mStock,
-      rack_number !== undefined ? (rack_number ? String(rack_number).trim() : null) : existingItem.rack_number,
-      itemHasVariants,
-      nextImageId,
-      nextImageUrl,
-      nextThumbUrl,
-      itemStatus,
-      id
-    );
+    const isCodeChanged = cleanCode !== String(existingItem.item_code || '');
 
-    // Sync non-variant inventory batch packing metadata (strips_per_box, units_per_strip, units_per_pack) without altering stock counts
-    db.prepare(`
-      UPDATE inventory
-      SET packing = ?,
-          strips_per_box = ?,
-          units_per_strip = ?,
-          units_per_pack = ?
-      WHERE item_id = ? AND COALESCE(variant_key, 0) = 0
-    `).run(
-      finalPacking,
-      Math.max(1, Number(packingConfig.strips_per_box || 1)),
-      Math.max(1, Number(packingConfig.units_per_strip || 1)),
-      Math.max(1, Number(packingConfig.units_per_pack || 1)),
-      id
-    );
+    const updateItemTx = db.transaction(() => {
+      db.prepare(updateSql).run(
+        existingItem.item_code,
+        resolvedCompany,
+        resolvedItemName,
+        resolvedItemNameUrdu,
+        generic_name !== undefined ? (generic_name ? String(generic_name).trim() : null) : existingItem.generic_name,
+        resolvedCategory,
+        finalPacking,
+        packingConfig.carton,
+        packingConfig.boxes_per_carton,
+        packingConfig.strips_per_box,
+        packingConfig.tablets_per_strip,
+        packingConfig.units_per_strip,
+        packingConfig.units_per_pack,
+        packingConfig.purchase_unit,
+        nextBarcode,
+        pPrice,
+        tPrice,
+        wPrice,
+        rPrice,
+        lRate,
+        dPercent,
+        updatedTaxCfg.tax_type,
+        updatedTaxCfg.tax_value,
+        updatedTaxCfg.tax_percent,
+        oStock,
+        mStock,
+        rack_number !== undefined ? (rack_number ? String(rack_number).trim() : null) : existingItem.rack_number,
+        itemHasVariants,
+        nextImageId,
+        nextImageUrl,
+        nextThumbUrl,
+        itemStatus,
+        id
+      );
+
+      if (isCodeChanged) {
+        const renameResult = renameItemCodesSafely(
+          db,
+          [{ oldCode: existingItem.item_code, newCode: cleanCode }],
+          { recalculateSequence: true }
+        );
+        if (!renameResult.success) {
+          throw new Error(renameResult.conflicts[0]?.reason || `Failed to rename item code to "${cleanCode}".`);
+        }
+      }
+
+      // Sync non-variant inventory batch packing metadata (strips_per_box, units_per_strip, units_per_pack) without altering stock counts
+      db.prepare(`
+        UPDATE inventory
+        SET packing = ?,
+            strips_per_box = ?,
+            units_per_strip = ?,
+            units_per_pack = ?
+        WHERE item_id = ? AND COALESCE(variant_key, 0) = 0
+      `).run(
+        finalPacking,
+        Math.max(1, Number(packingConfig.strips_per_box || 1)),
+        Math.max(1, Number(packingConfig.units_per_strip || 1)),
+        Math.max(1, Number(packingConfig.units_per_pack || 1)),
+        id
+      );
+    });
+
+    updateItemTx();
 
     // Changing Main Product picture never overwrites custom variant pictures; clean up unused old image only if unreferenced
     if (oldImgId && oldImgId !== nextImageId) {
@@ -2585,28 +2665,121 @@ itemsRouter.patch('/:id/price-cascade', (req: Request, res: Response) => {
 
 /**
  * DELETE /api/items/:id
- * Delete an item permanently
+ * Delete an item permanently when it has no historical transactions.
  */
 itemsRouter.delete('/:id', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid item ID.' });
+    }
 
-    const existing = db.prepare('SELECT id, item_code, item_name FROM items WHERE id = ?').get(id) as { id: number; item_code: string; item_name: string } | undefined;
+    const existing = db
+      .prepare('SELECT id, item_code, item_name, image_id, image_url FROM items WHERE id = ?')
+      .get(id) as
+      | { id: number; item_code: string; item_name: string; image_id?: number | null; image_url?: string | null }
+      | undefined;
+
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Item not found.' });
     }
 
-    const salesCount = db.prepare('SELECT COUNT(*) as c FROM sale_items WHERE item_id = ?').get(id) as { c: number };
-    const purCount = db.prepare('SELECT COUNT(*) as c FROM purchase_items WHERE item_id = ?').get(id) as { c: number };
-    if (salesCount.c > 0 || purCount.c > 0) {
+    const existingTables = new Set(
+      (
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+          .all() as Array<{ name: string }>
+      ).map((t) => t.name)
+    );
+
+    const countIfTableExists = (table: string, whereSql: string, ...params: unknown[]): number => {
+      if (!existingTables.has(table)) return 0;
+      const row = db
+        .prepare(`SELECT COUNT(*) as c FROM "${table}" WHERE ${whereSql}`)
+        .get(...params) as { c: number } | undefined;
+      return Number(row?.c || 0);
+    };
+
+    const blockingLinks: string[] = [];
+    const checks: Array<{ label: string; count: number }> = [
+      { label: 'sales invoice(s)', count: countIfTableExists('sale_items', 'item_id = ?', id) },
+      { label: 'sale return(s)', count: countIfTableExists('sale_return_items', 'item_id = ?', id) },
+      { label: 'purchase bill(s)', count: countIfTableExists('purchase_items', 'item_id = ?', id) },
+      { label: 'purchase return(s)', count: countIfTableExists('purchase_return_items', 'item_id = ?', id) },
+      { label: 'stock adjustment(s)', count: countIfTableExists('stock_adjustment_items', 'item_id = ?', id) },
+      { label: 'stock transfer(s)', count: countIfTableExists('stock_transfer_items', 'item_id = ?', id) },
+      { label: 'physical verification(s)', count: countIfTableExists('physical_verification_items', 'item_id = ?', id) },
+      { label: 'closing stock snapshot(s)', count: countIfTableExists('closing_stock_snapshots', 'item_id = ?', id) },
+      { label: 'supply booking(s)', count: countIfTableExists('supply_booking_items', 'item_id = ?', id) },
+      { label: 'party supply record(s)', count: countIfTableExists('party_supply_items', 'item_id = ?', id) },
+      { label: 'supply dispatch(es)', count: countIfTableExists('supply_dispatch_items', 'item_id = ?', id) },
+      { label: 'supply order(s)', count: countIfTableExists('supply_order_form_items', 'item_id = ?', id) },
+      { label: 'supply return(s)', count: countIfTableExists('supply_return_items', 'item_id = ?', id) },
+      {
+        label: 'gift item record(s)',
+        count: countIfTableExists('gift_item_records', 'main_item_id = ? OR gift_item_id = ?', id, id),
+      },
+    ];
+
+    for (const chk of checks) {
+      if (chk.count > 0) {
+        blockingLinks.push(`${chk.count} ${chk.label}`);
+      }
+    }
+
+    if (blockingLinks.length > 0) {
       return res.status(400).json({
         success: false,
-        error: `Cannot delete "${existing.item_name}" because it is linked to historical sales/purchase invoices. Set its status to Inactive instead.`,
+        blockedByHistory: true,
+        error: `Cannot delete "${existing.item_name}" because it is linked to ${blockingLinks.join(', ')}. Set its status to Inactive instead.`,
       });
     }
 
-    db.prepare('DELETE FROM items WHERE id = ?').run(id);
+    const deleteItemTx = db.transaction(() => {
+      if (existingTables.has('item_variant_barcodes')) {
+        db.prepare('DELETE FROM item_variant_barcodes WHERE item_id = ?').run(id);
+      }
+      if (existingTables.has('item_packing_levels')) {
+        db.prepare('DELETE FROM item_packing_levels WHERE item_id = ?').run(id);
+      }
+      if (existingTables.has('item_purchase_units')) {
+        db.prepare('DELETE FROM item_purchase_units WHERE item_id = ?').run(id);
+      }
+      if (existingTables.has('trade_offers')) {
+        db.prepare('DELETE FROM trade_offers WHERE item_id = ? OR bonus_item_id = ?').run(id, id);
+      }
+      if (existingTables.has('party_discounts')) {
+        db.prepare('DELETE FROM party_discounts WHERE item_id = ?').run(id);
+      }
+      if (existingTables.has('batch_stock_movements')) {
+        db.prepare('DELETE FROM batch_stock_movements WHERE item_id = ?').run(id);
+      }
+      if (existingTables.has('inventory')) {
+        db.prepare('DELETE FROM inventory WHERE item_id = ?').run(id);
+      }
+      if (existingTables.has('item_variants')) {
+        db.prepare('DELETE FROM item_variants WHERE parent_item_id = ?').run(id);
+      }
+      if (existingTables.has('item_code_history')) {
+        db.prepare('UPDATE item_code_history SET item_id = NULL WHERE item_id = ?').run(id);
+      }
+
+      db.prepare('DELETE FROM items WHERE id = ?').run(id);
+    });
+
+    deleteItemTx();
+
+    if (existing.image_id || existing.image_url) {
+      try {
+        deleteUnusedProductImage(
+          existing.image_id ? Number(existing.image_id) : null,
+          String(existing.image_url || '')
+        );
+      } catch {
+        // ignore image cleanup errors after successful DB delete
+      }
+    }
 
     return res.json({
       success: true,

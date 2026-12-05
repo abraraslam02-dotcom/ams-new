@@ -78,7 +78,7 @@ export const CustomExcelExportModal: React.FC<CustomExcelExportModalProps> = ({
     if (onFetchAllInvoices) return onFetchAllInvoices;
     return async () => {
       if (moduleType === 'PURCHASE') {
-        const res = await api.getPurchases();
+        const res = await api.getPurchases({ exportAll: true });
         return res?.purchases || res?.data || [];
       }
       const res = await api.getSales({ status: 'register', exportAll: true });

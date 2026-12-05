@@ -381,7 +381,8 @@ purchasesRouter.get('/fast-search', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     const q = String(req.query.q || '').trim();
-    const limit = Math.min(20000, Math.max(5, Number(req.query.limit || 50)));
+    const company = String(req.query.company || '').trim();
+    const limit = Math.min(200, Math.max(5, Number(req.query.limit || 50)));
 
     let sql = `
       SELECT *
@@ -389,6 +390,11 @@ purchasesRouter.get('/fast-search', (req: Request, res: Response) => {
       WHERE LOWER(COALESCE(status, 'Active')) = 'active'
     `;
     const params: Array<string | number> = [];
+
+    if (company) {
+      sql += ` AND LOWER(TRIM(COALESCE(company_name, ''))) = LOWER(TRIM(?)) `;
+      params.push(company);
+    }
 
     if (q) {
       const tokens = q.split(/\s+/).filter(Boolean);
@@ -1703,7 +1709,19 @@ purchasesRouter.get('/reports/:reportType', (req: Request, res: Response) => {
 purchasesRouter.get('/', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
-    const { q, supplierId, filerStatus, paymentMode, status, startDate, endDate } = req.query;
+    const {
+      q,
+      supplierId,
+      filerStatus,
+      paymentMode,
+      status,
+      startDate,
+      endDate,
+      page = '1',
+      pageSize = '50',
+      limit,
+      includeItems = 'true',
+    } = req.query;
 
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -1754,6 +1772,23 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
+    const countRow = db
+      .prepare(`
+        SELECT COUNT(*) as totalCount
+        FROM purchases p
+        LEFT JOIN accounts a ON a.id = p.supplier_account_id
+        ${whereClause}
+      `)
+      .get(...params) as { totalCount: number } | undefined;
+
+    const isExportAll = req.query.exportAll === 'true' || req.query.all === 'true';
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const requestedSize = limit !== undefined ? parseInt(String(limit), 10) : parseInt(String(pageSize), 10);
+    const limitNum = isExportAll
+      ? 10000
+      : Math.min(1000, Math.max(1, Number.isFinite(requestedSize) && requestedSize > 0 ? requestedSize : 50));
+    const offset = isExportAll ? 0 : (pageNum - 1) * limitNum;
+
     const purchases = db
       .prepare(`
         SELECT
@@ -1773,10 +1808,12 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
         LEFT JOIN accounts payAcc ON payAcc.id = p.payment_account_id
         ${whereClause}
         ORDER BY p.id DESC
+        LIMIT ? OFFSET ?
       `)
-      .all(...params) as Array<Record<string, unknown>>;
+      .all(...params, limitNum, offset) as Array<Record<string, unknown>>;
 
-    if (purchases.length > 0) {
+    const shouldIncludeItems = String(includeItems).trim().toLowerCase() !== 'false';
+    if (purchases.length > 0 && shouldIncludeItems) {
       const purchaseIds = purchases.map((p) => Number(p.id));
       const placeholders = purchaseIds.map(() => '?').join(',');
       const allPurchaseItems = db
@@ -1838,7 +1875,12 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
     return res.json({
       success: true,
       cloudSync,
+      count: purchases.length,
+      totalCount: Number(countRow?.totalCount || 0),
+      page: pageNum,
+      pageSize: limitNum,
       purchases,
+      data: purchases,
       stats,
     });
   } catch (error: unknown) {

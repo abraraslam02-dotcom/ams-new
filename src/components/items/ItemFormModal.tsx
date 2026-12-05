@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Save, AlertCircle, CheckCircle2, Calculator, Info, Layers, RotateCcw } from 'lucide-react';
+import { X, Save, AlertCircle, CheckCircle2, Calculator, Info, Layers, RotateCcw, Lock, Unlock } from 'lucide-react';
 import { Item, ItemFormData, ItemTaxType } from '../../types/item';
 import { api } from '../../services/api';
 import { NumericInput } from '../common/NumericInput';
@@ -80,6 +80,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   const [looseRateTouched, setLooseRateTouched] = useState<boolean>(false);
   const [codeChecking, setCodeChecking] = useState<boolean>(false);
   const [loadingAutoCode, setLoadingAutoCode] = useState<boolean>(false);
+  const [isCodeUnlocked, setIsCodeUnlocked] = useState<boolean>(false);
   const [codeError, setCodeError] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -165,6 +166,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     setLooseRateTouched(true);
     setUrduManuallyEdited(Boolean(existingSavedUrdu));
     setEnglishChangedAfterManualUrdu(false);
+    setIsCodeUnlocked(false);
     setCodeError(null);
     setLoadingAutoCode(false);
     setFormError(null);
@@ -180,6 +182,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     setLooseRateTouched(false);
     setUrduManuallyEdited(false);
     setEnglishChangedAfterManualUrdu(false);
+    setIsCodeUnlocked(false);
     setCodeError(null);
     setFormError(null);
     setLoadingAutoCode(true);
@@ -214,6 +217,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       setLooseRateTouched(false);
       setUrduManuallyEdited(false);
       setEnglishChangedAfterManualUrdu(false);
+      setIsCodeUnlocked(false);
       setCodeError(null);
       setLoadingAutoCode(true);
       api
@@ -505,29 +509,81 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
               {/* Item Code */}
               <div className="space-y-1">
-                <label className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                <label className="flex items-center justify-between text-xs font-semibold text-slate-700 gap-1">
                   <span>
                     Item Code <span className="text-rose-500">*</span>
                   </span>
-                  <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
-                    {isEditing ? 'Saved Code' : loadingAutoCode ? 'Generating...' : 'Auto Code'}
-                  </span>
+                  {isEditing ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isCodeUnlocked && activeEditingItem) {
+                          setFormData((prev) => ({ ...prev, item_code: activeEditingItem.item_code }));
+                          setCodeError(null);
+                          setIsCodeUnlocked(false);
+                        } else {
+                          setIsCodeUnlocked(true);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
+                        isCodeUnlocked
+                          ? 'bg-amber-100 text-amber-900 border-amber-300 hover:bg-amber-200'
+                          : 'bg-emerald-100 text-emerald-800 border-emerald-200 hover:bg-emerald-200'
+                      }`}
+                      title={isCodeUnlocked ? 'Revert and lock item code' : 'Unlock to safely rename this item code'}
+                    >
+                      {isCodeUnlocked ? (
+                        <>
+                          <Unlock className="w-2.5 h-2.5" />
+                          <span>Lock</span>
+                        </>
+                      ) : (
+                        <>
+                          <Lock className="w-2.5 h-2.5" />
+                          <span>Edit Code</span>
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                      {loadingAutoCode ? 'Generating...' : 'Auto Code'}
+                    </span>
+                  )}
                 </label>
                 <div className="relative">
                   <input
                     type="text"
                     required
-                    readOnly
+                    readOnly={!isEditing || !isCodeUnlocked}
                     value={formData.item_code}
+                    onChange={(e) => {
+                      if (!isEditing || !isCodeUnlocked) return;
+                      const nextVal = e.target.value;
+                      setFormData((prev) => ({ ...prev, item_code: nextVal }));
+                      setCodeError(null);
+                    }}
+                    onBlur={(e) => {
+                      if (isEditing && isCodeUnlocked) {
+                        void handleCheckCode(e.target.value);
+                      }
+                    }}
                     placeholder={loadingAutoCode ? 'Generating next code...' : 'Auto-generated'}
                     title={
                       isEditing
-                        ? 'Existing item code is preserved and cannot be auto-replaced'
+                        ? isCodeUnlocked
+                          ? 'Changing item code safely updates linked sales, purchases, stock & history'
+                          : 'Click "Edit Code" to safely rename this item code'
                         : 'Item code is automatically generated sequentially from the database'
                     }
-                    className={`w-full px-3 py-1.5 text-xs font-mono font-bold rounded-lg border bg-slate-100 text-slate-900 cursor-not-allowed focus:outline-none ${
+                    className={`w-full px-3 py-1.5 text-xs font-mono font-bold rounded-lg border focus:outline-none ${
+                      isEditing && isCodeUnlocked
+                        ? 'bg-white text-slate-900 focus:ring-2 focus:ring-amber-400'
+                        : 'bg-slate-100 text-slate-900 cursor-not-allowed'
+                    } ${
                       codeError
                         ? 'border-rose-400 text-rose-800'
+                        : isEditing && isCodeUnlocked
+                        ? 'border-amber-400 text-amber-950'
                         : 'border-slate-300 text-emerald-900'
                     }`}
                   />
@@ -537,6 +593,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 </div>
                 {codeError && (
                   <p className="text-[10px] text-rose-600 font-medium leading-tight">{codeError}</p>
+                )}
+                {!codeError && isEditing && isCodeUnlocked && (
+                  <p className="text-[10px] text-amber-700 font-medium leading-tight">
+                    Updates item code across catalog, stock, sales &amp; purchases.
+                  </p>
                 )}
               </div>
 

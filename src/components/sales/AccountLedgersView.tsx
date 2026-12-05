@@ -100,7 +100,7 @@ export const AccountLedgersView: React.FC<AccountLedgersViewProps> = ({ ledgerTy
     }
   };
 
-  const fetchLedger = useCallback(async () => {
+  const fetchLedger = useCallback(async (signal?: AbortSignal) => {
     const reqId = ++ledgerReqIdRef.current;
 
     if (hasSearchNoMatch) {
@@ -113,13 +113,16 @@ export const AccountLedgersView: React.FC<AccountLedgersViewProps> = ({ ledgerTy
 
     try {
       setLoading(true);
-      const res = await api.getAccountLedger({
-        ledgerType,
-        accountId: selectedAccountId || undefined,
-        startDate,
-        endDate,
-      });
-      if (reqId !== ledgerReqIdRef.current) return;
+      const res = await api.getAccountLedger(
+        {
+          ledgerType,
+          accountId: selectedAccountId || undefined,
+          startDate,
+          endDate,
+        },
+        { signal }
+      );
+      if (reqId !== ledgerReqIdRef.current || signal?.aborted) return;
 
       setAccounts(res.accounts || []);
       setSelectedAccount(res.selectedAccount || null);
@@ -128,21 +131,27 @@ export const AccountLedgersView: React.FC<AccountLedgersViewProps> = ({ ledgerTy
       }
       setSummary(res.summary || {});
       setEntries(res.entries || []);
-    } catch {
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       if (reqId !== ledgerReqIdRef.current) return;
       setEntries([]);
     } finally {
-      if (reqId === ledgerReqIdRef.current) {
+      if (reqId === ledgerReqIdRef.current && !signal?.aborted) {
         setLoading(false);
       }
     }
   }, [ledgerType, selectedAccountId, startDate, endDate, hasSearchNoMatch]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    const delayMs = ledgerReqIdRef.current === 0 ? 0 : 300;
     const timer = window.setTimeout(() => {
-      fetchLedger();
-    }, 80);
-    return () => window.clearTimeout(timer);
+      fetchLedger(controller.signal);
+    }, delayMs);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [fetchLedger]);
 
   const handleExportExcel = () => {

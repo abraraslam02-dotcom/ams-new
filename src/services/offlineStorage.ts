@@ -4,8 +4,18 @@ export { RecordSyncStatus, normalizeRecordSyncStatus, isUnsyncedRecordStatus };
 
 export const offlineStorage = {
   async getStore<T>(tableName: string): Promise<T[]> {
+    // Non-API internal store names never have GET /api/<name> endpoints; avoid doomed 404 network calls.
+    if (
+      tableName === 'sync_queue' ||
+      tableName === 'auth_vault' ||
+      tableName === 'company_settings' ||
+      tableName === 'cash_book_vouchers' ||
+      tableName === 'cash_book'
+    ) {
+      return [];
+    }
     try {
-      const res = await fetch(`/api/${tableName}`);
+      const res = await fetch(`/api/${tableName}`, { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
         return (data.items || data.data || data.records || []) as T[];

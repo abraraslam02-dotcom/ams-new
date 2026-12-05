@@ -742,7 +742,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   // Fetch held and pending invoices directly from active database into strictly separate lists.
   const refreshHeldInvoices = useCallback(async () => {
     try {
-      const res: any = await api.getSales({ status: 'held_or_draft', exportAll: true });
+      const res: any = await api.getSales({ status: 'held_or_draft', exportAll: true, includeItems: false });
       const candidates = [
         res?.data,
         res?.sales,
@@ -811,11 +811,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     try {
       const [accountsRes, taxRes, nextNumRes, fastItemsRes, heldRes, smRes, dmRes, settingsRes] =
         await Promise.all([
-          api.getAccounts({ status: 'Active' }).catch(() => ({ accounts: [], data: [] })),
+          api.getAccounts({ status: 'Active', includeCounts: false }).catch(() => ({ accounts: [], data: [] })),
           api.getAdvanceTaxSettings().catch(() => ({ settings: null })),
           api.getNextSalesNumbers(invoiceDate).catch(() => ({ nextInvoiceNumber: '' })),
-          api.fastSearchSalesItems('', 20000).catch(() => ({ data: [], items: [] })),
-          api.getSales({ status: 'held_or_draft', exportAll: true }).catch((err) => {
+          api.fastSearchSalesItems('', 100).catch(() => ({ data: [], items: [] })),
+          api.getSales({ status: 'held_or_draft', exportAll: true, includeItems: false }).catch((err) => {
             console.error('Held invoice list request failed:', err);
             return { data: [] };
           }),
@@ -1737,25 +1737,40 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   }, [catalogItems, editingSaleId]);
 
   // Search existing sales invoices to edit
-  const handleSearchInvoicesToEdit = useCallback(async (queryStr: string) => {
+  const handleSearchInvoicesToEdit = useCallback(async (queryStr: string, signal?: AbortSignal) => {
     try {
       setEditSearchLoading(true);
-      const res = await api.getSales({
-        q: queryStr.trim(),
-        pageSize: 20,
-      });
-      setEditSearchResults(res.data || []);
-    } catch {
+      const res = await api.getSales(
+        {
+          q: queryStr.trim(),
+          pageSize: 20,
+          includeItems: false,
+        },
+        signal ? { signal } : undefined
+      );
+      if (!signal?.aborted) {
+        setEditSearchResults(res.data || []);
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) return;
       setEditSearchResults([]);
     } finally {
-      setEditSearchLoading(false);
+      if (!signal?.aborted) {
+        setEditSearchLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (showEditSearchModal) {
-      handleSearchInvoicesToEdit(editSearchQuery);
-    }
+    if (!showEditSearchModal) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      handleSearchInvoicesToEdit(editSearchQuery, controller.signal);
+    }, editSearchQuery ? 250 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [showEditSearchModal, handleSearchInvoicesToEdit, editSearchQuery]);
 
   // Selected Customer Object
@@ -1884,7 +1899,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       const reqId = ++searchRequestIdRef.current;
       searchDebounceRef.current = setTimeout(() => {
         api
-          .fastSearchSalesItems(cleanQuery, 50)
+          .fastSearchSalesItems(cleanQuery, 50, activeCompany || undefined)
           .then((res) => {
             if (searchRequestIdRef.current !== reqId) return;
             const fetched: FastSearchItem[] = res?.data || res?.items || [];
@@ -1938,7 +1953,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           .catch(() => {
             // Keep instant local results on offline/network hiccup
           });
-      }, 90);
+      }, 200);
     },
     [indexedCatalog, selectedCompanyFilter, companyFilteredCatalogItems]
   );
@@ -1958,6 +1973,29 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           ? editingItemCode.value
           : ''
         : quickSearchQuery;
+
+    if (selectedCompanyFilter) {
+      api
+        .fastSearchSalesItems('', 100, selectedCompanyFilter)
+        .then((res) => {
+          const fetched: FastSearchItem[] = res?.data || res?.items || [];
+          if (!Array.isArray(fetched) || fetched.length === 0) return;
+          setCatalogItems((prev) => {
+            const existingIds = new Set(prev.map((c) => Number(c.id)));
+            const merged = [...prev];
+            let changed = false;
+            for (const f of fetched) {
+              if (!existingIds.has(Number(f.id))) {
+                merged.push(f);
+                existingIds.add(Number(f.id));
+                changed = true;
+              }
+            }
+            return changed ? merged : prev;
+          });
+        })
+        .catch(() => {});
+    }
 
     if (showSearchDropdown || activeQuery.trim().length > 0) {
       runFastSearchRef.current(activeQuery);
@@ -4229,7 +4267,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const handleReprintLastInvoice = async () => {
     try {
       setErrorMsg(null);
-      const listRes = await api.getSales({ status: 'completed', pageSize: 1 });
+      const listRes = await api.getSales({ status: 'completed', pageSize: 1, includeItems: false });
       const last = listRes.data?.[0];
       if (!last) {
         setErrorMsg('No previous completed Sales Invoice found to reprint.');
@@ -4279,7 +4317,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
     if (!registeredPhone && customerAccountId > 0) {
       try {
-        const accRes = await api.getAccounts({ status: 'Active' });
+        const accRes = await api.getAccounts({ status: 'Active', includeCounts: false });
         const allAccs = Array.isArray(accRes?.data) ? accRes.data : [];
         const matched = allAccs.find((a: any) => Number(a.id) === Number(customerAccountId));
         if (matched) {
@@ -4417,7 +4455,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       // If active form was just cleared after saving, open the most recently saved invoice in Urdu
       try {
         setErrorMsg(null);
-        const listRes = await api.getSales({ status: 'completed', pageSize: 1 });
+        const listRes = await api.getSales({ status: 'completed', pageSize: 1, includeItems: false });
         const last = listRes.data?.[0];
         if (last) {
           const details: any = await api.getSaleDetails(last.id);
@@ -10907,6 +10945,28 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         targetRowIndex={itemListTargetRowIdx}
         targetRowItem={itemListTargetRowIdx !== null ? rows[itemListTargetRowIdx] : null}
         invoiceLabel="Sales Invoice"
+        onSearchQueryChange={(modalQuery) => {
+          api
+            .fastSearchSalesItems(modalQuery, 80, selectedCompanyFilter || undefined)
+            .then((res) => {
+              const fetched: FastSearchItem[] = res?.data || res?.items || [];
+              if (!Array.isArray(fetched) || fetched.length === 0) return;
+              setCatalogItems((prev) => {
+                const existingIds = new Set(prev.map((c) => Number(c.id)));
+                const merged = [...prev];
+                let changed = false;
+                for (const f of fetched) {
+                  if (!existingIds.has(Number(f.id))) {
+                    merged.push(f);
+                    existingIds.add(Number(f.id));
+                    changed = true;
+                  }
+                }
+                return changed ? merged : prev;
+              });
+            })
+            .catch(() => {});
+        }}
         getItemRate={(it) =>
           invoiceType === 'Wholesale'
             ? round2(it.wholesale_price || it.trade_price || it.retail_price)

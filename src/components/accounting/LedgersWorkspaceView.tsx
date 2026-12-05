@@ -154,7 +154,8 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
     accountOptions.length > 0 &&
     filteredAccountOptions.length === 0;
 
-  const loadLedgerData = useCallback(async () => {
+  const loadLedgerData = useCallback(async (signal?: AbortSignal) => {
+    const abortSignal = signal instanceof AbortSignal ? signal : undefined;
     const requestId = ++ledgerRequestIdRef.current;
     setAsOfDateIso(getPakistanDateISO());
 
@@ -186,29 +187,30 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
         endDate: endDate || undefined,
         q: txSearch || undefined,
       };
+      const reqOptions = abortSignal ? { signal: abortSignal } : undefined;
 
       let res: any = null;
       let optionsList: any[] = [];
 
       if (activeTab === 'customer') {
-        res = await api.getCustomerLedger(params);
+        res = await api.getCustomerLedger(params, reqOptions);
         optionsList = res?.customers || [];
       } else if (activeTab === 'supplier') {
-        res = await api.getSupplierLedger(params);
+        res = await api.getSupplierLedger(params, reqOptions);
         optionsList = res?.suppliers || [];
       } else if (activeTab === 'general') {
-        res = await api.getGeneralLedger(params);
+        res = await api.getGeneralLedger(params, reqOptions);
         optionsList = res?.accounts || [];
       } else if (activeTab === 'cash-book') {
-        res = await api.getCashBook(params);
+        res = await api.getCashBook(params, reqOptions);
         optionsList = res?.cashAccounts || [];
       } else if (activeTab === 'bank-book') {
-        res = await api.getBankBook(params);
+        res = await api.getBankBook(params, reqOptions);
         optionsList = res?.bankAccounts || [];
       }
 
       // Discard stale out-of-order async responses
-      if (requestId !== ledgerRequestIdRef.current) return;
+      if (requestId !== ledgerRequestIdRef.current || abortSignal?.aborted) return;
 
       accountOptionsLoadedTabRef.current = activeTab;
       setAccountOptions(optionsList);
@@ -221,22 +223,28 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
       if (!selectedAccountId && res?.ledger?.account?.id) {
         setSelectedAccountId(String(res.ledger.account.id));
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || abortSignal?.aborted) return;
       if (requestId !== ledgerRequestIdRef.current) return;
       console.error('Error loading ledger:', err);
       setLedger(null);
     } finally {
-      if (requestId === ledgerRequestIdRef.current) {
+      if (requestId === ledgerRequestIdRef.current && !abortSignal?.aborted) {
         setLoading(false);
       }
     }
   }, [activeTab, selectedAccountId, startDate, endDate, txSearch, hasSearchNoMatch]);
 
   useEffect(() => {
+    const controller = new AbortController();
+    const delayMs = ledgerRequestIdRef.current === 0 ? 0 : 300;
     const timer = window.setTimeout(() => {
-      loadLedgerData();
-    }, 80);
-    return () => window.clearTimeout(timer);
+      loadLedgerData(controller.signal);
+    }, delayMs);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [loadLedgerData]);
 
   const handleTabSwitch = (tab: LedgerWorkspaceTab) => {
@@ -881,7 +889,7 @@ export const LedgersWorkspaceView: React.FC<LedgersWorkspaceViewProps> = ({
             />
             <button
               type="button"
-              onClick={loadLedgerData}
+              onClick={() => void loadLedgerData()}
               className="p-1.5 bg-slate-100 hover:bg-slate-200 rounded border border-slate-300"
               title="Refresh Ledger"
             >

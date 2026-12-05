@@ -30,6 +30,7 @@ export interface ItemListSelectionModalProps<T extends BaseSearchableItem> {
   onClearCompanyFilter?: () => void;
   onSelectItem: (item: T) => void;
   onSwitchToAddNewLine?: () => void;
+  onSearchQueryChange?: (query: string) => void;
   onClose: () => void;
 }
 
@@ -49,6 +50,7 @@ export function ItemListSelectionModal<T extends BaseSearchableItem>({
   onClearCompanyFilter,
   onSelectItem,
   onSwitchToAddNewLine,
+  onSearchQueryChange,
   onClose,
 }: ItemListSelectionModalProps<T>) {
   const [query, setQuery] = useState<string>('');
@@ -74,6 +76,16 @@ export function ItemListSelectionModal<T extends BaseSearchableItem>({
       if (timer) window.clearTimeout(timer);
     };
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !onSearchQueryChange) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const timer = window.setTimeout(() => {
+      onSearchQueryChange(trimmed);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, query, onSearchQueryChange]);
 
   const effectiveIndexed = useMemo(
     () => indexedItems ?? prepareItemIndex(items),

@@ -618,7 +618,8 @@ salesRouter.get('/fast-search', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     const q = String(req.query.q || '').trim();
-    const limit = Math.min(20000, Math.max(5, Number(req.query.limit || 50)));
+    const company = String(req.query.company || '').trim();
+    const limit = Math.min(200, Math.max(5, Number(req.query.limit || 50)));
 
     let sql = `
       SELECT *
@@ -626,6 +627,11 @@ salesRouter.get('/fast-search', (req: Request, res: Response) => {
       WHERE LOWER(COALESCE(status, 'Active')) = 'active'
     `;
     const params: Array<string | number> = [];
+
+    if (company) {
+      sql += ` AND LOWER(TRIM(COALESCE(company_name, ''))) = LOWER(TRIM(?)) `;
+      params.push(company);
+    }
 
     if (q) {
       const tokens = q.split(/\s+/).filter(Boolean);
@@ -1006,6 +1012,7 @@ salesRouter.get('/', (req: Request, res: Response) => {
       .get(...params) as Record<string, number>;
 
     const isExportAll = req.query.exportAll === 'true' || req.query.all === 'true';
+    const includeItems = isExportAll || req.query.includeItems !== 'false';
     const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
     const limitNum = isExportAll
       ? 10000
@@ -1034,7 +1041,7 @@ salesRouter.get('/', (req: Request, res: Response) => {
       `)
       .all(...params, limitNum, offset) as Array<Record<string, unknown>>;
 
-    if (rows.length > 0) {
+    if (rows.length > 0 && includeItems) {
       const saleIds = rows.map((r) => Number(r.id));
       const placeholders = saleIds.map(() => '?').join(',');
       const allSaleItems = db

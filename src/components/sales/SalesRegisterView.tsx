@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../services/api';
 import { SalesInvoiceRecord } from '../../types/sales';
 import { formatPKR, formatAppDate, getPakistanDateISO } from '../../utils/formatters';
@@ -62,48 +62,80 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const [printInvoice, setPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
   const [printFormat, setPrintFormat] = useState<'a4' | '80mm' | '58mm'>('a4');
   const [urduPrintInvoice, setUrduPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
-
-  const fetchRegister = useCallback(async () => {
-    try {
-      setLoading(true);
-      setLoadError(null);
-      const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'register';
-      const [salesRes, accRes] = await Promise.all([
-        api.getSales({
-          q,
-          customerId,
-          paymentMode,
-          status: statusParam,
-          startDate,
-          endDate,
-          page,
-          pageSize,
-        }),
-        api.getAccounts({ status: 'Active' }).catch(() => ({ accounts: [], data: [] })),
-      ]);
-
-      const rows = Array.isArray(salesRes?.data)
-        ? salesRes.data
-        : Array.isArray(salesRes?.sales)
-        ? salesRes.sales
-        : [];
-      setInvoices(rows);
-      setSummary(salesRes?.summary || {});
-      setTotalCount(Number(salesRes?.totalCount ?? rows.length));
-
-      const custs = (accRes?.accounts || accRes?.data || []).filter((a: any) =>
-        ['Customer', 'Customer & Supplier'].includes(a.account_group)
-      );
-      setCustomers(custs);
-    } catch (err: unknown) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load sales register.');
-    } finally {
-      setLoading(false);
-    }
-  }, [mode, q, customerId, paymentMode, startDate, endDate, page]);
+  const registerReqIdRef = useRef<number>(0);
 
   useEffect(() => {
-    fetchRegister();
+    let mounted = true;
+    api
+      .getAccounts({ status: 'Active', includeCounts: false })
+      .then((accRes) => {
+        if (!mounted) return;
+        const custs = (accRes?.accounts || accRes?.data || []).filter((a: any) =>
+          ['Customer', 'Customer & Supplier'].includes(a.account_group)
+        );
+        setCustomers(custs);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const fetchRegister = useCallback(
+    async (signal?: AbortSignal) => {
+      const abortSignal = signal instanceof AbortSignal ? signal : undefined;
+      const reqId = ++registerReqIdRef.current;
+      try {
+        setLoading(true);
+        setLoadError(null);
+        const statusParam = mode === 'held_or_draft' ? 'held_or_draft' : 'register';
+        const salesRes = await api.getSales(
+          {
+            q,
+            customerId,
+            paymentMode,
+            status: statusParam,
+            startDate,
+            endDate,
+            page,
+            pageSize,
+            includeItems: false,
+          },
+          abortSignal ? { signal: abortSignal } : undefined
+        );
+        if (reqId !== registerReqIdRef.current || abortSignal?.aborted) return;
+
+        const rows = Array.isArray(salesRes?.data)
+          ? salesRes.data
+          : Array.isArray(salesRes?.sales)
+          ? salesRes.sales
+          : [];
+        setInvoices(rows);
+        setSummary(salesRes?.summary || {});
+        setTotalCount(Number(salesRes?.totalCount ?? rows.length));
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || abortSignal?.aborted) return;
+        if (reqId !== registerReqIdRef.current) return;
+        setLoadError(err instanceof Error ? err.message : 'Failed to load sales register.');
+      } finally {
+        if (reqId === registerReqIdRef.current && !abortSignal?.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [mode, q, customerId, paymentMode, startDate, endDate, page]
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const delayMs = registerReqIdRef.current === 0 ? 0 : 250;
+    const timer = window.setTimeout(() => {
+      fetchRegister(controller.signal);
+    }, delayMs);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [fetchRegister]);
 
   const handleOpenView = async (id: number) => {
@@ -237,7 +269,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <SimpleSyncStatusBar onSyncCompleted={fetchRegister} />
+      <SimpleSyncStatusBar onSyncCompleted={() => void fetchRegister()} />
 
       {loadError && (
         <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3">
@@ -247,7 +279,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
           </div>
           <button
             type="button"
-            onClick={fetchRegister}
+            onClick={() => void fetchRegister()}
             className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1 cursor-pointer shrink-0"
           >
             <RefreshCw className="w-3 h-3" />

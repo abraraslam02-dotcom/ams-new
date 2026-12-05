@@ -53,7 +53,7 @@ export const SalesReturnView: React.FC<SalesReturnViewProps> = ({ initialMode = 
   const loadData = useCallback(async () => {
     try {
       const [salesRes, nextNums, retRes] = await Promise.all([
-        api.getSales({ status: 'completed', pageSize: 100 }),
+        api.getSales({ status: 'completed', pageSize: 100, includeItems: false }),
         api.getNextSalesNumbers(),
         api.getSaleReturns(),
       ]);

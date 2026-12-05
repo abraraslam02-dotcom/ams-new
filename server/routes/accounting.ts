@@ -158,7 +158,7 @@ function computeAccountSignedOpeningAsOf(accountId: number, startDate?: string):
          WHERE jl.account_id = ?
            AND je.status = 'posted'
            AND ${POSTED_INVOICE_JE_FILTER_SQL}
-           AND DATE(je.entry_date) < DATE(?)`
+           AND je.entry_date < ?`
       )
       .get(accountId, startDate.trim()) as { dr: number; cr: number };
 
@@ -1153,12 +1153,13 @@ function buildDetailedAccountLedger(
   const params: unknown[] = [accountId];
 
   if (startDate && startDate.trim()) {
-    conds.push('DATE(je.entry_date) >= DATE(?)');
+    conds.push('je.entry_date >= ?');
     params.push(startDate.trim());
   }
   if (endDate && endDate.trim()) {
-    conds.push('DATE(je.entry_date) <= DATE(?)');
-    params.push(endDate.trim());
+    const trimmedEnd = endDate.trim();
+    conds.push('je.entry_date <= ?');
+    params.push(trimmedEnd.length === 10 ? `${trimmedEnd} 23:59:59` : trimmedEnd);
   }
   if (searchQuery && searchQuery.trim()) {
     const term = `%${searchQuery.trim()}%`;
@@ -1200,7 +1201,7 @@ function buildDetailedAccountLedger(
        FROM journal_entry_lines jl
        INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
        WHERE ${conds.join(' AND ')}
-       ORDER BY DATE(je.entry_date) ASC, je.id ASC, jl.id ASC`
+       ORDER BY je.entry_date ASC, je.id ASC, jl.id ASC`
     )
     .all(...params) as Array<Record<string, any>>;
 
@@ -1946,7 +1947,7 @@ function computeAllAccountPeriodBalances(startDate?: string, endDate?: string) {
          INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
          WHERE je.status = 'posted'
            AND ${POSTED_INVOICE_JE_FILTER_SQL}
-           AND DATE(je.entry_date) < DATE(?)
+           AND je.entry_date < ?
          GROUP BY jl.account_id`
       )
       .all(startDate.trim()) as Array<{ account_id: number; dr: number; cr: number }>;
@@ -1958,12 +1959,13 @@ function computeAllAccountPeriodBalances(startDate?: string, endDate?: string) {
   const periodConds: string[] = ["je.status = 'posted'", POSTED_INVOICE_JE_FILTER_SQL];
   const periodParams: unknown[] = [];
   if (startDate && startDate.trim()) {
-    periodConds.push('DATE(je.entry_date) >= DATE(?)');
+    periodConds.push('je.entry_date >= ?');
     periodParams.push(startDate.trim());
   }
   if (endDate && endDate.trim()) {
-    periodConds.push('DATE(je.entry_date) <= DATE(?)');
-    periodParams.push(endDate.trim());
+    const trimmedEnd = endDate.trim();
+    periodConds.push('je.entry_date <= ?');
+    periodParams.push(trimmedEnd.length === 10 ? `${trimmedEnd} 23:59:59` : trimmedEnd);
   }
 
   const periodRows = db
@@ -2297,12 +2299,13 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
         const conds: string[] = ["je.status = 'posted'", POSTED_INVOICE_JE_FILTER_SQL];
         const params: unknown[] = [];
         if (startDate && startDate.trim()) {
-          conds.push('DATE(je.entry_date) >= DATE(?)');
+          conds.push('je.entry_date >= ?');
           params.push(startDate.trim());
         }
         if (endDate && endDate.trim()) {
-          conds.push('DATE(je.entry_date) <= DATE(?)');
-          params.push(endDate.trim());
+          const trimmedEnd = endDate.trim();
+          conds.push('je.entry_date <= ?');
+          params.push(trimmedEnd.length === 10 ? `${trimmedEnd} 23:59:59` : trimmedEnd);
         }
 
         const entries = db
@@ -2310,21 +2313,37 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
             `SELECT je.*
              FROM journal_entries je
              WHERE ${conds.join(' AND ')}
-             ORDER BY DATE(je.entry_date) DESC, je.id DESC`
+             ORDER BY je.entry_date DESC, je.id DESC`
           )
           .all(...params) as Array<Record<string, any>>;
 
-        const lineStmt = db.prepare(
-          `SELECT jl.*, a.account_code, a.account_name, a.account_group
-           FROM journal_entry_lines jl
-           INNER JOIN accounts a ON a.id = jl.account_id
-           WHERE jl.journal_entry_id = ?
-           ORDER BY jl.id ASC`
-        );
+        const linesByEntryId = new Map<number, Array<Record<string, any>>>();
+        if (entries.length > 0) {
+          const allLines = db
+            .prepare(
+              `SELECT jl.*, a.account_code, a.account_name, a.account_group
+               FROM journal_entry_lines jl
+               INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
+               INNER JOIN accounts a ON a.id = jl.account_id
+               WHERE ${conds.join(' AND ')}
+               ORDER BY jl.journal_entry_id DESC, jl.id ASC`
+            )
+            .all(...params) as Array<Record<string, any>>;
+
+          for (const line of allLines) {
+            const jeId = Number(line.journal_entry_id);
+            let bucket = linesByEntryId.get(jeId);
+            if (!bucket) {
+              bucket = [];
+              linesByEntryId.set(jeId, bucket);
+            }
+            bucket.push(line);
+          }
+        }
 
         const rows = entries.map((e) => ({
           ...e,
-          lines: lineStmt.all(e.id),
+          lines: linesByEntryId.get(Number(e.id)) || [],
         }));
 
         return res.json({

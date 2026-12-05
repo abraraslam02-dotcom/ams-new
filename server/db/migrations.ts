@@ -8,6 +8,10 @@ import { config } from '../config.ts';
 import { getPakistanFilenameStamp } from '../utils/pakistanTime.ts';
 import { ensureSalesmanSequenceTable } from '../utils/salesmanCodeGenerator.ts';
 import { ensureItemCodeSequenceTable } from '../utils/itemCodeGenerator.ts';
+import {
+  renameItemCodesSafely,
+  TARGET_RENUMBER_10001_TO_2493_MAPPINGS,
+} from '../utils/itemCodeRename.ts';
 import { ensureCitiesTableAndSync } from '../routes/accounts.ts';
 import { ensureItemCompaniesTableAndSync } from '../routes/items.ts';
 import { getDbResetEpoch } from './resetState.ts';
@@ -176,6 +180,8 @@ export function runMigrations(): MigrationResult {
     '043_employee_opening_balance_and_linked_account',
     '044_permanent_record_uuid_and_tombstone_hardening',
     '045_committee_management',
+    '046_high_performance_ledger_indexes',
+    '047_renumber_med_10001_to_2493',
   ];
 
   // CRITICAL DB PROTECTION: Before executing any pending migration on an existing database,
@@ -5472,6 +5478,66 @@ export function runMigrations(): MigrationResult {
       );
     }
 
+    // =========================================================================
+    // MIGRATION 46: HIGH-PERFORMANCE LEDGER, VOUCHER, AND JOURNAL INDEXES
+    // =========================================================================
+    const migrationName46 = '046_high_performance_ledger_indexes';
+    const applied46 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName46);
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_acc_vouchers_je ON accounting_vouchers(journal_entry_id);
+      CREATE INDEX IF NOT EXISTS idx_payment_vouchers_je ON payment_vouchers(journal_entry_id);
+      CREATE INDEX IF NOT EXISTS idx_cb_vouchers_je ON cash_book_vouchers(journal_entry_id);
+      CREATE INDEX IF NOT EXISTS idx_stock_adj_je ON stock_adjustments(journal_entry_id);
+      CREATE INDEX IF NOT EXISTS idx_journal_entries_date_id ON journal_entries(entry_date, id);
+      CREATE INDEX IF NOT EXISTS idx_journal_entries_status_date ON journal_entries(status, entry_date);
+      CREATE INDEX IF NOT EXISTS idx_journal_entries_ref ON journal_entries(reference_type, reference_id);
+    `);
+
+    if (!applied46) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName46,
+        46
+      );
+    }
+
+    // =========================================================================
+    // MIGRATION 47: SAFE NON-DESTRUCTIVE ITEM CODE RENUMBER (med-10001..10005 -> Med-2493..2497)
+    // =========================================================================
+    const migrationName47 = '047_renumber_med_10001_to_2493';
+    const applied47 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName47);
+
+    if (!applied47) {
+      const preview = renameItemCodesSafely(db, TARGET_RENUMBER_10001_TO_2493_MAPPINGS, {
+        dryRun: true,
+      });
+      if (preview.conflicts.length > 0) {
+        console.warn(
+          `[AMS Migration 47] Skipped med-10001..10005 renumber due to target code conflict(s): ${preview.conflicts
+            .map((c) => `${c.oldCode} -> ${c.newCode} (${c.reason})`)
+            .join('; ')}`
+        );
+      } else if (preview.applied.length > 0) {
+        const res = renameItemCodesSafely(db, TARGET_RENUMBER_10001_TO_2493_MAPPINGS, {
+          dryRun: false,
+          recalculateSequence: true,
+        });
+        console.log(
+          `[AMS Migration 47] Safely renumbered ${res.applied.length} item code(s): ${res.applied
+            .map((a) => `${a.oldCode} -> ${a.newCode}`)
+            .join(', ')}`
+        );
+      }
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName47,
+        47
+      );
+    }
 
     const tables = db
       .prepare(
@@ -5486,7 +5552,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

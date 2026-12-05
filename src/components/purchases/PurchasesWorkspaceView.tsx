@@ -256,6 +256,10 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
 
   // Transactions & Stock Lists
   const [purchases, setPurchases] = useState<PurchaseInvoice[]>([]);
+  const [registerPage, setRegisterPage] = useState<number>(1);
+  const [registerTotalCount, setRegisterTotalCount] = useState<number>(0);
+  const registerPageSize = 50;
+  const [loadingRegister, setLoadingRegister] = useState<boolean>(false);
   const [heldPurchases, setHeldPurchases] = useState<PurchaseInvoice[]>([]);
   const [showHeldModal, setShowHeldModal] = useState<boolean>(false);
   const [loadingHeld, setLoadingHeld] = useState<boolean>(false);
@@ -423,6 +427,27 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   useEffect(() => {
     setItemHighlightIndex(0);
     setRowItemHighlightIndex(0);
+    if (selectedCompanyFilter) {
+      api
+        .fastSearchPurchaseItems('', 100, selectedCompanyFilter)
+        .then((res) => {
+          const fetched: Item[] = res?.items || res?.data || [];
+          if (!Array.isArray(fetched) || fetched.length === 0) return;
+          setItems((prev) => {
+            const existingIds = new Set(prev.map((i) => Number(i.id)));
+            const merged = [...prev];
+            let changed = false;
+            for (const f of fetched) {
+              if (!f?.id || existingIds.has(Number(f.id))) continue;
+              merged.push(f);
+              existingIds.add(Number(f.id));
+              changed = true;
+            }
+            return changed ? merged : prev;
+          });
+        })
+        .catch(() => {});
+    }
   }, [selectedCompanyFilter]);
 
   // Smooth Drag-and-Drop Adjustable Column Widths for Modern POS & Classic Purchase Datasheets
@@ -799,7 +824,72 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPurchaseLineIndex, activePurRowItemId, activePurRowItemCode, activePurRowVariantId]);
 
-  // Resilient Master Data & Transactions Loader (Each promise catches individually like Sales!)
+  const fetchPurchaseRegister = useCallback(
+    async (pageNum: number = registerPage, pageSizeOverride: number = registerPageSize) => {
+      try {
+        setLoadingRegister(true);
+        setRegisterError(null);
+        const res: any = await api.getPurchases({
+          status: 'register',
+          page: pageNum,
+          pageSize: pageSizeOverride,
+          includeItems: false,
+        });
+        const rawRegister: PurchaseInvoice[] = Array.isArray(res?.purchases)
+          ? res.purchases
+          : Array.isArray(res?.data)
+          ? res.data
+          : [];
+        setPurchases(rawRegister);
+        setRegisterTotalCount(
+          Number(res?.totalCount ?? res?.stats?.total_invoices ?? rawRegister.length)
+        );
+      } catch (err: unknown) {
+        setRegisterError(
+          err instanceof Error ? err.message : 'Failed to load purchase register.'
+        );
+      } finally {
+        setLoadingRegister(false);
+      }
+    },
+    [registerPage, registerPageSize]
+  );
+
+  const fetchPurchaseReturnsData = useCallback(async () => {
+    try {
+      setLoading(true);
+      const [returnsRes, purchasesRes] = await Promise.all([
+        api.getPurchaseReturns().catch(() => ({ returns: [] })),
+        api.getPurchases({ status: 'register', page: 1, pageSize: 200, includeItems: false }).catch(() => ({ purchases: [], data: [] })),
+      ]);
+      setReturns(returnsRes.returns || []);
+      const rawRegister: PurchaseInvoice[] = Array.isArray((purchasesRes as any)?.purchases)
+        ? (purchasesRes as any).purchases
+        : Array.isArray((purchasesRes as any)?.data)
+        ? (purchasesRes as any).data
+        : [];
+      if (rawRegister.length > 0) {
+        setPurchases(rawRegister);
+        setRegisterTotalCount(
+          Number((purchasesRes as any)?.totalCount ?? (purchasesRes as any)?.stats?.total_invoices ?? rawRegister.length)
+        );
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const fetchInventoryBatchesData = useCallback(async () => {
+    try {
+      setLoading(true);
+      const batchesRes = await api.getInventoryBatches().catch(() => ({ batches: [] }));
+      setBatches(batchesRes.batches || []);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  // Resilient Master Data Loader (Loads only core Invoice Master Data on mount; heavy register/returns/batches lazy-load per tab)
   const fetchWorkspaceData = useCallback(async () => {
     try {
       setLoading(true);
@@ -813,50 +903,42 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       }));
 
       const [
-        itemsRes,
         fastItemsRes,
         companiesRes,
         accountsRes,
-        fastSupRes,
         taxRes,
-        purchasesRes,
+        latestPurchaseRes,
         heldRes,
-        returnsRes,
-        batchesRes,
       ] = await Promise.all([
-        api.getItems({ status: 'Active' }).catch(() => ({ items: [] })),
-        api.fastSearchPurchaseItems('', 20000).catch(() => ({ items: [] })),
+        api.fastSearchPurchaseItems('', 100).catch(() => ({ items: [] })),
         api.getItemCompanies().catch(() => ({ companies: [] })),
-        api.getAccounts({ status: 'Active' }).catch(() => ({ accounts: [] })),
-        api.fastSearchPurchaseSuppliers('', 60).catch(() => ({ suppliers: [] })),
+        api.getAccounts({ status: 'Active', includeCounts: false }).catch(() => ({ accounts: [] })),
         api.getAdvanceTaxSettings().catch(() => ({ settings: null, history: [] })),
-        api.getPurchases({ status: 'register' }).catch((err: unknown) => {
-          setRegisterError(
-            err instanceof Error ? err.message : 'Failed to load purchase register.'
-          );
-          return { purchases: [], data: [] };
-        }),
-        api.getPurchases({ status: 'held_or_draft', exportAll: true }).catch(() => ({ purchases: [], data: [] })),
-        api.getPurchaseReturns().catch(() => ({ returns: [] })),
-        api.getInventoryBatches().catch(() => ({ batches: [] })),
+        api
+          .getPurchases({ status: 'register', page: 1, pageSize: 1, includeItems: false })
+          .catch(() => ({ purchases: [], data: [], totalCount: 0 })),
+        api
+          .getPurchases({ status: 'held_or_draft', exportAll: true, includeItems: false })
+          .catch(() => ({ purchases: [], data: [] })),
       ]);
 
       setCompanyMasterList(Array.isArray(companiesRes?.companies) ? companiesRes.companies : []);
 
-      // Merge items from both endpoints while preserving complete Item Master + Inventory/Batch fields
-      const primaryItems: Item[] = itemsRes.items || [];
       const fastItems: Item[] = fastItemsRes.items || fastItemsRes.data || [];
-      const itemMap = new Map<number, Item>();
-      for (const it of primaryItems) {
-        if (it?.id) itemMap.set(Number(it.id), it);
-      }
-      for (const it of fastItems) {
-        if (!it?.id) continue;
-        const id = Number(it.id);
-        const existing = itemMap.get(id);
-        itemMap.set(id, existing ? ({ ...existing, ...it } as Item) : it);
-      }
-      setItems(Array.from(itemMap.values()));
+      setItems((prev) => {
+        if (prev.length === 0) return fastItems;
+        const map = new Map<number, Item>();
+        for (const it of prev) {
+          if (it?.id) map.set(Number(it.id), it);
+        }
+        for (const it of fastItems) {
+          if (!it?.id) continue;
+          const id = Number(it.id);
+          const existing = map.get(id);
+          map.set(id, existing ? ({ ...existing, ...it } as Item) : it);
+        }
+        return Array.from(map.values());
+      });
 
       const allAccounts: Account[] = accountsRes.accounts || accountsRes.data || [];
       const filteredSups = allAccounts.filter(
@@ -864,18 +946,14 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           ['Supplier', 'Customer & Supplier'].includes(a.account_group) &&
           Number(a.is_system_account || 0) === 0
       );
-      const supList: Account[] =
-        filteredSups.length > 0
-          ? filteredSups
-          : fastSupRes.suppliers || fastSupRes.data || [];
-      setSuppliers(supList);
+      setSuppliers(filteredSups);
 
       // Never auto-select a supplier on a new invoice, and never clobber supplierId while editing/resuming a held invoice.
       setSupplierId((prevSupId) => {
         if (editingPurchaseIdRef.current || isResumingPurchaseRef.current) {
           return prevSupId;
         }
-        return prevSupId && supList.some((s) => String(s.id) === String(prevSupId)) ? prevSupId : '';
+        return prevSupId && filteredSups.some((s) => String(s.id) === String(prevSupId)) ? prevSupId : '';
       });
 
       const finList = allAccounts.filter((a) =>
@@ -897,31 +975,41 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         setNextReturnNo(nextNumsRes.nextReturnNumber);
       }
 
-      const rawRegister: PurchaseInvoice[] = Array.isArray((purchasesRes as any)?.purchases)
-        ? (purchasesRes as any).purchases
-        : Array.isArray((purchasesRes as any)?.data)
-        ? (purchasesRes as any).data
+      const rawLatest: PurchaseInvoice[] = Array.isArray((latestPurchaseRes as any)?.purchases)
+        ? (latestPurchaseRes as any).purchases
+        : Array.isArray((latestPurchaseRes as any)?.data)
+        ? (latestPurchaseRes as any).data
         : [];
+      setPurchases((prev) => (prev.length <= 1 ? rawLatest : prev));
+      setRegisterTotalCount(
+        Number(
+          (latestPurchaseRes as any)?.totalCount ??
+            (latestPurchaseRes as any)?.stats?.total_invoices ??
+            rawLatest.length
+        )
+      );
+
       const rawHeld: PurchaseInvoice[] = Array.isArray((heldRes as any)?.purchases)
         ? (heldRes as any).purchases
         : Array.isArray((heldRes as any)?.data)
         ? (heldRes as any).data
         : [];
-      setPurchases(rawRegister);
       setHeldPurchases(rawHeld.filter((h) => isHeldPurchaseStatus(h.status)));
-      setReturns(returnsRes.returns || []);
-      setBatches(batchesRes.batches || []);
     } catch (err: unknown) {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [editingPurchaseId]);
+  }, []);
 
   const fetchHeldPurchases = useCallback(async () => {
     try {
       setLoadingHeld(true);
-      const res: any = await api.getPurchases({ status: 'held_or_draft', exportAll: true });
+      const res: any = await api.getPurchases({
+        status: 'held_or_draft',
+        exportAll: true,
+        includeItems: false,
+      });
       const rawHeld: PurchaseInvoice[] = Array.isArray(res?.purchases)
         ? res.purchases
         : Array.isArray(res?.data)
@@ -941,19 +1029,26 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   }, [fetchHeldPurchases]);
 
   useEffect(() => {
-    fetchWorkspaceData();
+    void fetchWorkspaceData();
   }, [fetchWorkspaceData]);
 
   useEffect(() => {
-    if (subTab === 'register' || subTab === 'batch-stock' || subTab === 'purchase-return') {
-      void fetchWorkspaceData();
+    if (subTab === 'register') {
+      void fetchPurchaseRegister(registerPage);
+    } else if (subTab === 'batch-stock') {
+      void fetchInventoryBatchesData();
+    } else if (subTab === 'purchase-return') {
+      void fetchPurchaseReturnsData();
     }
-  }, [subTab, fetchWorkspaceData]);
+  }, [subTab, registerPage, fetchPurchaseRegister, fetchInventoryBatchesData, fetchPurchaseReturnsData]);
 
   useEffect(() => {
     const handleSyncDone = () => {
       void fetchWorkspaceData();
       void fetchHeldPurchases();
+      if (subTab === 'register') void fetchPurchaseRegister(registerPage);
+      else if (subTab === 'batch-stock') void fetchInventoryBatchesData();
+      else if (subTab === 'purchase-return') void fetchPurchaseReturnsData();
     };
     window.addEventListener('ams-sync-completed', handleSyncDone);
     window.addEventListener('ams-data-synchronized', handleSyncDone);
@@ -961,7 +1056,15 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       window.removeEventListener('ams-sync-completed', handleSyncDone);
       window.removeEventListener('ams-data-synchronized', handleSyncDone);
     };
-  }, [fetchWorkspaceData, fetchHeldPurchases]);
+  }, [
+    subTab,
+    registerPage,
+    fetchWorkspaceData,
+    fetchHeldPurchases,
+    fetchPurchaseRegister,
+    fetchInventoryBatchesData,
+    fetchPurchaseReturnsData,
+  ]);
 
   // Automatically update next read-only Purchase Invoice Number when billDate changes ONLY for unsaved new purchases
   useEffect(() => {
@@ -1000,7 +1103,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     const reqId = ++purchaseSearchReqIdRef.current;
     const timer = setTimeout(() => {
       api
-        .fastSearchPurchaseItems(activeQuery, 50)
+        .fastSearchPurchaseItems(activeQuery, 50, selectedCompanyFilter || undefined)
         .then((res) => {
           if (reqId !== purchaseSearchReqIdRef.current) return;
           const fetched: Item[] = res.items || res.data || [];
@@ -1037,11 +1140,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         .catch(() => {
           // ignore
         });
-    }, 80);
+    }, 200);
     return () => {
       clearTimeout(timer);
     };
-  }, [purchaseSearchQuery, rowItemSearchQuery, activeRowItemSearchIdx]);
+  }, [purchaseSearchQuery, rowItemSearchQuery, activeRowItemSearchIdx, selectedCompanyFilter]);
 
   // Selected Supplier Object
   const selectedSupplier = useMemo(
@@ -1656,7 +1759,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       });
 
       const createdAccount: Account | undefined = res.account || res.data;
-      const accountsRes = await api.getAccounts({ status: 'Active' });
+      const accountsRes = await api.getAccounts({ status: 'Active', includeCounts: false });
       const allAccounts: Account[] = accountsRes.accounts || accountsRes.data || [];
       const supList = allAccounts.filter(
         (a) =>
@@ -4384,7 +4487,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       const parsedSupId = parseInt(supplierId, 10);
       if (Number.isFinite(parsedSupId) && parsedSupId > 0) {
         try {
-          const accRes = await api.getAccounts({ status: 'Active' });
+          const accRes = await api.getAccounts({ status: 'Active', includeCounts: false });
           const allAccs = Array.isArray(accRes?.data) ? accRes.data : [];
           const matched = allAccs.find((a: any) => Number(a.id) === parsedSupId);
           if (matched) {
@@ -4416,7 +4519,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     const parsedSupId = supplierId ? parseInt(supplierId, 10) : Number(selectedSupplier?.id || 0);
     if (Number.isFinite(parsedSupId) && parsedSupId > 0) {
       try {
-        const accRes = await api.getAccounts({ status: 'Active' });
+        const accRes = await api.getAccounts({ status: 'Active', includeCounts: false });
         const allAccs = Array.isArray((accRes as any)?.accounts)
           ? (accRes as any).accounts
           : Array.isArray((accRes as any)?.data)
@@ -4568,7 +4671,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           return;
         }
       }
-      const res = await api.getPurchases();
+      const res = await api.getPurchases({ exportAll: true });
       const savedPurchases = res.purchases || purchases || [];
       setCustomExportRecords(savedPurchases);
       setCustomExportOpen(true);
@@ -4594,7 +4697,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       }
 
       // If current form has no items yet, export all saved purchase invoices from the database
-      const res = await api.getPurchases();
+      const res = await api.getPurchases({ exportAll: true });
       const savedPurchases = res.purchases || purchases || [];
       if (savedPurchases.length === 0) {
         setFormError('No items in the current purchase invoice and no saved purchase invoices found to export.');
@@ -4613,7 +4716,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     try {
       setExportingExcel(true);
       setFormError(null);
-      const res = await api.getPurchases();
+      const res = await api.getPurchases({ exportAll: true });
       const savedPurchases = res.purchases || purchases || [];
       if (savedPurchases.length === 0) {
         setFormError('No saved purchase invoices found in the database to export.');
@@ -4941,17 +5044,17 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     },
     {
       id: 'register',
-      label: `2. Purchase Register (${purchases.length})`,
+      label: `2. Purchase Register (${registerTotalCount || purchases.length})`,
       icon: ListChecks,
     },
     {
       id: 'purchase-return',
-      label: `3. Purchase Return (${returns.length})`,
+      label: `3. Purchase Return${returns.length > 0 ? ` (${returns.length})` : ''}`,
       icon: ArrowDownLeft,
     },
     {
       id: 'batch-stock',
-      label: `4. Batch Stock (${batches.length})`,
+      label: `4. Batch Stock${batches.length > 0 ? ` (${batches.length})` : ''}`,
       icon: Boxes,
     },
     {
@@ -9363,27 +9466,27 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={loading}
-                onClick={() => void fetchWorkspaceData()}
+                disabled={loadingRegister}
+                onClick={() => void fetchPurchaseRegister(registerPage)}
                 className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer border border-slate-700"
                 title="Refresh Purchase Register"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingRegister ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
               </button>
               <button
                 type="button"
-                disabled={exportingExcel || purchases.length === 0}
+                disabled={exportingExcel || (registerTotalCount === 0 && purchases.length === 0)}
                 onClick={handleExportAllPurchasesToExcel}
                 className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm"
                 title="Export All Purchase Invoices with Line Items to Excel (.xlsx)"
               >
                 <Download className="w-4 h-4" />
-                <span>Export All to Excel ({purchases.length})</span>
+                <span>Export All to Excel ({registerTotalCount || purchases.length})</span>
               </button>
               <button
                 type="button"
-                disabled={exportingExcel || purchases.length === 0}
+                disabled={exportingExcel || (registerTotalCount === 0 && purchases.length === 0)}
                 onClick={() => handleOpenCustomPurchaseExcelExport(true)}
                 className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm"
                 title="Purchase Invoice → Custom Excel Export (Choose Fields & Saved Templates)"
@@ -9413,7 +9516,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => void fetchWorkspaceData()}
+                onClick={() => void fetchPurchaseRegister(registerPage)}
                 className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -9442,7 +9545,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
-                {loading && purchases.length === 0 ? (
+                {(loadingRegister || loading) && purchases.length === 0 ? (
                   <tr>
                     <td colSpan={13} className="py-10 text-center text-slate-400">
                       Loading Purchase Register...
@@ -9567,6 +9670,45 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
               </tbody>
             </table>
           </div>
+          {registerTotalCount > registerPageSize && (
+            <div className="px-6 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+              <span>
+                Showing {(registerPage - 1) * registerPageSize + 1}–
+                {Math.min(registerPage * registerPageSize, registerTotalCount)} of{' '}
+                <strong className="text-slate-900">{registerTotalCount}</strong> purchase invoices
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={loadingRegister || registerPage <= 1}
+                  onClick={() => setRegisterPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  Prev
+                </button>
+                <span className="px-2 font-mono font-bold text-slate-800">
+                  Page {registerPage} / {Math.max(1, Math.ceil(registerTotalCount / registerPageSize))}
+                </span>
+                <button
+                  type="button"
+                  disabled={
+                    loadingRegister ||
+                    registerPage >= Math.ceil(registerTotalCount / registerPageSize)
+                  }
+                  onClick={() =>
+                    setRegisterPage((p) =>
+                      Math.min(Math.ceil(registerTotalCount / registerPageSize), p + 1)
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  Next
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
         </div>
       )}
@@ -9580,7 +9722,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           returns={returns}
           nextReturnNumber={nextReturnNo}
           onReturnCreated={async (newRetId) => {
-            await fetchWorkspaceData();
+            await fetchPurchaseReturnsData();
             handleOpenPrintReturn(newRetId);
           }}
           onPrintReturn={handleOpenPrintReturn}
@@ -9592,7 +9734,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         <BatchInventoryPanel
           batches={batches}
           loading={loading}
-          onRefresh={fetchWorkspaceData}
+          onRefresh={fetchInventoryBatchesData}
         />
       )}
 
@@ -10413,6 +10555,27 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
             : null
         }
         invoiceLabel="Purchase Invoice"
+        onSearchQueryChange={(modalQuery) => {
+          api
+            .fastSearchPurchaseItems(modalQuery, 80, selectedCompanyFilter || undefined)
+            .then((res) => {
+              const fetched: Item[] = res?.items || res?.data || [];
+              if (!Array.isArray(fetched) || fetched.length === 0) return;
+              setItems((prev) => {
+                const existingIds = new Set(prev.map((i) => Number(i.id)));
+                const merged = [...prev];
+                let changed = false;
+                for (const f of fetched) {
+                  if (!f?.id || existingIds.has(Number(f.id))) continue;
+                  merged.push(f);
+                  existingIds.add(Number(f.id));
+                  changed = true;
+                }
+                return changed ? merged : prev;
+              });
+            })
+            .catch(() => {});
+        }}
         getItemRate={(it) =>
           round2(
             Number(it.purchase_price) ||

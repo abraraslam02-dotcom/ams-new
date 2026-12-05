@@ -304,6 +304,48 @@ export function getStoredAuthToken(): string | null {
   return null;
 }
 
+const READ_CACHE = new Map<string, { expiresAt: number; value: any }>();
+const IN_FLIGHT_READS = new Map<string, Promise<any>>();
+
+export function invalidateApiReadCache(prefix?: string): void {
+  if (!prefix) {
+    READ_CACHE.clear();
+    return;
+  }
+  for (const key of READ_CACHE.keys()) {
+    if (key.startsWith(prefix)) {
+      READ_CACHE.delete(key);
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('ams-sync-completed', () => invalidateApiReadCache());
+  window.addEventListener('ams-db-connection-restored', () => invalidateApiReadCache());
+}
+
+async function cachedRead<T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const hit = READ_CACHE.get(key);
+  if (hit && hit.expiresAt > now) {
+    return hit.value as T;
+  }
+  const existing = IN_FLIGHT_READS.get(key);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const promise = loader()
+    .then((val) => {
+      READ_CACHE.set(key, { expiresAt: Date.now() + ttlMs, value: val });
+      return val;
+    })
+    .finally(() => {
+      IN_FLIGHT_READS.delete(key);
+    });
+  IN_FLIGHT_READS.set(key, promise);
+  return promise;
+}
+
 export async function authFetch(url: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (!headers.has('X-Device-Id')) {
@@ -327,8 +369,8 @@ export async function authFetch(url: string, init?: RequestInit): Promise<Respon
       credentials: init?.credentials ?? 'include',
       headers,
     });
-  } catch (err) {
-    if (typeof window !== 'undefined' && url.startsWith('/api/')) {
+  } catch (err: any) {
+    if (err?.name !== 'AbortError' && typeof window !== 'undefined' && url.startsWith('/api/')) {
       window.dispatchEvent(
         new CustomEvent('ams-db-connection-error', {
           detail: {
@@ -380,8 +422,12 @@ export async function authFetch(url: string, init?: RequestInit): Promise<Respon
     !url.includes('/api/auth/status') &&
     (typeof navigator === 'undefined' || navigator.onLine !== false)
   ) {
+    invalidateApiReadCache();
     purgeLegacyAuthStorage();
     window.dispatchEvent(new CustomEvent('ams-session-expired'));
+  } else if (res.ok && method !== 'GET' && method !== 'HEAD') {
+    // Invalidate short-lived read caches after any mutating request
+    invalidateApiReadCache();
   }
 
   // Manual Control Policy: Never trigger automatic background sync after API mutations.
@@ -410,8 +456,12 @@ async function authFetchRetryHtml(url: string, init?: RequestInit): Promise<{ re
     const data = await parseJsonSafe(res);
     return { res, data };
   } catch (err: any) {
+    if (err?.name === 'AbortError' || init?.signal?.aborted) {
+      throw err;
+    }
     if (err?.message === 'NON_JSON_HTML_RESPONSE') {
       await new Promise((r) => setTimeout(r, 350));
+      if (init?.signal?.aborted) throw err;
       res = await authFetch(url, init);
       const data = await parseJsonSafe(res);
       return { res, data };
@@ -996,14 +1046,13 @@ export const api = {
    */
   async getCompanySettings(): Promise<SettingsResponse> {
     try {
-      const res = await authFetch('/api/system/settings');
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.data) {
-          offlineStorage.put('company_settings', data.data).catch(() => {});
+      return await cachedRead('company_settings', 30000, async () => {
+        const res = await authFetch('/api/system/settings');
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
         }
-        return data;
-      }
+        return await res.json();
+      });
     } catch {
       // Offline fallback
     }
@@ -1369,134 +1418,12 @@ export const api = {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.items)) {
-          const existingLocal = await offlineStorage.getAll<any>('items').catch(() => []);
-
-          const localById = new Map<number, any>();
-          const localByCode = new Map<string, any>();
-          for (const loc of existingLocal) {
-            if (loc?.id) localById.set(Number(loc.id), loc);
-            if (loc?.item_code) localByCode.set(String(loc.item_code).toLowerCase(), loc);
-          }
-
-          const toCache: any[] = [];
-          const seenIds = new Set<number>();
-          const seenCodes = new Set<string>();
-          const enrichedItems = data.items.map((srvItem: any) => {
-            seenIds.add(Number(srvItem.id));
-            if (srvItem?.item_code) seenCodes.add(String(srvItem.item_code).toLowerCase());
-            const loc =
-              localById.get(Number(srvItem.id)) ||
-              localByCode.get(String(srvItem.item_code || '').toLowerCase());
-            if (loc && isUnsyncedRecordStatus(loc.sync_status)) {
-              return loc;
-            }
-            const merged = {
-              ...srvItem,
-              sync_status: 'synced' as const,
-              sync_error: null,
-              local_modified: false,
-            };
-            toCache.push(merged);
-            return merged;
-          });
-
-          let mergedExtraCount = 0;
-          const qLower = String(params?.q || '').trim().toLowerCase();
-          for (const loc of existingLocal) {
-            if (!isUnsyncedRecordStatus(loc?.sync_status)) {
-              continue;
-            }
-            const locCode = String(loc?.item_code || '').toLowerCase();
-            if (seenIds.has(Number(loc.id)) || (locCode && seenCodes.has(locCode))) {
-              continue;
-            }
-            if (qLower) {
-              const hay = `${loc.item_code || ''} ${loc.item_name || ''} ${loc.generic_name || ''} ${loc.company_name || ''} ${loc.barcode || ''}`.toLowerCase();
-              if (!hay.includes(qLower)) continue;
-            }
-            if (params?.category && params.category !== 'all' && String(loc.category || '') !== params.category) {
-              continue;
-            }
-            if (params?.company && params.company !== 'all' && String(loc.company_name || '') !== params.company) {
-              continue;
-            }
-            if (
-              params?.status &&
-              params.status !== 'all' &&
-              String(loc.status || 'Active').toLowerCase() !== params.status.toLowerCase()
-            ) {
-              continue;
-            }
-            if (
-              params?.lowStock &&
-              Number(loc.opening_stock ?? loc.current_stock ?? 0) >
-                Number(loc.minimum_stock ?? loc.reorder_level ?? 10)
-            ) {
-              continue;
-            }
-            enrichedItems.push(loc);
-            mergedExtraCount++;
-          }
-
-          if (toCache.length > 0) {
-            offlineStorage.bulkPut('items', toCache).catch(() => {});
-          }
-
-          if (mergedExtraCount > 0) {
-            const sortKey = params?.sortBy || 'item_name';
-            const dir = params?.sortOrder === 'desc' ? -1 : 1;
-            enrichedItems.sort((a: any, b: any) => {
-              const av = a?.[sortKey];
-              const bv = b?.[sortKey];
-              if (typeof av === 'number' || typeof bv === 'number') {
-                return ((Number(av) || 0) - (Number(bv) || 0)) * dir;
-              }
-              return String(av || '').localeCompare(String(bv || '')) * dir;
-            });
-
-            const allForStats = data.items.length === 0 ? existingLocal : enrichedItems;
-            const cats = Array.from(new Set(allForStats.map((i: any) => i.category).filter(Boolean))).sort();
-            const comps = Array.from(new Set(allForStats.map((i: any) => i.company_name).filter(Boolean))).sort();
-            const computedStats = {
-              totalItems: allForStats.length,
-              activeItems: allForStats.filter((i: any) => String(i.status || 'Active') === 'Active').length,
-              lowStockItems: allForStats.filter(
-                (i: any) =>
-                  Number(i.opening_stock ?? i.current_stock ?? 0) <=
-                  Number(i.minimum_stock ?? i.reorder_level ?? 10)
-              ).length,
-              totalTradeValue: round2Local(
-                allForStats.reduce(
-                  (s: number, i: any) =>
-                    s + Math.max(0, Number(i.opening_stock ?? i.current_stock ?? 0)) * Number(i.trade_price || i.purchase_price || 0),
-                  0
-                )
-              ),
-              totalRetailValue: round2Local(
-                allForStats.reduce(
-                  (s: number, i: any) =>
-                    s + Math.max(0, Number(i.opening_stock ?? i.current_stock ?? 0)) * Number(i.retail_price || 0),
-                  0
-                )
-              ),
-              totalStockUnits: round2Local(
-                allForStats.reduce(
-                  (s: number, i: any) => s + Math.max(0, Number(i.opening_stock ?? i.current_stock ?? 0)),
-                  0
-                )
-              ),
-            };
-            return {
-              ...data,
-              items: enrichedItems,
-              stats: data.items.length === 0 ? computedStats : data.stats || computedStats,
-              filters: {
-                categories: cats.length > 0 ? cats : data.filters?.categories || [],
-                companies: comps.length > 0 ? comps : data.filters?.companies || [],
-              },
-            };
-          }
-
+          const enrichedItems = data.items.map((srvItem: any) => ({
+            ...srvItem,
+            sync_status: 'synced' as const,
+            sync_error: null,
+            local_modified: false,
+          }));
           return { ...data, items: enrichedItems };
         }
         return data;
@@ -2070,9 +1997,13 @@ export const api = {
    */
   async deleteItem(id: number) {
     const res = await authFetch(`/api/items/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!res.ok || !data.success) {
-      throw new Error(data.error || 'Failed to delete item');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data?.success) {
+      const err = new Error(data?.error || `Failed to delete item (HTTP ${res.status})`) as Error & {
+        blockedByHistory?: boolean;
+      };
+      err.blockedByHistory = Boolean(data?.blockedByHistory);
+      throw err;
     }
     await offlineStorage.delete('items', Number(id)).catch(() => {});
     return data;
@@ -2164,6 +2095,7 @@ export const api = {
     area?: string;
     sortBy?: string;
     sortOrder?: 'asc' | 'desc';
+    includeCounts?: boolean;
   }) {
     const query = new URLSearchParams();
     if (params?.q) query.append('q', params.q);
@@ -2178,36 +2110,27 @@ export const api = {
     if (params?.area) query.append('area', params.area);
     if (params?.sortBy) query.append('sortBy', params.sortBy);
     if (params?.sortOrder) query.append('sortOrder', params.sortOrder);
+    if (params?.includeCounts === false) query.append('includeCounts', 'false');
 
     const isAllVal = (v?: string) => !v || String(v).trim().toLowerCase() === 'all';
-    try {
-      const res = await authFetch(`/api/accounts?${query.toString()}`);
+    const qs = query.toString();
+    const fetchOnlineAccounts = async () => {
+      const res = await authFetch(`/api/accounts?${qs}`);
       if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.accounts)) {
-          const existingLocal = await offlineStorage.getAll<any>('accounts').catch(() => []);
-          const seenCodes = new Set<string>(
-            data.accounts.map((a: any) => String(a?.account_code || '').toLowerCase()).filter(Boolean)
-          );
-          const seenIds = new Set<number>(
-            data.accounts.map((a: any) => Number(a?.id || 0)).filter((n: number) => n > 0)
-          );
-          for (const loc of existingLocal) {
-            if (!isUnsyncedRecordStatus(loc?.sync_status)) {
-              continue;
-            }
-            const code = String(loc?.account_code || '').toLowerCase();
-            if ((code && seenCodes.has(code)) || seenIds.has(Number(loc?.id || 0))) continue;
-            data.accounts.push(loc);
-          }
-          offlineStorage.bulkPut('accounts', data.accounts).catch(() => {});
-        }
-        return data;
+        return await res.json();
       }
       if (res.status === 401 || res.status === 403) {
         const errData = await parseJsonSafe(res).catch(() => ({}));
         throw new Error(errData?.error || `Failed to load accounts (HTTP ${res.status})`);
       }
+      throw new Error(`Failed to load accounts (HTTP ${res.status})`);
+    };
+
+    try {
+      // Cache non-search account lists briefly (15s) to eliminate duplicate fetches across modules
+      return !params?.q
+        ? await cachedRead(`accounts:${qs}`, 15000, fetchOnlineAccounts)
+        : await fetchOnlineAccounts();
     } catch (err: any) {
       const msg = String(err?.message || '');
       if (msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('Access denied')) {
@@ -2663,12 +2586,14 @@ export const api = {
    */
   async getAdvanceTaxSettings() {
     try {
-      const res = await authFetch('/api/purchases/tax-settings');
-      const data = await res.json();
-      if (res.ok && data.success) {
-        offlineStorage.cacheApiData('advance_tax_settings_resp', data).catch(() => {});
+      return await cachedRead('advance_tax_settings', 30000, async () => {
+        const res = await authFetch('/api/purchases/tax-settings');
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         return data;
-      }
+      });
     } catch {
       // Offline fallback
     }
@@ -2749,9 +2674,10 @@ export const api = {
   /**
    * Purchase Module - Fast Search Items (by Item Name, Generic Name, Brand/Category, Company, Item Code, Barcode)
    */
-  async fastSearchPurchaseItems(q: string = '', limit: number = 40) {
+  async fastSearchPurchaseItems(q: string = '', limit: number = 40, company?: string) {
     const query = new URLSearchParams();
     if (q) query.append('q', q);
+    if (company) query.append('company', company);
     query.append('limit', String(limit));
 
     try {
@@ -2808,7 +2734,10 @@ export const api = {
     status?: string;
     startDate?: string;
     endDate?: string;
+    page?: number;
+    pageSize?: number;
     limit?: number;
+    includeItems?: boolean;
     exportAll?: boolean;
   }) {
     const query = new URLSearchParams();
@@ -2819,7 +2748,10 @@ export const api = {
     if (params?.status) query.append('status', params.status);
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
+    if (params?.page) query.append('page', String(params.page));
+    if (params?.pageSize) query.append('pageSize', String(params.pageSize));
     if (params?.limit) query.append('limit', String(params.limit));
+    if (params?.includeItems === false) query.append('includeItems', 'false');
     if (params?.exportAll) query.append('exportAll', 'true');
 
     const isAllParam = (v?: string) => !v || String(v).trim().toLowerCase() === 'all';
@@ -2846,151 +2778,19 @@ export const api = {
           : Array.isArray(data.data)
           ? data.data
           : [];
-        const [existingLocal, queuedOps] = await Promise.all([
-          offlineStorage.getAll<any>('purchases').catch(() => []),
-          offlineStorage.getAll<any>('sync_queue').catch(() => []),
-        ]);
-        const queuedPurTxIds = new Set<string>(
-          queuedOps
-            .filter((q: any) => q?.entity === 'purchases' && q?.status !== 'synced' && q?.client_tx_id)
-            .map((q: any) => String(q.client_tx_id))
-        );
-        const seenServerIds = new Set<number>(
-          srvList.map((p: any) => Number(p?.id || p?.server_id || 0)).filter((id) => id > 0)
-        );
-        const seenTxKeys = new Set<string>(
-          srvList
-            .map((p: any) => String(p?.client_tx_id || p?.client_request_id || ''))
-            .filter(Boolean)
-        );
-        const seenBills = new Set<string>(
-          srvList
-            .map((p: any) => String(p?.bill_number || p?.invoice_number || '').trim().toLowerCase())
-            .filter(Boolean)
-        );
-
-        const normReqStatus = String(params?.status || '').trim().toLowerCase();
-        const isHeldQuery = ['held_or_draft', 'held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus);
-        const isUnfilteredHeldList =
-          isHeldQuery &&
-          !params?.q &&
-          isAllParam(params?.supplierId) &&
-          isAllParam(params?.paymentMode) &&
-          !params?.startDate &&
-          !params?.endDate;
-
-        // Reconcile stale synced held entries in IndexedDB that are no longer held on active DB
-        if (isUnfilteredHeldList) {
-          for (const loc of existingLocal) {
-            const locSt = String(loc?.status || '').trim().toLowerCase();
-            const isHeldLoc = ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt);
-            const isPendingLoc =
-              isUnsyncedRecordStatus(loc?.sync_status) ||
-              Boolean(loc?.client_tx_id && queuedPurTxIds.has(String(loc.client_tx_id)));
-            const sid = Number(loc?.server_id || loc?.id || 0);
-            if (isHeldLoc && !isPendingLoc && sid > 0 && !seenServerIds.has(sid) && loc?.client_tx_id) {
-              offlineStorage.delete('purchases', String(loc.client_tx_id)).catch(() => {});
-            }
-          }
-        }
-
-        let extraCount = 0;
-        const qLower = String(params?.q || '').trim().toLowerCase();
-        for (const loc of existingLocal) {
-          const txKey = String(loc?.client_tx_id || loc?.client_request_id || '');
-          const isPending =
-            isUnsyncedRecordStatus(loc?.sync_status) || Boolean(txKey && queuedPurTxIds.has(txKey));
-          if (!isPending) {
-            continue;
-          }
-          const locSid = Number(loc?.server_id || loc?.id || 0);
-          const bNo = String(loc?.bill_number || loc?.invoice_number || '').trim().toLowerCase();
-          if (
-            (txKey && seenTxKeys.has(txKey)) ||
-            (locSid > 0 && locSid < 1_000_000_000_000 && seenServerIds.has(locSid)) ||
-            (bNo && seenBills.has(bNo))
-          ) {
-            continue;
-          }
-          if (!matchesPurchaseStatus(loc?.status, params?.status)) continue;
-          if (!isAllParam(params?.supplierId) && String(loc.supplier_account_id || '') !== String(params!.supplierId)) {
-            continue;
-          }
-          if (
-            !isAllParam(params?.filerStatus) &&
-            String(loc.supplier_filer_status || '').toLowerCase() !== String(params!.filerStatus).trim().toLowerCase()
-          ) {
-            continue;
-          }
-          if (
-            !isAllParam(params?.paymentMode) &&
-            String(loc.payment_mode || '').toLowerCase() !== String(params!.paymentMode).trim().toLowerCase()
-          ) {
-            continue;
-          }
-          const bDate = String(loc.bill_date || loc.invoice_date || '').slice(0, 10);
-          if (params?.startDate && bDate && bDate < params.startDate) continue;
-          if (params?.endDate && bDate && bDate > params.endDate) continue;
-          if (qLower) {
-            const hay = `${loc.bill_number || ''} ${loc.invoice_number || ''} ${loc.supplier_name || ''} ${loc.supplier_invoice_number || ''} ${loc.supplier_invoice_no || ''} ${loc.remarks || ''}`.toLowerCase();
-            if (!hay.includes(qLower)) continue;
-          }
-          srvList.push({
-            ...loc,
-            sync_status: normalizeRecordSyncStatus(loc?.sync_status),
-          });
-          if (txKey) seenTxKeys.add(txKey);
-          if (bNo) seenBills.add(bNo);
-          extraCount++;
-        }
-        if (srvList.length > 0) {
-          const localPurByKey = new Map<string, any>();
-          const localPurBySrvId = new Map<number, any>();
-          for (const loc of existingLocal) {
-            if (loc?.client_tx_id) localPurByKey.set(String(loc.client_tx_id), loc);
-            const sid = Number(loc?.server_id || loc?.id || 0);
-            if (sid > 0 && sid < 1_000_000_000_000) localPurBySrvId.set(sid, loc);
-          }
-          const cloudFallbackStatus: RecordSyncStatus = data.cloudSync?.status
-            ? normalizeRecordSyncStatus(data.cloudSync.status)
-            : 'synced';
-          const toStore = srvList.map((p: any) => {
-            const txKey = String(p.client_tx_id || `PUR-${p.id || p.bill_number || p.invoice_number || Date.now()}`);
-            const loc = localPurByKey.get(txKey) || localPurBySrvId.get(Number(p.id));
-            if (loc && isUnsyncedRecordStatus(loc.sync_status) && p.sync_status !== 'synced') {
-              return {
-                ...p,
-                ...loc,
-                server_id: p.server_id || p.id || loc.server_id,
-                client_tx_id: loc.client_tx_id || txKey,
-                sync_status: p.sync_status
-                  ? normalizeRecordSyncStatus(p.sync_status)
-                  : normalizeRecordSyncStatus(loc.sync_status),
-              };
-            }
-            const srvItems = Array.isArray(p?.items) ? p.items : Array.isArray(p?.lines) ? p.lines : null;
-            const locItems = Array.isArray(loc?.items) && loc.items.length > 0
-              ? loc.items
-              : Array.isArray(loc?.lines) && loc.lines.length > 0
-              ? loc.lines
-              : [];
-            const preserveLocItems =
-              (!srvItems || (srvItems.length === 0 && Number(p?.item_count || 0) > 0)) && locItems.length > 0;
-            return {
-              ...p,
-              ...(preserveLocItems ? { items: locItems, lines: loc?.lines || locItems } : {}),
-              server_id: p.server_id || p.id,
-              client_tx_id: txKey,
-              sync_status: p.sync_status ? normalizeRecordSyncStatus(p.sync_status) : cloudFallbackStatus,
-            };
-          });
-          offlineStorage.bulkPut('purchases', toStore).catch(() => {});
-        }
-        if (extraCount > 0) {
-          srvList.sort((a: any, b: any) => Number(b.id || 0) - Number(a.id || 0));
-        }
-        data.purchases = srvList;
-        data.data = srvList;
+        const cloudFallbackStatus: RecordSyncStatus = data.cloudSync?.status
+          ? normalizeRecordSyncStatus(data.cloudSync.status)
+          : 'synced';
+        const normalizedList = srvList.map((p: any) => ({
+          ...p,
+          server_id: p.server_id || p.id,
+          client_tx_id: String(
+            p.client_tx_id || p.client_request_id || `PUR-${p.id || p.bill_number || p.invoice_number || Date.now()}`
+          ),
+          sync_status: p.sync_status ? normalizeRecordSyncStatus(p.sync_status) : cloudFallbackStatus,
+        }));
+        data.purchases = normalizedList;
+        data.data = normalizedList;
         return data;
       }
       if (res.status === 401 || res.status === 403) {
@@ -3046,10 +2846,21 @@ export const api = {
       if (da !== db) return db.localeCompare(da);
       return Number(b.id || 0) - Number(a.id || 0);
     });
+    const totalLocalCount = localPurchases.length;
+    const isOfflineExportAll = Boolean(params?.exportAll);
+    const offlinePage = Math.max(1, Number(params?.page || 1));
+    const offlinePageSize = Math.max(1, Number(params?.limit || params?.pageSize || 50));
+    const pagedLocal = isOfflineExportAll
+      ? localPurchases
+      : localPurchases.slice((offlinePage - 1) * offlinePageSize, offlinePage * offlinePageSize);
     return {
       success: true,
-      purchases: localPurchases,
-      data: localPurchases,
+      count: pagedLocal.length,
+      totalCount: totalLocalCount,
+      page: offlinePage,
+      pageSize: offlinePageSize,
+      purchases: pagedLocal,
+      data: pagedLocal,
       summary: {
         totalPurchases: localPurchases.length,
         totalGrossAmount: round2Local(
@@ -3796,9 +3607,10 @@ export const api = {
   /**
    * Sales & Billing Module - Ultra-Fast Item & Batch Search
    */
-  async fastSearchSalesItems(q: string = '', limit: number = 30) {
+  async fastSearchSalesItems(q: string = '', limit: number = 30, company?: string) {
     const query = new URLSearchParams();
     if (q) query.append('q', q);
+    if (company) query.append('company', company);
     query.append('limit', String(limit));
     try {
       const res = await authFetch(`/api/sales/fast-search?${query.toString()}`);
@@ -3900,21 +3712,25 @@ export const api = {
   /**
    * Sales & Billing Module - Get Sales Register / Held & Draft Invoices
    */
-  async getSales(params?: {
-    q?: string;
-    customerId?: string;
-    paymentMode?: string;
-    invoiceType?: string;
-    status?: string;
-    salesman?: string;
-    startDate?: string;
-    endDate?: string;
-    page?: number;
-    pageSize?: number;
-    exportAll?: boolean;
-  }) {
+  async getSales(
+    params?: {
+      q?: string;
+      customerId?: string;
+      paymentMode?: string;
+      invoiceType?: string;
+      status?: string;
+      salesman?: string;
+      startDate?: string;
+      endDate?: string;
+      page?: number;
+      pageSize?: number;
+      includeItems?: boolean;
+      exportAll?: boolean;
+    },
+    options?: { signal?: AbortSignal }
+  ) {
     const query = new URLSearchParams();
-    if (params?.q) query.append('q', qParam(params.q));
+    if (params?.q) query.append('q', params.q);
     if (params?.customerId) query.append('customerId', params.customerId);
     if (params?.paymentMode) query.append('paymentMode', params.paymentMode);
     if (params?.invoiceType) query.append('invoiceType', params.invoiceType);
@@ -3924,11 +3740,8 @@ export const api = {
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.page) query.append('page', String(params.page));
     if (params?.pageSize) query.append('pageSize', String(params.pageSize));
+    if (params?.includeItems === false) query.append('includeItems', 'false');
     if (params?.exportAll) query.append('exportAll', 'true');
-
-    function qParam(v: string) {
-      return v;
-    }
 
     const isAllParam = (v?: string) => !v || String(v).trim().toLowerCase() === 'all';
     const isHeldSaleSt = (st: string) => ['held', 'draft', 'on_hold', 'on hold', 'hold', 'preview'].includes(st);
@@ -3947,208 +3760,27 @@ export const api = {
     };
 
     try {
-      const { res, data } = await authFetchRetryHtml(`/api/sales?${query.toString()}`);
+      const { res, data } = await authFetchRetryHtml(`/api/sales?${query.toString()}`, {
+        signal: options?.signal,
+      });
       if (res.ok && data?.success) {
         const rows: any[] = Array.isArray(data.data)
           ? data.data
           : Array.isArray(data.sales)
           ? data.sales
           : [];
-        const [existingLocal, queuedOps] = await Promise.all([
-          offlineStorage.getAll<any>('sales').catch(() => []),
-          offlineStorage.getAll<any>('sync_queue').catch(() => []),
-        ]);
-        const queuedSaleTxIds = new Set<string>(
-          queuedOps
-            .filter((q: any) => q?.entity === 'sales' && q?.status !== 'synced' && q?.client_tx_id)
-            .map((q: any) => String(q.client_tx_id))
-        );
-
-        const localByTx = new Map<string, any>();
-        const localBySrvId = new Map<number, any>();
-        for (const loc of existingLocal) {
-          if (loc?.client_tx_id) localByTx.set(String(loc.client_tx_id), loc);
-          const sid = Number(loc?.server_id || loc?.id || 0);
-          if (sid > 0 && sid < 1_000_000_000_000) localBySrvId.set(sid, loc);
-        }
-
-        const toCache: any[] = [];
-        const seenKeys = new Set<string>();
-        const seenInvNos = new Set<string>();
-        const seenServerIds = new Set<number>(
-          rows.map((s: any) => Number(s?.id || s?.server_id || 0)).filter((sid) => sid > 0)
-        );
         const cloudFallbackStatus: RecordSyncStatus = data.cloudSync?.status
           ? normalizeRecordSyncStatus(data.cloudSync.status)
           : 'synced';
-        const enriched = rows.map((srvSale: any) => {
-          const txKey = String(srvSale.client_tx_id || srvSale.client_request_id || `SRV-SALE-${srvSale.id}`);
-          seenKeys.add(txKey);
-          if (srvSale.invoice_number) seenInvNos.add(String(srvSale.invoice_number).trim().toLowerCase());
-          const loc = localByTx.get(txKey) || localBySrvId.get(Number(srvSale.id));
-          if (loc?.client_tx_id) seenKeys.add(String(loc.client_tx_id));
-          if (loc && isUnsyncedRecordStatus(loc.sync_status) && srvSale.sync_status !== 'synced') {
-            return {
-              ...srvSale,
-              ...loc,
-              sync_status: srvSale.sync_status
-                ? normalizeRecordSyncStatus(srvSale.sync_status)
-                : normalizeRecordSyncStatus(loc.sync_status),
-            };
-          }
-          const srvItems = Array.isArray(srvSale?.items)
-            ? srvSale.items
-            : Array.isArray(srvSale?.lines)
-            ? srvSale.lines
-            : null;
-          const locItems = Array.isArray(loc?.items) && loc.items.length > 0
-            ? loc.items
-            : Array.isArray(loc?.lines) && loc.lines.length > 0
-            ? loc.lines
-            : [];
-          const preserveLocItems =
-            (!srvItems || (srvItems.length === 0 && Number(srvSale?.item_count || 0) > 0)) && locItems.length > 0;
-          const merged = {
-            ...srvSale,
-            ...(preserveLocItems ? { items: locItems, lines: loc?.lines || locItems } : {}),
-            server_id: srvSale.server_id || srvSale.id,
-            client_tx_id: loc?.client_tx_id || txKey,
-            sync_status: srvSale.sync_status
-              ? normalizeRecordSyncStatus(srvSale.sync_status)
-              : cloudFallbackStatus,
-            sync_error: srvSale.sync_error || null,
-          };
-          toCache.push(merged);
-          return merged;
-        });
-
-        const normReqStatus = String(params?.status || '').trim().toLowerCase();
-        const isHeldQuery = ['held_or_draft', 'held', 'on_hold', 'on hold', 'hold'].includes(normReqStatus);
-        const isUnfilteredHeldList =
-          isHeldQuery &&
-          !params?.q &&
-          isAllParam(params?.customerId) &&
-          isAllParam(params?.paymentMode) &&
-          isAllParam(params?.invoiceType) &&
-          isAllParam(params?.salesman) &&
-          !params?.startDate &&
-          !params?.endDate;
-
-        // Reconcile stale synced held records in IndexedDB:
-        for (const loc of existingLocal) {
-          const locSt = String(loc?.status || '').trim().toLowerCase();
-          const isHeldLoc = ['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(locSt);
-          if (!isHeldLoc || !loc?.client_tx_id) continue;
-          const isPendingLoc =
-            isUnsyncedRecordStatus(loc?.sync_status) || queuedSaleTxIds.has(String(loc.client_tx_id));
-          const sid = Number(loc?.server_id || loc?.id || 0);
-          const matchedNonHeldServerRow =
-            sid > 0
-              ? rows.find(
-                  (s: any) =>
-                    Number(s?.id || s?.server_id || 0) === sid &&
-                    !['held', 'draft', 'on_hold', 'on hold', 'hold'].includes(
-                      String(s?.status || '').trim().toLowerCase()
-                    )
-                )
-              : null;
-          if (matchedNonHeldServerRow) {
-            offlineStorage.delete('sales', String(loc.client_tx_id)).catch(() => {});
-            continue;
-          }
-          if (isUnfilteredHeldList && !isPendingLoc && sid > 0 && !seenServerIds.has(sid)) {
-            offlineStorage.delete('sales', String(loc.client_tx_id)).catch(() => {});
-          }
-        }
-
-        // Include ALL genuinely unsynced offline invoices (local_saved / pending_sync / sync_error) not yet in server response
-        let mergedExtraCount = 0;
-        const qLower = String(params?.q || '').trim().toLowerCase();
-        for (const loc of existingLocal) {
-          const key = String(loc?.client_tx_id || loc?.client_request_id || '');
-          const isPending = isUnsyncedRecordStatus(loc?.sync_status) || Boolean(key && queuedSaleTxIds.has(key));
-          if (!isPending) {
-            continue;
-          }
-          const invNoLower = String(loc?.invoice_number || '').trim().toLowerCase();
-          const locSid = Number(loc?.server_id || loc?.id || 0);
-          if (
-            (key && seenKeys.has(key)) ||
-            (invNoLower && seenInvNos.has(invNoLower)) ||
-            (locSid > 0 && locSid < 1_000_000_000_000 && seenServerIds.has(locSid))
-          ) {
-            continue;
-          }
-          if (!matchesSaleStatus(loc.status, params?.status)) {
-            continue;
-          }
-          if (!isAllParam(params?.customerId)) {
-            if (String(loc.customer_account_id || '') !== String(params!.customerId)) continue;
-          }
-          if (!isAllParam(params?.paymentMode)) {
-            if (String(loc.payment_mode || '').trim().toLowerCase() !== String(params!.paymentMode).trim().toLowerCase()) continue;
-          }
-          if (!isAllParam(params?.invoiceType)) {
-            if (String(loc.invoice_type || '').trim().toLowerCase() !== String(params!.invoiceType).trim().toLowerCase()) continue;
-          }
-          if (!isAllParam(params?.salesman)) {
-            if (!String(loc.salesman || '').toLowerCase().includes(String(params!.salesman).trim().toLowerCase())) continue;
-          }
-          const invDate = String(loc.invoice_date || loc.sale_date || '').slice(0, 10);
-          if (params?.startDate && invDate && invDate < params.startDate) {
-            continue;
-          }
-          if (params?.endDate && invDate && invDate > params.endDate) {
-            continue;
-          }
-          if (qLower) {
-            const hay = `${loc.invoice_number || ''} ${loc.customer_name || ''} ${loc.buyer_name || ''} ${loc.salesman || ''} ${loc.remarks || ''}`.toLowerCase();
-            if (!hay.includes(qLower)) continue;
-          }
-          enriched.push({
-            ...loc,
-            sync_status: normalizeRecordSyncStatus(loc?.sync_status),
-          });
-          if (key) seenKeys.add(key);
-          if (invNoLower) seenInvNos.add(invNoLower);
-          mergedExtraCount++;
-        }
-
-        if (toCache.length > 0) {
-          offlineStorage.bulkPut('sales', toCache).catch(() => {});
-        }
-
-        if (mergedExtraCount > 0) {
-          enriched.sort((a: any, b: any) => {
-            const da = String(a.invoice_date || a.sale_date || '');
-            const db = String(b.invoice_date || b.sale_date || '');
-            if (da !== db) return db.localeCompare(da);
-            return Number(b.id || 0) - Number(a.id || 0);
-          });
-          const computedSummary = {
-            ...(data.summary || {}),
-            totalInvoices: enriched.length,
-            totalNet: round2Local(
-              enriched.reduce((acc: number, s: any) => acc + Number(s.net_total ?? s.total_amount ?? 0), 0)
-            ),
-            totalDiscount: round2Local(
-              enriched.reduce((acc: number, s: any) => acc + Number(s.discount_total ?? s.discount_amount ?? 0), 0)
-            ),
-            totalPaid: round2Local(
-              enriched.reduce((acc: number, s: any) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
-            ),
-            totalBalance: round2Local(
-              enriched.reduce((acc: number, s: any) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
-            ),
-          };
-          return {
-            ...data,
-            data: enriched,
-            sales: enriched,
-            summary: rows.length === 0 ? computedSummary : data.summary || computedSummary,
-            totalCount: Math.max(Number(data.totalCount || 0), enriched.length),
-          };
-        }
+        const enriched = rows.map((srvSale: any) => ({
+          ...srvSale,
+          server_id: srvSale.server_id || srvSale.id,
+          client_tx_id: String(srvSale.client_tx_id || srvSale.client_request_id || `SRV-SALE-${srvSale.id}`),
+          sync_status: srvSale.sync_status
+            ? normalizeRecordSyncStatus(srvSale.sync_status)
+            : cloudFallbackStatus,
+          sync_error: srvSale.sync_error || null,
+        }));
 
         return {
           ...data,
@@ -4161,6 +3793,9 @@ export const api = {
         throw new Error(data?.error || `Failed to load sales invoices (HTTP ${res.status})`);
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError' || options?.signal?.aborted) {
+        throw err;
+      }
       const msg = String(err?.message || '');
       if (msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('Access denied')) {
         throw err;
@@ -4902,12 +4537,15 @@ export const api = {
   /**
    * Accounts Ledgers & Account Statements
    */
-  async getAccountLedger(params: {
-    ledgerType: string;
-    accountId?: number | string;
-    startDate?: string;
-    endDate?: string;
-  }) {
+  async getAccountLedger(
+    params: {
+      ledgerType: string;
+      accountId?: number | string;
+      startDate?: string;
+      endDate?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) {
     const query = new URLSearchParams();
     query.append('ledgerType', params.ledgerType);
     if (params.accountId) query.append('accountId', String(params.accountId));
@@ -4915,13 +4553,16 @@ export const api = {
     if (params.endDate) query.append('endDate', params.endDate);
 
     try {
-      const res = await authFetch(`/api/sales/ledgers?${query.toString()}`);
+      const res = await authFetch(`/api/sales/ledgers?${query.toString()}`, {
+        signal: options?.signal,
+      });
       const data = await res.json();
       if (res.ok && data.success) {
         await offlineStorage.cacheApiData(`account_ledger_${query.toString()}`, data);
         return data;
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.name === 'AbortError') throw err;
       // Offline fallback
     }
     const cached = await offlineStorage.getCachedApiData<any>(`account_ledger_${query.toString()}`,);
@@ -6205,19 +5846,24 @@ export const api = {
     return data;
   },
 
-  async getCustomerLedger(params?: {
-    accountId?: number | string;
-    startDate?: string;
-    endDate?: string;
-    q?: string;
-  }) {
+  async getCustomerLedger(
+    params?: {
+      accountId?: number | string;
+      startDate?: string;
+      endDate?: string;
+      q?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) {
     const query = new URLSearchParams();
     if (params?.accountId) query.append('accountId', String(params.accountId));
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/customer?${query.toString()}`);
+    const res = await authFetch(`/api/accounting/ledgers/customer?${query.toString()}`, {
+      signal: options?.signal,
+    });
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to load customer ledger.');
@@ -6225,19 +5871,24 @@ export const api = {
     return data;
   },
 
-  async getSupplierLedger(params?: {
-    accountId?: number | string;
-    startDate?: string;
-    endDate?: string;
-    q?: string;
-  }) {
+  async getSupplierLedger(
+    params?: {
+      accountId?: number | string;
+      startDate?: string;
+      endDate?: string;
+      q?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) {
     const query = new URLSearchParams();
     if (params?.accountId) query.append('accountId', String(params.accountId));
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/supplier?${query.toString()}`);
+    const res = await authFetch(`/api/accounting/ledgers/supplier?${query.toString()}`, {
+      signal: options?.signal,
+    });
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to load supplier ledger.');
@@ -6245,19 +5896,24 @@ export const api = {
     return data;
   },
 
-  async getGeneralLedger(params?: {
-    accountId?: number | string;
-    startDate?: string;
-    endDate?: string;
-    q?: string;
-  }) {
+  async getGeneralLedger(
+    params?: {
+      accountId?: number | string;
+      startDate?: string;
+      endDate?: string;
+      q?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) {
     const query = new URLSearchParams();
     if (params?.accountId) query.append('accountId', String(params.accountId));
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/general?${query.toString()}`);
+    const res = await authFetch(`/api/accounting/ledgers/general?${query.toString()}`, {
+      signal: options?.signal,
+    });
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to load general ledger.');
@@ -6265,19 +5921,24 @@ export const api = {
     return data;
   },
 
-  async getCashBook(params?: {
-    accountId?: number | string;
-    startDate?: string;
-    endDate?: string;
-    q?: string;
-  }) {
+  async getCashBook(
+    params?: {
+      accountId?: number | string;
+      startDate?: string;
+      endDate?: string;
+      q?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) {
     const query = new URLSearchParams();
     if (params?.accountId) query.append('accountId', String(params.accountId));
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/cash-book?${query.toString()}`);
+    const res = await authFetch(`/api/accounting/ledgers/cash-book?${query.toString()}`, {
+      signal: options?.signal,
+    });
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to load cash book ledger.');
@@ -6285,19 +5946,24 @@ export const api = {
     return data;
   },
 
-  async getBankBook(params?: {
-    accountId?: number | string;
-    startDate?: string;
-    endDate?: string;
-    q?: string;
-  }) {
+  async getBankBook(
+    params?: {
+      accountId?: number | string;
+      startDate?: string;
+      endDate?: string;
+      q?: string;
+    },
+    options?: { signal?: AbortSignal }
+  ) {
     const query = new URLSearchParams();
     if (params?.accountId) query.append('accountId', String(params.accountId));
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/bank-book?${query.toString()}`);
+    const res = await authFetch(`/api/accounting/ledgers/bank-book?${query.toString()}`, {
+      signal: options?.signal,
+    });
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to load bank book ledger.');
@@ -6511,12 +6177,16 @@ export const api = {
     const query = new URLSearchParams();
     if (params?.status) query.append('status', params.status);
     if (params?.q) query.append('q', params.q);
-    const res = await authFetch(`/api/staff/salesmen?${query.toString()}`);
-    const data = await parseJsonSafe(res);
-    if (!res.ok || !data.success) {
-      throw new Error(data.error || 'Failed to load salesmen.');
-    }
-    return data;
+    const qs = query.toString();
+    const fetchList = async () => {
+      const res = await authFetch(`/api/staff/salesmen?${qs}`);
+      const data = await parseJsonSafe(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to load salesmen.');
+      }
+      return data;
+    };
+    return !params?.q ? cachedRead(`salesmen:${qs}`, 20000, fetchList) : fetchList();
   },
 
   async createSalesman(payload: any) {
@@ -6605,12 +6275,16 @@ export const api = {
     const query = new URLSearchParams();
     if (params?.status) query.append('status', params.status);
     if (params?.q) query.append('q', params.q);
-    const res = await authFetch(`/api/staff/deliverymen?${query.toString()}`);
-    const data = await res.json();
-    if (!res.ok || !data.success) {
-      throw new Error(data.error || 'Failed to load deliverymen');
-    }
-    return data;
+    const qs = query.toString();
+    const fetchList = async () => {
+      const res = await authFetch(`/api/staff/deliverymen?${qs}`);
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to load deliverymen');
+      }
+      return data;
+    };
+    return !params?.q ? cachedRead(`deliverymen:${qs}`, 20000, fetchList) : fetchList();
   },
 
   async createDeliveryman(payload: any) {
