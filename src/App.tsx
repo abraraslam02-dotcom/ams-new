@@ -5,6 +5,7 @@ import { DashboardView } from './components/views/DashboardView';
 import { QuickAccessView } from './components/views/QuickAccessView';
 import { ItemsMasterView } from './components/items/ItemsMasterView';
 import { VariantManagementView } from './components/items/VariantManagementView';
+import { ItemBarcodeGeneratorView } from './components/items/ItemBarcodeGeneratorView';
 import { AccountsMasterView } from './components/accounts/AccountsMasterView';
 import { LocalUdharRegisterView } from './components/accounts/LocalUdharRegisterView';
 import { PurchasesWorkspaceView } from './components/purchases/PurchasesWorkspaceView';
@@ -223,6 +224,7 @@ function AppContent() {
         tab === 'items' ||
         tab === 'items-master' ||
         tab === 'item-variants' ||
+        tab === 'item-barcode-generator' ||
         tab === 'item-categories' ||
         tab === 'item-groups' ||
         tab === 'item-search' ||
@@ -294,7 +296,7 @@ function AppContent() {
         return hasPermission('reports') || hasPermission('sales');
       }
       if (tab === 'backup-restore') {
-        return hasPermission('backup');
+        return isSuperAdmin || hasPermission('backup') || hasPermission('settings');
       }
       if (tab === 'system-settings' || tab === 'company-settings' || tab === 'printer-setup') {
         return hasPermission('settings');
@@ -588,6 +590,8 @@ function AppContent() {
         return { title: 'Item Master — Medicine Catalog & Valuation', crumbs: ['Item Management', 'Item Master'] };
       case 'item-variants':
         return { title: 'Item Variant Management — Parent-Child Catalog, Barcodes & Pictures', crumbs: ['Item Management', 'Variant Management'] };
+      case 'item-barcode-generator':
+        return { title: 'Item Barcode Generator — Auto Generation, Batch Labelling & Thermal Printing', crumbs: ['Item Management', 'Barcode Generator'] };
       case 'item-categories':
         return { title: 'Item Categories — Therapeutic & Product Classification', crumbs: ['Item Management', 'Item Categories'] };
       case 'item-groups':
@@ -1086,6 +1090,7 @@ function AppContent() {
             onRefresh={fetchSystemData}
             onNavigateToUsers={() => handleSelectTab('users')}
             onNavigateToMoreOptions={() => handleSelectTab('more-options')}
+            onNavigateToBackupRestore={() => handleSelectTab('backup-restore')}
             onNavigateToOperatingMode={() => handleSelectTab('system-admin')}
             onNavigateToAudit={() => handleSelectTab('audit-logs')}
             onNavigateToClearDemoData={() => handleSelectTab('database')}
@@ -1540,6 +1545,13 @@ function AppContent() {
                     setVariantManagerItemId(it.id);
                     handleSelectTab('item-variants');
                   }}
+                  onNavigateToBarcodeGenerator={() => handleSelectTab('item-barcode-generator')}
+                />
+              )}
+
+              {activeTab === 'item-barcode-generator' && (
+                <ItemBarcodeGeneratorView
+                  onNavigateToItemsMaster={() => handleSelectTab('items-master')}
                 />
               )}
 
@@ -1557,6 +1569,7 @@ function AppContent() {
                     setVariantManagerItemId(it.id);
                     handleSelectTab('item-variants');
                   }}
+                  onNavigateToBarcodeGenerator={() => handleSelectTab('item-barcode-generator')}
                 />
               )}
 

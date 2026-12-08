@@ -17,6 +17,7 @@ export interface SalesDsrReportModalProps {
   customerName: string;
   customerPhone?: string;
   customerAddress?: string;
+  remarks?: string;
   isSavedInvoice?: boolean;
   rows: DatasheetRow[];
   catalogItems?: FastSearchItem[];
@@ -95,6 +96,7 @@ export const SalesDsrReportModal: React.FC<SalesDsrReportModalProps> = ({
   customerName,
   customerPhone,
   customerAddress,
+  remarks,
   rows,
   catalogItems = [],
 }) => {
@@ -572,6 +574,13 @@ export const SalesDsrReportModal: React.FC<SalesDsrReportModalProps> = ({
                     </div>
                   </div>
 
+                  {remarks && (
+                    <div className="mb-2.5 px-3 py-1.5 rounded bg-slate-50 border border-slate-300 text-xs text-slate-800">
+                      <span className="font-bold uppercase tracking-wider text-slate-600">Remarks: </span>
+                      <span>{remarks}</span>
+                    </div>
+                  )}
+
                   {/* Company-wise Grouped Items Table (exact A4 Sales Bill typography, compact rows) */}
                   <table className="dsr-a4-table w-full border-collapse border border-slate-300 mb-2.5 tabular-nums">
                     <thead>
@@ -772,6 +781,13 @@ export const SalesDsrReportModal: React.FC<SalesDsrReportModalProps> = ({
                     </tbody>
                   </table>
 
+                  {remarks && (
+                    <div className="border border-black border-t-0 px-1 py-0.5 text-black text-[10px] font-semibold break-words">
+                      <span className="font-black">Remarks: </span>
+                      {remarks}
+                    </div>
+                  )}
+
                   {/* Compact Boxed items table: # | Item Name | Qty | LQ | Bon (company-wise A-Z, exact 80mm Sales Bill typography) */}
                   <table className="w-full border-collapse border border-black border-t-0 text-black text-[10px]">
                     <thead>
@@ -800,7 +816,7 @@ export const SalesDsrReportModal: React.FC<SalesDsrReportModalProps> = ({
                             <td
                               colSpan={5}
                               title={group.companyName}
-                              className="border border-black px-1 py-0 bg-slate-100 font-normal uppercase text-[11px] leading-snug break-words"
+                              className="border border-black px-1 py-0 bg-slate-100 font-normal uppercase text-[9px] leading-tight break-words"
                             >
                               {formatThermalCompanyName(group.companyName)}
                             </td>

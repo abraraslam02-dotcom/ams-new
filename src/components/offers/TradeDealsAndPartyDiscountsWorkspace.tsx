@@ -40,21 +40,44 @@ export type OfferWorkspaceSubTab =
   | 'offer-reports';
 
 interface SlabDefinition {
-  min_qty: number;
-  max_qty: number;
-  discount_percent: number;
-  bonus_qty: number;
-  fixed_discount: number;
+  min_qty: string;
+  max_qty: string;
+  discount_percent: string;
+  bonus_qty: string;
+  fixed_discount: string;
+  bonus_item_id: number;
 }
 
 interface DealGiftItemRow {
   gift_item_id: number;
   gift_item_code: string;
   gift_item_name: string;
-  gift_quantity: number;
-  gift_unit_cost: number;
+  gift_quantity: string;
+  gift_unit_cost: string;
   condition_text: string;
 }
+
+const toNumOrZero = (v: unknown): number => {
+  const n = Number(String(v ?? '').trim());
+  return Number.isFinite(n) ? n : 0;
+};
+
+const toBlankStr = (v: unknown, hideZero: boolean = true): string => {
+  if (v === null || v === undefined || v === '') return '';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '';
+  if (hideZero && n === 0) return '';
+  return String(n);
+};
+
+const createBlankSlabRow = (): SlabDefinition => ({
+  min_qty: '',
+  max_qty: '',
+  discount_percent: '',
+  bonus_qty: '',
+  fixed_discount: '',
+  bonus_item_id: 0,
+});
 
 const OFFER_REPORTS_LIST = [
   { key: 'active-offers', label: '1. Active Offers Report' },
@@ -97,22 +120,27 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       | 'percentage_discount'
       | 'bonus_quantity'
       | 'fixed_discount'
-      | 'slab_offer'
-      | 'gift_offer',
-    scope_type: 'selected_items' as 'all_items' | 'selected_items' | 'company',
+      | 'slab_based'
+      | 'free_item'
+      | 'combined',
+    scope_type: 'selected_items' as 'all_items' | 'selected_items' | 'category' | 'company',
     scheme_scope: 'purchase_and_sales' as 'sales' | 'purchase' | 'purchase_and_sales',
     supplier_account_id: 0,
     company_name: '',
+    category_name: '',
     item_id: 0,
     variant_id: 0,
     town_name: '',
     party_account_id: 0,
     salesman_id: 0,
-    min_quantity: 10,
-    max_quantity: 0,
-    discount_percent: 5,
-    fixed_discount_amount: 0,
-    bonus_quantity: 1,
+    min_quantity: '',
+    max_quantity: '',
+    discount_percent: '',
+    fixed_discount_amount: '',
+    fixed_discount_mode: 'per_transaction' as 'per_transaction' | 'per_item',
+    bonus_quantity: '',
+    bonus_item_id: 0,
+    allow_combined_rewards: false,
     deal_conditions: '',
     start_date: getPakistanDateISO(),
     end_date: '2027-12-31',
@@ -120,11 +148,48 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
     remarks: '',
   });
   const [dealGiftItems, setDealGiftItems] = useState<DealGiftItemRow[]>([]);
-  const [slabs, setSlabs] = useState<SlabDefinition[]>([
-    { min_qty: 10, max_qty: 19, discount_percent: 3, bonus_qty: 1, fixed_discount: 0 },
-    { min_qty: 20, max_qty: 49, discount_percent: 5, bonus_qty: 3, fixed_discount: 0 },
-    { min_qty: 50, max_qty: 9999, discount_percent: 8, bonus_qty: 10, fixed_discount: 0 },
-  ]);
+  const [slabs, setSlabs] = useState<SlabDefinition[]>([createBlankSlabRow()]);
+
+  const categoriesList = useMemo(() => {
+    const s = new Set<string>();
+    itemsList.forEach((it) => {
+      if (it.category && String(it.category).trim()) s.add(String(it.category).trim());
+    });
+    return Array.from(s).sort();
+  }, [itemsList]);
+
+  const resetOfferForm = useCallback(() => {
+    setEditingOfferId(null);
+    setOfferForm({
+      offer_name: '',
+      offer_type: 'percentage_discount',
+      scope_type: 'selected_items',
+      scheme_scope: 'purchase_and_sales',
+      supplier_account_id: 0,
+      company_name: '',
+      category_name: '',
+      item_id: 0,
+      variant_id: 0,
+      town_name: '',
+      party_account_id: 0,
+      salesman_id: 0,
+      min_quantity: '',
+      max_quantity: '',
+      discount_percent: '',
+      fixed_discount_amount: '',
+      fixed_discount_mode: 'per_transaction',
+      bonus_quantity: '',
+      bonus_item_id: 0,
+      allow_combined_rewards: false,
+      deal_conditions: '',
+      start_date: getPakistanDateISO(),
+      end_date: '2027-12-31',
+      status: 'Active',
+      remarks: '',
+    });
+    setSlabs([createBlankSlabRow()]);
+    setDealGiftItems([]);
+  }, []);
 
   // Gift Items & Gift Ledger state (Feature 1)
   const [giftRecords, setGiftRecords] = useState<Array<Record<string, any>>>([]);
@@ -152,7 +217,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
     offer_id: 0,
     deal_details: '',
     main_item_id: 0,
-    main_purchased_qty: 10,
+    main_purchased_qty: '',
     batch_number: '',
     expiry_date: '2028-12-31',
     remarks: '',
@@ -160,16 +225,16 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
   const [giftEntryRows, setGiftEntryRows] = useState<
     Array<{
       gift_item_id: number;
-      gift_quantity: number;
-      gift_unit_cost: number;
+      gift_quantity: string;
+      gift_unit_cost: string;
       batch_number: string;
       expiry_date: string;
     }>
   >([
     {
       gift_item_id: 0,
-      gift_quantity: 1,
-      gift_unit_cost: 0,
+      gift_quantity: '',
+      gift_unit_cost: '',
       batch_number: '',
       expiry_date: '2028-12-31',
     },
@@ -185,8 +250,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
     item_id: 0,
     variant_id: 0,
     company_name: '',
-    discount_percent: 2,
-    fixed_discount_amount: 0,
+    discount_percent: '',
+    fixed_discount_amount: '',
     start_date: getPakistanDateISO(),
     end_date: '2027-12-31',
     status: 'Active',
@@ -408,14 +473,20 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
   const handleSaveOffer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!offerForm.offer_name.trim()) {
-      setBanner({ type: 'error', message: 'Offer Name is required.' });
+      setBanner({ type: 'error', message: 'Deal / Offer Name is required.' });
       return;
     }
+    if (offerForm.start_date && offerForm.end_date && offerForm.end_date < offerForm.start_date) {
+      setBanner({ type: 'error', message: 'Expiry / End Date cannot be before Start Date.' });
+      return;
+    }
+
     const chosenItem = itemsList.find((i) => Number(i.id) === Number(offerForm.item_id));
     const chosenVariant =
       Array.isArray(chosenItem?.variants) && offerForm.variant_id
         ? chosenItem.variants.find((v: any) => Number(v.id) === Number(offerForm.variant_id))
         : null;
+    const chosenBonusItem = itemsList.find((i) => Number(i.id) === Number(offerForm.bonus_item_id));
     const chosenParty = partiesList.find((p) => Number(p.id) === Number(offerForm.party_account_id));
     const chosenSupplier = suppliersList.find(
       (s) => Number(s.id) === Number(offerForm.supplier_account_id)
@@ -423,7 +494,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
     const chosenSalesman = salesmenList.find((s) => Number(s.id) === Number(offerForm.salesman_id));
 
     const validGiftItems = dealGiftItems
-      .filter((g) => Number(g.gift_item_id) > 0 && Number(g.gift_quantity) > 0)
+      .filter((g) => Number(g.gift_item_id) > 0 && toNumOrZero(g.gift_quantity) > 0)
       .map((g) => {
         const giftObj = itemsList.find((it) => Number(it.id) === Number(g.gift_item_id));
         return {
@@ -431,14 +502,41 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
           gift_item_code: giftObj?.item_code || g.gift_item_code || '',
           gift_item_name: giftObj?.item_name || g.gift_item_name || '',
           gift_packing: giftObj?.packing_description || giftObj?.pack_size || '1x1',
-          gift_quantity: Number(g.gift_quantity || 1),
-          gift_unit_cost: Number(g.gift_unit_cost || 0),
+          gift_quantity: toNumOrZero(g.gift_quantity),
+          gift_unit_cost: toNumOrZero(g.gift_unit_cost),
           condition_text: g.condition_text || offerForm.deal_conditions || '',
         };
       });
 
+    const normalizedSlabs =
+      offerForm.offer_type === 'slab_based'
+        ? slabs
+            .filter(
+              (s) =>
+                toNumOrZero(s.min_qty) > 0 ||
+                toNumOrZero(s.bonus_qty) > 0 ||
+                toNumOrZero(s.discount_percent) > 0 ||
+                toNumOrZero(s.fixed_discount) > 0
+            )
+            .map((s) => {
+              const bItem = itemsList.find((it) => Number(it.id) === Number(s.bonus_item_id));
+              return {
+                min_qty: toNumOrZero(s.min_qty),
+                max_qty: toNumOrZero(s.max_qty) > 0 ? toNumOrZero(s.max_qty) : null,
+                discount_percent: toNumOrZero(s.discount_percent),
+                bonus_quantity: toNumOrZero(s.bonus_qty),
+                fixed_discount_amount: toNumOrZero(s.fixed_discount),
+                fixed_discount_mode: offerForm.fixed_discount_mode,
+                bonus_item_id: s.bonus_item_id ? Number(s.bonus_item_id) : null,
+                bonus_item_code: bItem?.item_code || '',
+                bonus_item_name: bItem?.item_name || '',
+              };
+            })
+        : [];
+
     const payload = {
       ...offerForm,
+      scope_type: offerForm.scope_type === 'selected_items' ? 'item' : offerForm.scope_type,
       item_id: offerForm.scope_type === 'selected_items' && offerForm.item_id ? Number(offerForm.item_id) : null,
       item_code: chosenItem?.item_code || '',
       item_name: chosenItem?.item_name || '',
@@ -448,6 +546,10 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
           : null,
       variant_code: chosenVariant?.variant_code || '',
       variant_name: chosenVariant?.variant_name || '',
+      category_name:
+        offerForm.scope_type === 'category'
+          ? offerForm.category_name
+          : chosenItem?.category || '',
       company_name:
         offerForm.scope_type === 'company'
           ? offerForm.company_name
@@ -458,7 +560,19 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       party_name: chosenParty?.account_name || '',
       salesman_id: offerForm.salesman_id ? Number(offerForm.salesman_id) : null,
       salesman_name: chosenSalesman?.name || '',
-      slabs_json: offerForm.offer_type === 'slab_offer' ? JSON.stringify(slabs) : '[]',
+      min_quantity: toNumOrZero(offerForm.min_quantity) || 1,
+      max_quantity: toNumOrZero(offerForm.max_quantity) > 0 ? toNumOrZero(offerForm.max_quantity) : null,
+      discount_percent: toNumOrZero(offerForm.discount_percent),
+      fixed_discount_amount: toNumOrZero(offerForm.fixed_discount_amount),
+      fixed_discount_mode: offerForm.fixed_discount_mode,
+      bonus_quantity: toNumOrZero(offerForm.bonus_quantity),
+      bonus_item_id: offerForm.bonus_item_id ? Number(offerForm.bonus_item_id) : null,
+      bonus_item_code: chosenBonusItem?.item_code || '',
+      bonus_item_name: chosenBonusItem?.item_name || '',
+      allow_combined_rewards:
+        offerForm.allow_combined_rewards || offerForm.offer_type === 'combined',
+      slabs: normalizedSlabs,
+      slabs_json: JSON.stringify(normalizedSlabs),
       gift_items: validGiftItems,
       gift_items_json: JSON.stringify(validGiftItems),
     };
@@ -474,20 +588,38 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       setBanner({
         type: 'success',
         message: editingOfferId
-          ? 'Trade Deal / Offer updated.'
+          ? 'Trade Deal / Offer updated cleanly.'
           : 'New Trade Deal / Offer saved.',
       });
-      setEditingOfferId(null);
-      setOfferForm((prev) => ({
-        ...prev,
-        offer_name: '',
-        deal_conditions: '',
-        remarks: '',
-      }));
-      setDealGiftItems([]);
+      resetOfferForm();
       await loadOffersAndDiscounts();
     } catch (err: unknown) {
       setBanner({ type: 'error', message: err instanceof Error ? err.message : 'Error saving offer' });
+    }
+  };
+
+  const handleToggleOfferStatus = async (offer: Record<string, any>) => {
+    const nextStatus = String(offer.status || '').toLowerCase() === 'active' ? 'Inactive' : 'Active';
+    try {
+      const res = await fetch(`/api/enhancements/offers/${offer.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update status');
+      window.dispatchEvent(
+        new CustomEvent('ams-local-data-mutated', {
+          detail: { url: `/api/enhancements/offers/${offer.id}/status`, method: 'PATCH', at: Date.now() },
+        }),
+      );
+      setBanner({
+        type: 'success',
+        message: `Deal "${offer.offer_name}" is now ${nextStatus}.`,
+      });
+      await loadOffersAndDiscounts();
+    } catch (err: unknown) {
+      setBanner({ type: 'error', message: err instanceof Error ? err.message : 'Status update failed' });
     }
   };
 
@@ -511,7 +643,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
   const handleSaveGiftItemRecord = async (e: React.FormEvent) => {
     e.preventDefault();
     const validRows = giftEntryRows.filter(
-      (r) => Number(r.gift_item_id) > 0 && Number(r.gift_quantity) > 0
+      (r) => Number(r.gift_item_id) > 0 && toNumOrZero(r.gift_quantity) > 0
     );
     if (validRows.length === 0) {
       setBanner({
@@ -531,18 +663,19 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
 
     const preparedGiftItems = validRows.map((r) => {
       const giftObj = itemsList.find((it) => Number(it.id) === Number(r.gift_item_id));
+      const gQty = toNumOrZero(r.gift_quantity);
       return {
         gift_item_id: Number(r.gift_item_id),
         gift_item_code: giftObj?.item_code || '',
         gift_item_name: giftObj?.item_name || '',
         gift_packing: giftObj?.packing_description || giftObj?.pack_size || '1x1',
         units_per_pack: Math.max(1, Number(giftObj?.units_per_pack || 1)),
-        gift_quantity: Number(r.gift_quantity || 1),
+        gift_quantity: gQty,
         received_quantity:
-          giftForm.transaction_type === 'RECEIVED' ? Number(r.gift_quantity || 1) : 0,
+          giftForm.transaction_type === 'RECEIVED' ? gQty : 0,
         issued_quantity:
-          giftForm.transaction_type === 'ISSUED' ? Number(r.gift_quantity || 1) : 0,
-        gift_unit_cost: Number(r.gift_unit_cost || 0),
+          giftForm.transaction_type === 'ISSUED' ? gQty : 0,
+        gift_unit_cost: toNumOrZero(r.gift_unit_cost),
         batch_number: r.batch_number || giftForm.batch_number || '',
         expiry_date: r.expiry_date || giftForm.expiry_date || '2028-12-31',
       };
@@ -574,7 +707,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       main_item_id: giftForm.main_item_id ? Number(giftForm.main_item_id) : null,
       main_item_code: chosenMainItem?.item_code || '',
       main_item_name: chosenMainItem?.item_name || '',
-      main_purchased_qty: Number(giftForm.main_purchased_qty || 0),
+      main_purchased_qty: toNumOrZero(giftForm.main_purchased_qty),
       // Also provide top-level fields when editing a single record
       gift_item_id: firstRow.gift_item_id,
       gift_item_code: firstRow.gift_item_code,
@@ -615,14 +748,15 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
       setGiftForm((prev) => ({
         ...prev,
         purchase_invoice_number: '',
+        main_purchased_qty: '',
         deal_details: '',
         remarks: '',
       }));
       setGiftEntryRows([
         {
           gift_item_id: 0,
-          gift_quantity: 1,
-          gift_unit_cost: 0,
+          gift_quantity: '',
+          gift_unit_cost: '',
           batch_number: '',
           expiry_date: '2028-12-31',
         },
@@ -738,6 +872,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
         partyDiscForm.scope_type === 'company'
           ? partyDiscForm.company_name
           : chosenItem?.company_name || '',
+      discount_percent: toNumOrZero(partyDiscForm.discount_percent),
+      fixed_discount_amount: toNumOrZero(partyDiscForm.fixed_discount_amount),
     };
 
     try {
@@ -764,6 +900,12 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
           : 'Party Special Discount created.',
       });
       setEditingPartyDiscId(null);
+      setPartyDiscForm((p) => ({
+        ...p,
+        discount_percent: '',
+        fixed_discount_amount: '',
+        remarks: '',
+      }));
       await loadOffersAndDiscounts();
     } catch (err: unknown) {
       setBanner({
@@ -1025,14 +1167,14 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   {editingOfferId ? 'Edit Trade Deal / Offer' : 'Create Trade Deal / Offer'}
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  Supports Percentage Discount, Bonus Schemes (Buy 10 Get 1), Fixed Discount & Multi-Slab Offers
+                  Quantity Bonus (10+1), % Discount, Fixed Discount, Free Item B & Multi-Slab Schemes
                 </p>
               </div>
               {editingOfferId && (
                 <button
                   type="button"
-                  onClick={() => setEditingOfferId(null)}
-                  className="text-xs text-slate-500 hover:text-slate-800 font-bold"
+                  onClick={resetOfferForm}
+                  className="text-xs text-slate-500 hover:text-slate-800 font-bold cursor-pointer"
                 >
                   Cancel Edit
                 </button>
@@ -1042,40 +1184,46 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
                 <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                  Offer / Scheme Title *
+                  Deal Name *
                 </label>
                 <input
                   type="text"
                   required
                   value={offerForm.offer_name}
                   onChange={(e) => setOfferForm((p) => ({ ...p, offer_name: e.target.value }))}
-                  placeholder="e.g. Panadol Winter Trade Scheme 10+1 or GSK 5% Trade Deal"
+                  placeholder="e.g. Panadol Winter Scheme 10+1 or Multi-Slab Trade Deal"
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
                 />
               </div>
 
               <div>
                 <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                  Offer Type *
+                  Deal Type *
                 </label>
                 <select
                   value={offerForm.offer_type}
-                  onChange={(e) =>
-                    setOfferForm((p) => ({ ...p, offer_type: e.target.value as any }))
-                  }
+                  onChange={(e) => {
+                    const nextType = e.target.value as any;
+                    setOfferForm((p) => ({
+                      ...p,
+                      offer_type: nextType,
+                      allow_combined_rewards: nextType === 'combined' ? true : p.allow_combined_rewards,
+                    }));
+                  }}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
                 >
-                  <option value="percentage_discount">1. Percentage Discount (%)</option>
-                  <option value="bonus_quantity">2. Bonus Quantity (Buy X Get Y Free)</option>
-                  <option value="gift_offer">3. Free Gift Items Deal (Purchase / Promo Scheme)</option>
-                  <option value="fixed_discount">4. Fixed Amount Discount (Rs.)</option>
-                  <option value="slab_offer">5. Multi-Slab Offer (Quantity Slabs)</option>
+                  <option value="bonus_quantity">1. Quantity Bonus (Buy X Get Y Free)</option>
+                  <option value="percentage_discount">2. Percentage Discount (%)</option>
+                  <option value="fixed_discount">3. Fixed Amount Discount (Rs.)</option>
+                  <option value="slab_based">4. Multi-Slab Offer (Quantity Slabs)</option>
+                  <option value="free_item">5. Free Item Deal (Buy Item A Get Item B Free)</option>
+                  <option value="combined">6. Combined Offer (Qty + Bonus + Disc %)</option>
                 </select>
               </div>
 
               <div>
                 <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                  Scope *
+                  Applicability Scope *
                 </label>
                 <select
                   value={offerForm.scope_type}
@@ -1084,8 +1232,9 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   }
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
                 >
-                  <option value="selected_items">Selected Item</option>
-                  <option value="company">Entire Company / Manufacturer</option>
+                  <option value="selected_items">Specific Item / Variant</option>
+                  <option value="category">Item Category</option>
+                  <option value="company">Company / Manufacturer</option>
                   <option value="all_items">All Items in Store</option>
                 </select>
               </div>
@@ -1184,6 +1333,28 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                 </>
               )}
 
+              {offerForm.scope_type === 'category' && (
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Select Item Category *
+                  </label>
+                  <select
+                    value={offerForm.category_name}
+                    onChange={(e) =>
+                      setOfferForm((p) => ({ ...p, category_name: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  >
+                    <option value="">-- Choose Category --</option>
+                    {categoriesList.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {offerForm.scope_type === 'company' && (
                 <div className="sm:col-span-2">
                   <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
@@ -1206,27 +1377,93 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                 </div>
               )}
 
-              {offerForm.offer_type !== 'slab_offer' ? (
+              {offerForm.offer_type !== 'slab_based' ? (
                 <>
                   <div>
                     <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                      Minimum Qualifying Qty
+                      Purchase / Minimum Quantity *
                     </label>
                     <input
                       type="number"
                       min="1"
+                      step="any"
                       value={offerForm.min_quantity}
                       onChange={(e) =>
-                        setOfferForm((p) => ({ ...p, min_quantity: Number(e.target.value) }))
+                        setOfferForm((p) => ({ ...p, min_quantity: e.target.value }))
                       }
+                      placeholder="Enter Min Qty"
                       className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
                     />
                   </div>
 
-                  {offerForm.offer_type === 'percentage_discount' && (
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                      Maximum Quantity (Optional)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      step="any"
+                      value={offerForm.max_quantity}
+                      onChange={(e) =>
+                        setOfferForm((p) => ({ ...p, max_quantity: e.target.value }))
+                      }
+                      placeholder="No upper limit"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                    />
+                  </div>
+
+                  {(offerForm.offer_type === 'bonus_quantity' ||
+                    offerForm.offer_type === 'free_item' ||
+                    offerForm.offer_type === 'combined') && (
+                    <>
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                          Bonus Quantity *
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={offerForm.bonus_quantity}
+                          onChange={(e) =>
+                            setOfferForm((p) => ({ ...p, bonus_quantity: e.target.value }))
+                          }
+                          placeholder="Enter Bonus Qty"
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-amber-700"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                          Free Item (Default: Same Item)
+                        </label>
+                        <select
+                          value={offerForm.bonus_item_id}
+                          onChange={(e) =>
+                            setOfferForm((p) => ({
+                              ...p,
+                              bonus_item_id: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                        >
+                          <option value={0}>Same Purchased Item (Standard Bonus)</option>
+                          {itemsList.map((it) => (
+                            <option key={it.id} value={it.id}>
+                              {it.item_code} — {it.item_name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  )}
+
+                  {(offerForm.offer_type === 'percentage_discount' ||
+                    offerForm.offer_type === 'combined') && (
                     <div>
                       <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                        Offer Discount %
+                        Discount Percentage (%)
                       </label>
                       <input
                         type="number"
@@ -1237,128 +1474,245 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                         onChange={(e) =>
                           setOfferForm((p) => ({
                             ...p,
-                            discount_percent: Number(e.target.value),
+                            discount_percent: e.target.value,
                           }))
                         }
+                        placeholder="Enter Disc %"
                         className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-emerald-700"
                       />
                     </div>
                   )}
 
-                  {offerForm.offer_type === 'bonus_quantity' && (
-                    <div>
-                      <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                        Free Bonus Qty (Per Min Qty)
-                      </label>
-                      <input
-                        type="number"
-                        min="1"
-                        value={offerForm.bonus_quantity}
-                        onChange={(e) =>
-                          setOfferForm((p) => ({ ...p, bonus_quantity: Number(e.target.value) }))
-                        }
-                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-amber-700"
-                      />
-                    </div>
-                  )}
-
-                  {offerForm.offer_type === 'fixed_discount' && (
-                    <div>
-                      <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                        Fixed Discount Amount (Rs.)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        value={offerForm.fixed_discount_amount}
-                        onChange={(e) =>
-                          setOfferForm((p) => ({
-                            ...p,
-                            fixed_discount_amount: Number(e.target.value),
-                          }))
-                        }
-                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-sky-700"
-                      />
-                    </div>
+                  {(offerForm.offer_type === 'fixed_discount' ||
+                    offerForm.offer_type === 'combined') && (
+                    <>
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                          Discount Amount (Rs.)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={offerForm.fixed_discount_amount}
+                          onChange={(e) =>
+                            setOfferForm((p) => ({
+                              ...p,
+                              fixed_discount_amount: e.target.value,
+                            }))
+                          }
+                          placeholder="Enter Amount"
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-sky-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                          Fixed Discount Mode
+                        </label>
+                        <select
+                          value={offerForm.fixed_discount_mode}
+                          onChange={(e) =>
+                            setOfferForm((p) => ({
+                              ...p,
+                              fixed_discount_mode: e.target.value as 'per_transaction' | 'per_item',
+                            }))
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+                        >
+                          <option value="per_transaction">Fixed Discount Per Line / Transaction</option>
+                          <option value="per_item">Fixed Discount Per Purchased Pack</option>
+                        </select>
+                      </div>
+                    </>
                   )}
                 </>
               ) : (
                 <div className="sm:col-span-2 bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase text-slate-700">
-                      Configurable Quantity Slabs
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSlabs((prev) => [
-                          ...prev,
-                          { min_qty: 100, max_qty: 999, discount_percent: 10, bonus_qty: 0, fixed_discount: 0 },
-                        ])
-                      }
-                      className="text-[11px] font-bold text-emerald-600 hover:underline"
-                    >
-                      + Add Slab
-                    </button>
-                  </div>
-                  {slabs.map((sl, sIdx) => (
-                    <div key={sIdx} className="grid grid-cols-5 gap-1.5 items-center text-[11px]">
-                      <input
-                        type="number"
-                        value={sl.min_qty}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[11px] font-bold uppercase text-slate-700">
+                        Multi-Slab Rules (Highest Qualifying Slab Applies Automatically)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        aria-label="Slab Fixed Discount Mode"
+                        value={offerForm.fixed_discount_mode}
                         onChange={(e) =>
-                          setSlabs((prev) =>
-                            prev.map((x, i) => (i === sIdx ? { ...x, min_qty: Number(e.target.value) } : x))
-                          )
+                          setOfferForm((p) => ({
+                            ...p,
+                            fixed_discount_mode: e.target.value as 'per_transaction' | 'per_item',
+                          }))
                         }
-                        placeholder="Min Qty"
-                        className="px-2 py-1 rounded border border-slate-300 bg-white"
-                      />
-                      <input
-                        type="number"
-                        value={sl.max_qty}
-                        onChange={(e) =>
-                          setSlabs((prev) =>
-                            prev.map((x, i) => (i === sIdx ? { ...x, max_qty: Number(e.target.value) } : x))
-                          )
-                        }
-                        placeholder="Max Qty"
-                        className="px-2 py-1 rounded border border-slate-300 bg-white"
-                      />
-                      <input
-                        type="number"
-                        step="0.1"
-                        value={sl.discount_percent}
-                        onChange={(e) =>
-                          setSlabs((prev) =>
-                            prev.map((x, i) =>
-                              i === sIdx ? { ...x, discount_percent: Number(e.target.value) } : x
-                            )
-                          )
-                        }
-                        placeholder="Disc %"
-                        className="px-2 py-1 rounded border border-slate-300 bg-white"
-                      />
-                      <input
-                        type="number"
-                        value={sl.bonus_qty}
-                        onChange={(e) =>
-                          setSlabs((prev) =>
-                            prev.map((x, i) => (i === sIdx ? { ...x, bonus_qty: Number(e.target.value) } : x))
-                          )
-                        }
-                        placeholder="Bonus"
-                        className="px-2 py-1 rounded border border-slate-300 bg-white"
-                      />
+                        className="px-2 py-1 rounded border border-slate-300 bg-white text-[10.5px] font-semibold"
+                      >
+                        <option value="per_transaction">Fixed Rs: Per Line</option>
+                        <option value="per_item">Fixed Rs: Per Unit</option>
+                      </select>
                       <button
                         type="button"
-                        onClick={() => setSlabs((prev) => prev.filter((_, i) => i !== sIdx))}
-                        className="text-rose-500 font-bold text-center"
+                        onClick={() => setSlabs((prev) => [...prev, createBlankSlabRow()])}
+                        className="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer"
                       >
-                        ✕
+                        + Add Slab
                       </button>
                     </div>
-                  ))}
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="border-b border-slate-300 text-[10px] font-bold uppercase text-slate-600">
+                          <th className="py-1 pr-1">Min Qty *</th>
+                          <th className="py-1 pr-1">Max Qty</th>
+                          <th className="py-1 pr-1">Bonus Qty</th>
+                          <th className="py-1 pr-1">Discount %</th>
+                          <th className="py-1 pr-1">Discount Rs.</th>
+                          <th className="py-1 pr-1">Free Item</th>
+                          <th className="py-1 text-center">Del</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {slabs.map((sl, sIdx) => (
+                          <tr key={sIdx}>
+                            <td className="py-1 pr-1">
+                              <input
+                                type="number"
+                                min="1"
+                                step="any"
+                                aria-label={`Slab ${sIdx + 1} Minimum Quantity`}
+                                value={sl.min_qty}
+                                onChange={(e) =>
+                                  setSlabs((prev) =>
+                                    prev.map((x, i) => (i === sIdx ? { ...x, min_qty: e.target.value } : x))
+                                  )
+                                }
+                                placeholder="Min"
+                                className="w-16 px-1.5 py-1 rounded border border-slate-300 bg-white"
+                              />
+                            </td>
+                            <td className="py-1 pr-1">
+                              <input
+                                type="number"
+                                min="1"
+                                step="any"
+                                aria-label={`Slab ${sIdx + 1} Maximum Quantity`}
+                                value={sl.max_qty}
+                                onChange={(e) =>
+                                  setSlabs((prev) =>
+                                    prev.map((x, i) => (i === sIdx ? { ...x, max_qty: e.target.value } : x))
+                                  )
+                                }
+                                placeholder="Open"
+                                className="w-16 px-1.5 py-1 rounded border border-slate-300 bg-white"
+                              />
+                            </td>
+                            <td className="py-1 pr-1">
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                aria-label={`Slab ${sIdx + 1} Bonus Quantity`}
+                                value={sl.bonus_qty}
+                                onChange={(e) =>
+                                  setSlabs((prev) =>
+                                    prev.map((x, i) => (i === sIdx ? { ...x, bonus_qty: e.target.value } : x))
+                                  )
+                                }
+                                placeholder="Bonus"
+                                className="w-16 px-1.5 py-1 rounded border border-slate-300 bg-white font-semibold text-amber-800"
+                              />
+                            </td>
+                            <td className="py-1 pr-1">
+                              <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                step="0.1"
+                                aria-label={`Slab ${sIdx + 1} Discount Percentage`}
+                                value={sl.discount_percent}
+                                onChange={(e) =>
+                                  setSlabs((prev) =>
+                                    prev.map((x, i) =>
+                                      i === sIdx ? { ...x, discount_percent: e.target.value } : x
+                                    )
+                                  )
+                                }
+                                placeholder="%"
+                                className="w-16 px-1.5 py-1 rounded border border-slate-300 bg-white font-semibold text-emerald-700"
+                              />
+                            </td>
+                            <td className="py-1 pr-1">
+                              <input
+                                type="number"
+                                min="0"
+                                step="any"
+                                aria-label={`Slab ${sIdx + 1} Fixed Discount Amount`}
+                                value={sl.fixed_discount}
+                                onChange={(e) =>
+                                  setSlabs((prev) =>
+                                    prev.map((x, i) =>
+                                      i === sIdx ? { ...x, fixed_discount: e.target.value } : x
+                                    )
+                                  )
+                                }
+                                placeholder="Rs."
+                                className="w-16 px-1.5 py-1 rounded border border-slate-300 bg-white"
+                              />
+                            </td>
+                            <td className="py-1 pr-1">
+                              <select
+                                aria-label={`Slab ${sIdx + 1} Free Item`}
+                                value={sl.bonus_item_id || 0}
+                                onChange={(e) =>
+                                  setSlabs((prev) =>
+                                    prev.map((x, i) =>
+                                      i === sIdx ? { ...x, bonus_item_id: Number(e.target.value) } : x
+                                    )
+                                  )
+                                }
+                                className="w-28 px-1 py-1 rounded border border-slate-300 bg-white text-[10.5px]"
+                              >
+                                <option value={0}>Same Item</option>
+                                {itemsList.map((it) => (
+                                  <option key={it.id} value={it.id}>
+                                    {it.item_name}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="py-1 text-center">
+                              <button
+                                type="button"
+                                disabled={slabs.length <= 1}
+                                onClick={() => setSlabs((prev) => prev.filter((_, i) => i !== sIdx))}
+                                title="Remove Slab Row"
+                                className="text-rose-500 hover:text-rose-700 font-bold disabled:opacity-30 cursor-pointer px-1"
+                              >
+                                ✕
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {(offerForm.offer_type === 'combined' || offerForm.offer_type === 'slab_based') && (
+                <div className="sm:col-span-2 flex items-center gap-2 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  <input
+                    id="allow_combined_rewards_chk"
+                    type="checkbox"
+                    checked={offerForm.allow_combined_rewards || offerForm.offer_type === 'combined'}
+                    onChange={(e) =>
+                      setOfferForm((p) => ({ ...p, allow_combined_rewards: e.target.checked }))
+                    }
+                    className="rounded border-amber-400"
+                  />
+                  <label htmlFor="allow_combined_rewards_chk" className="text-[11px] font-bold text-amber-900">
+                    Allow Combined Rewards (Bonus Qty + Discount % + Fixed Rs. together on matching lines)
+                  </label>
                 </div>
               )}
 
@@ -1376,7 +1730,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
 
               <div>
                 <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                  End Date *
+                  Expiry Date *
                 </label>
                 <input
                   type="date"
@@ -1386,9 +1740,81 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                 />
               </div>
 
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Applicable Customer
+                </label>
+                <select
+                  value={offerForm.party_account_id}
+                  onChange={(e) =>
+                    setOfferForm((p) => ({ ...p, party_account_id: Number(e.target.value) }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                >
+                  <option value={0}>All Customers</option>
+                  {partiesList.map((pt) => (
+                    <option key={pt.id} value={pt.id}>
+                      {pt.account_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Applicable Town
+                </label>
+                <select
+                  value={offerForm.town_name}
+                  onChange={(e) => setOfferForm((p) => ({ ...p, town_name: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                >
+                  <option value="">All Towns</option>
+                  {townsList.map((t) => (
+                    <option key={t.id} value={t.town_name}>
+                      {t.town_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Applicable Salesman
+                </label>
+                <select
+                  value={offerForm.salesman_id}
+                  onChange={(e) =>
+                    setOfferForm((p) => ({ ...p, salesman_id: Number(e.target.value) }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                >
+                  <option value={0}>All Salesmen</option>
+                  {salesmenList.map((sm) => (
+                    <option key={sm.id} value={sm.id}>
+                      {sm.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Status *
+                </label>
+                <select
+                  value={offerForm.status}
+                  onChange={(e) => setOfferForm((p) => ({ ...p, status: e.target.value }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+                >
+                  <option value="Active">Active</option>
+                  <option value="Inactive">Inactive</option>
+                </select>
+              </div>
+
               <div className="sm:col-span-2">
                 <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                  Applicable Purchase / Deal Conditions
+                  Deal Conditions / Notes
                 </label>
                 <input
                   type="text"
@@ -1396,7 +1822,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   onChange={(e) =>
                     setOfferForm((p) => ({ ...p, deal_conditions: e.target.value }))
                   }
-                  placeholder="e.g. Buy 20 Packs of Main Item & Receive Free Gift Item(s)"
+                  placeholder="e.g. Buy 20 Packs of Main Item & Receive Bonus / Free Gift"
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
                 />
               </div>
@@ -1407,10 +1833,10 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   <div>
                     <div className="text-[11px] font-extrabold uppercase text-emerald-900 flex items-center gap-1">
                       <Gift className="w-3.5 h-3.5 text-emerald-600" />
-                      Free Gift Items Attached to This Deal ({dealGiftItems.length})
+                      Additional Free Gift Items Attached ({dealGiftItems.length})
                     </div>
                     <div className="text-[10px] text-emerald-700">
-                      Attach one or multiple gift items from Item Master with gift quantity & optional cost
+                      Attach extra free promotional gift item(s) with quantity & optional cost
                     </div>
                   </div>
                   <button
@@ -1422,8 +1848,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                           gift_item_id: 0,
                           gift_item_code: '',
                           gift_item_name: '',
-                          gift_quantity: 1,
-                          gift_unit_cost: 0,
+                          gift_quantity: '',
+                          gift_unit_cost: '',
                           condition_text: offerForm.deal_conditions || '',
                         },
                       ])
@@ -1434,11 +1860,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   </button>
                 </div>
 
-                {dealGiftItems.length === 0 ? (
-                  <div className="text-[11px] text-slate-500 italic">
-                    No free gift items attached yet. Click &ldquo;+ Add Gift Item&rdquo; to attach one or multiple gift items from Item Master.
-                  </div>
-                ) : (
+                {dealGiftItems.length > 0 && (
                   <div className="space-y-2">
                     {dealGiftItems.map((gi, gIdx) => (
                       <div
@@ -1447,7 +1869,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       >
                         <div className="col-span-6">
                           <label className="block text-[9px] font-bold text-slate-500 uppercase">
-                            Gift Item (From Item Master)
+                            Free Gift Item
                           </label>
                           <select
                             value={gi.gift_item_id}
@@ -1484,16 +1906,18 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                           <input
                             type="number"
                             min="1"
+                            step="any"
                             value={gi.gift_quantity}
                             onChange={(e) =>
                               setDealGiftItems((prev) =>
                                 prev.map((row, idx) =>
                                   idx === gIdx
-                                    ? { ...row, gift_quantity: Math.max(1, Number(e.target.value)) }
+                                    ? { ...row, gift_quantity: e.target.value }
                                     : row
                                 )
                               )
                             }
+                            placeholder="Qty"
                             className="w-full px-2 py-1 rounded border border-slate-300 text-[11px] font-bold text-emerald-700"
                           />
                         </div>
@@ -1510,11 +1934,12 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                               setDealGiftItems((prev) =>
                                 prev.map((row, idx) =>
                                   idx === gIdx
-                                    ? { ...row, gift_unit_cost: Math.max(0, Number(e.target.value)) }
+                                    ? { ...row, gift_unit_cost: e.target.value }
                                     : row
                                 )
                               )
                             }
+                            placeholder="Cost"
                             className="w-full px-2 py-1 rounded border border-slate-300 text-[11px]"
                           />
                         </div>
@@ -1535,38 +1960,6 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   </div>
                 )}
               </div>
-
-              <div>
-                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                  Optional Town Filter
-                </label>
-                <select
-                  value={offerForm.town_name}
-                  onChange={(e) => setOfferForm((p) => ({ ...p, town_name: e.target.value }))}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
-                >
-                  <option value="">All Towns</option>
-                  {townsList.map((t) => (
-                    <option key={t.id} value={t.town_name}>
-                      {t.town_name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                  Status
-                </label>
-                <select
-                  value={offerForm.status}
-                  onChange={(e) => setOfferForm((p) => ({ ...p, status: e.target.value }))}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
-                >
-                  <option value="Active">Active</option>
-                  <option value="Disabled">Disabled</option>
-                </select>
-              </div>
             </div>
 
             <button
@@ -1574,7 +1967,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
               className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              {editingOfferId ? 'Update Trade Offer' : 'Save Trade Deal / Offer'}
+              {editingOfferId ? 'Update Trade Deal / Offer' : 'Save Trade Deal / Offer'}
             </button>
           </form>
 
@@ -1598,10 +1991,10 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500 uppercase">
-                    <th className="py-2.5 px-3">Code / Name</th>
-                    <th className="py-2.5 px-3">Type & Scope</th>
-                    <th className="py-2.5 px-3">Benefit</th>
-                    <th className="py-2.5 px-3">Validity</th>
+                    <th className="py-2.5 px-3">Deal Code / Name</th>
+                    <th className="py-2.5 px-3">Deal Type & Scope</th>
+                    <th className="py-2.5 px-3">Offer Slabs & Benefit</th>
+                    <th className="py-2.5 px-3">Start → Expiry</th>
                     <th className="py-2.5 px-3">Status</th>
                     <th className="py-2.5 px-3 text-right">Actions</th>
                   </tr>
@@ -1614,132 +2007,240 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       </td>
                     </tr>
                   ) : (
-                    offers.map((o) => (
-                      <tr key={o.id} className="hover:bg-slate-50/80">
-                        <td className="py-2.5 px-3">
-                          <div className="font-mono text-[10px] text-slate-400">{o.offer_code}</div>
-                          <div className="font-bold text-slate-900">{o.offer_name}</div>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <div className="font-semibold text-slate-700">{o.offer_type}</div>
-                          <div className="text-[11px] text-slate-500">
-                            {o.scope_type === 'selected_items'
-                              ? `Item: ${o.item_name || o.item_code}${o.variant_name ? ` — ${o.variant_name}` : ''}`
-                              : o.scope_type === 'company'
-                              ? `Company: ${o.company_name}`
-                              : 'All Items'}
-                          </div>
-                          {(o.supplier_name || o.company_name) && (
-                            <div className="text-[10px] text-indigo-600 font-semibold">
-                              Scheme: {o.supplier_name || o.company_name}
+                    offers.map((o) => {
+                      const oSlabs = Array.isArray(o.slabs)
+                        ? o.slabs
+                        : (() => {
+                            try {
+                              return JSON.parse(String(o.slabs_json || '[]'));
+                            } catch {
+                              return [];
+                            }
+                          })();
+                      const oType = String(o.offer_type || '');
+                      return (
+                        <tr key={o.id} className="hover:bg-slate-50/80">
+                          <td className="py-2.5 px-3">
+                            <div className="font-mono text-[10px] text-slate-400">{o.offer_code}</div>
+                            <div className="font-bold text-slate-900">{o.offer_name}</div>
+                            {(o.party_name || o.town_name) && (
+                              <div className="text-[10px] text-sky-700 font-semibold mt-0.5">
+                                {o.party_name ? `Party: ${o.party_name}` : ''}
+                                {o.party_name && o.town_name ? ' · ' : ''}
+                                {o.town_name ? `Town: ${o.town_name}` : ''}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-semibold text-slate-700">{oType}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {o.scope_type === 'item' || o.scope_type === 'selected_items'
+                                ? `Item: ${o.item_name || o.item_code}${o.variant_name ? ` — ${o.variant_name}` : ''}`
+                                : o.scope_type === 'category'
+                                ? `Category: ${o.category_name}`
+                                : o.scope_type === 'company'
+                                ? `Company: ${o.company_name}`
+                                : 'All Items'}
                             </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono font-bold text-emerald-700">
-                          <div>
-                            {o.offer_type === 'percentage_discount' && `Min ${o.min_quantity} → ${o.discount_percent}% Off`}
-                            {o.offer_type === 'bonus_quantity' && `Buy ${o.min_quantity} Get +${o.bonus_quantity} Bonus`}
-                            {o.offer_type === 'gift_offer' && `Min ${o.min_quantity} → Free Gift Scheme`}
-                            {o.offer_type === 'fixed_discount' && `Min ${o.min_quantity} → Rs.${o.fixed_discount_amount} Off`}
-                            {o.offer_type === 'slab_offer' && `Multi-Slab Scheme`}
-                          </div>
-                          {Array.isArray(o.gift_items) && o.gift_items.length > 0 && (
-                            <div className="mt-1 space-y-0.5 font-sans">
-                              {o.gift_items.map((gi: any, gIdx: number) => (
-                                <div
-                                  key={gIdx}
-                                  className="text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 rounded px-1.5 py-0.5 inline-block mr-1"
-                                >
-                                  Gift: {gi.gift_item_code ? `${gi.gift_item_code} - ` : ''}
-                                  {gi.gift_item_name} × {gi.gift_quantity}
-                                </div>
-                              ))}
+                            {(o.supplier_name || o.company_name) && (
+                              <div className="text-[10px] text-indigo-600 font-semibold">
+                                Scheme: {o.supplier_name || o.company_name}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono font-bold text-emerald-700">
+                            <div>
+                              {oType === 'percentage_discount' &&
+                                `Min ${o.min_quantity}${Number(o.max_quantity || 0) > 0 ? `–${o.max_quantity}` : '+'} → ${o.discount_percent}% Off`}
+                              {oType === 'bonus_quantity' &&
+                                `Buy ${o.min_quantity}${Number(o.max_quantity || 0) > 0 ? `–${o.max_quantity}` : '+'} Get +${o.bonus_quantity} ${o.bonus_item_name || 'Free'}`}
+                              {(oType === 'free_item' || oType === 'gift_offer') &&
+                                `Buy ${o.min_quantity}+ Get +${o.bonus_quantity || 1} ${o.bonus_item_name || 'Gift Item'} Free`}
+                              {oType === 'fixed_discount' &&
+                                `Min ${o.min_quantity}+ → Rs.${o.fixed_discount_amount} (${o.fixed_discount_mode === 'per_item' ? 'per unit' : 'per line'}) Off`}
+                              {oType === 'combined' &&
+                                `Min ${o.min_quantity}+ → ${[
+                                  Number(o.bonus_quantity || 0) > 0 ? `+${o.bonus_quantity} Bonus` : '',
+                                  Number(o.discount_percent || 0) > 0 ? `${o.discount_percent}%` : '',
+                                  Number(o.fixed_discount_amount || 0) > 0 ? `Rs.${o.fixed_discount_amount}` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' + ')}`}
+                              {(oType === 'slab_based' || oType === 'slab_offer') &&
+                                (oSlabs.length > 0
+                                  ? oSlabs
+                                      .map((sl: any) => {
+                                        const r = [
+                                          Number(sl.bonus_quantity ?? sl.bonus_qty ?? 0) > 0
+                                            ? `+${sl.bonus_quantity ?? sl.bonus_qty}`
+                                            : '',
+                                          Number(sl.discount_percent || 0) > 0
+                                            ? `${sl.discount_percent}%`
+                                            : '',
+                                          Number(sl.fixed_discount_amount ?? sl.fixed_discount ?? 0) > 0
+                                            ? `Rs.${sl.fixed_discount_amount ?? sl.fixed_discount}`
+                                            : '',
+                                        ]
+                                          .filter(Boolean)
+                                          .join('+');
+                                        return `${sl.min_qty}${sl.max_qty ? `–${sl.max_qty}` : '+'} → ${r || 'Slab'}`;
+                                      })
+                                      .join(' | ')
+                                  : 'Multi-Slab Scheme')}
                             </div>
-                          )}
-                          {o.deal_conditions && (
-                            <div className="text-[10px] font-sans text-slate-500 font-normal mt-0.5">
-                              {o.deal_conditions}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-[11px] text-slate-600">
-                          {formatAppDate(o.start_date)} → {formatAppDate(o.end_date)}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                              o.computed_status === 'Active'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : o.computed_status === 'Upcoming'
-                                ? 'bg-sky-100 text-sky-800'
-                                : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {o.computed_status || o.status}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-right space-x-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingOfferId(o.id);
-                              setOfferForm({
-                                offer_name: o.offer_name || '',
-                                offer_type: o.offer_type || 'percentage_discount',
-                                scope_type: o.scope_type || 'selected_items',
-                                scheme_scope: o.scheme_scope || 'purchase_and_sales',
-                                supplier_account_id: Number(o.supplier_account_id || 0),
-                                company_name: o.company_name || '',
-                                item_id: Number(o.item_id || 0),
-                                variant_id: Number(o.variant_id || 0),
-                                town_name: o.town_name || '',
-                                party_account_id: Number(o.party_account_id || 0),
-                                salesman_id: Number(o.salesman_id || 0),
-                                min_quantity: Number(o.min_quantity || 1),
-                                max_quantity: Number(o.max_quantity || 0),
-                                discount_percent: Number(o.discount_percent || 0),
-                                fixed_discount_amount: Number(o.fixed_discount_amount || 0),
-                                bonus_quantity: Number(o.bonus_quantity || 0),
-                                deal_conditions: o.deal_conditions || '',
-                                start_date: o.start_date || '',
-                                end_date: o.end_date || '',
-                                status: o.status || 'Active',
-                                remarks: o.remarks || '',
-                              });
-                              const parsedGifts = Array.isArray(o.gift_items)
-                                ? o.gift_items
-                                : (() => {
-                                    try {
-                                      return JSON.parse(o.gift_items_json || '[]');
-                                    } catch {
-                                      return [];
-                                    }
-                                  })();
-                              setDealGiftItems(
-                                parsedGifts.map((g: any) => ({
-                                  gift_item_id: Number(g.gift_item_id || 0),
-                                  gift_item_code: g.gift_item_code || '',
-                                  gift_item_name: g.gift_item_name || '',
-                                  gift_quantity: Number(g.gift_quantity || 1),
-                                  gift_unit_cost: Number(g.gift_unit_cost || 0),
-                                  condition_text: g.condition_text || '',
-                                }))
-                              );
-                            }}
-                            className="p-1.5 rounded hover:bg-slate-200 text-slate-600 cursor-pointer"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteOffer(o.id)}
-                            className="p-1.5 rounded hover:bg-rose-100 text-rose-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                            {Array.isArray(o.gift_items) && o.gift_items.length > 0 && (
+                              <div className="mt-1 space-y-0.5 font-sans">
+                                {o.gift_items.map((gi: any, gIdx: number) => (
+                                  <div
+                                    key={gIdx}
+                                    className="text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 rounded px-1.5 py-0.5 inline-block mr-1"
+                                  >
+                                    Gift: {gi.gift_item_code ? `${gi.gift_item_code} - ` : ''}
+                                    {gi.gift_item_name} × {gi.gift_quantity}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {o.deal_conditions && (
+                              <div className="text-[10px] font-sans text-slate-500 font-normal mt-0.5">
+                                {o.deal_conditions}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-[11px] text-slate-600">
+                            {formatAppDate(o.start_date)} → {formatAppDate(o.end_date)}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                o.computed_status === 'Active'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : o.computed_status === 'Upcoming'
+                                  ? 'bg-sky-100 text-sky-800'
+                                  : 'bg-rose-100 text-rose-800'
+                              }`}
+                            >
+                              {o.computed_status || o.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleOfferStatus(o)}
+                              title={
+                                String(o.status || '').toLowerCase() === 'active'
+                                  ? 'Deactivate Deal'
+                                  : 'Activate Deal'
+                              }
+                              className={`px-1.5 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                                String(o.status || '').toLowerCase() === 'active'
+                                  ? 'bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200'
+                                  : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200'
+                              }`}
+                            >
+                              {String(o.status || '').toLowerCase() === 'active' ? 'Deactivate' : 'Activate'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const rawType = String(o.offer_type || 'percentage_discount').toLowerCase();
+                                const mappedType =
+                                  rawType === 'slab_offer' || rawType === 'slab_based'
+                                    ? 'slab_based'
+                                    : rawType === 'gift_offer' || rawType === 'free_item'
+                                      ? 'free_item'
+                                      : (rawType as any);
+                                const rawScope = String(o.scope_type || 'item').toLowerCase();
+                                const mappedScope =
+                                  rawScope === 'item' || rawScope === 'selected_items'
+                                    ? 'selected_items'
+                                    : (rawScope as any);
+                                setEditingOfferId(o.id);
+                                setOfferForm({
+                                  offer_name: o.offer_name || '',
+                                  offer_type: mappedType,
+                                  scope_type: mappedScope,
+                                  scheme_scope: o.scheme_scope || 'purchase_and_sales',
+                                  supplier_account_id: Number(o.supplier_account_id || 0),
+                                  company_name: o.company_name || '',
+                                  category_name: o.category_name || '',
+                                  item_id: Number(o.item_id || 0),
+                                  variant_id: Number(o.variant_id || 0),
+                                  town_name: o.town_name || '',
+                                  party_account_id: Number(o.party_account_id || 0),
+                                  salesman_id: Number(o.salesman_id || 0),
+                                  min_quantity: toBlankStr(o.min_quantity, true),
+                                  max_quantity: toBlankStr(o.max_quantity, true),
+                                  discount_percent: toBlankStr(o.discount_percent, true),
+                                  fixed_discount_amount: toBlankStr(o.fixed_discount_amount, true),
+                                  fixed_discount_mode:
+                                    o.fixed_discount_mode === 'per_item' ? 'per_item' : 'per_transaction',
+                                  bonus_quantity: toBlankStr(o.bonus_quantity, true),
+                                  bonus_item_id: Number(o.bonus_item_id || 0),
+                                  allow_combined_rewards:
+                                    Boolean(Number(o.allow_combined_rewards || 0)) ||
+                                    mappedType === 'combined',
+                                  deal_conditions: o.deal_conditions || '',
+                                  start_date: o.start_date || '',
+                                  end_date: o.end_date || '',
+                                  status:
+                                    String(o.status || '').toLowerCase() === 'active'
+                                      ? 'Active'
+                                      : 'Inactive',
+                                  remarks: o.remarks || '',
+                                });
+                                setSlabs(
+                                  oSlabs.length > 0
+                                    ? oSlabs.map((sl: any) => ({
+                                        min_qty: toBlankStr(sl.min_qty ?? sl.min_quantity, true),
+                                        max_qty: toBlankStr(sl.max_qty ?? sl.max_quantity, true),
+                                        discount_percent: toBlankStr(sl.discount_percent, true),
+                                        bonus_qty: toBlankStr(sl.bonus_quantity ?? sl.bonus_qty, true),
+                                        fixed_discount: toBlankStr(
+                                          sl.fixed_discount_amount ?? sl.fixed_discount,
+                                          true
+                                        ),
+                                        bonus_item_id: Number(sl.bonus_item_id || 0),
+                                      }))
+                                    : [createBlankSlabRow()]
+                                );
+                                const parsedGifts = Array.isArray(o.gift_items)
+                                  ? o.gift_items
+                                  : (() => {
+                                      try {
+                                        return JSON.parse(o.gift_items_json || '[]');
+                                      } catch {
+                                        return [];
+                                      }
+                                    })();
+                                setDealGiftItems(
+                                  parsedGifts.map((g: any) => ({
+                                    gift_item_id: Number(g.gift_item_id || 0),
+                                    gift_item_code: g.gift_item_code || '',
+                                    gift_item_name: g.gift_item_name || '',
+                                    gift_quantity: toBlankStr(g.gift_quantity, true),
+                                    gift_unit_cost: toBlankStr(g.gift_unit_cost, true),
+                                    condition_text: g.condition_text || '',
+                                  }))
+                                );
+                              }}
+                              title="Edit Deal"
+                              className="p-1.5 rounded hover:bg-slate-200 text-slate-600 cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteOffer(o.id)}
+                              title="Delete Deal"
+                              className="p-1.5 rounded hover:bg-rose-100 text-rose-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1827,8 +2328,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       setGiftEntryRows([
                         {
                           gift_item_id: 0,
-                          gift_quantity: 1,
-                          gift_unit_cost: 0,
+                          gift_quantity: '',
+                          gift_unit_cost: '',
                           batch_number: '',
                           expiry_date: '2028-12-31',
                         },
@@ -1954,7 +2455,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                           Number(chosen?.supplier_account_id || 0) || p.supplier_account_id,
                         main_item_id: Number(chosen?.item_id || 0) || p.main_item_id,
                         main_purchased_qty:
-                          Number(chosen?.min_quantity || 0) || p.main_purchased_qty,
+                          toBlankStr(chosen?.min_quantity, true) || p.main_purchased_qty,
                         deal_details: chosen
                           ? `${chosen.offer_name}${chosen.deal_conditions ? ` — ${chosen.deal_conditions}` : ''}`
                           : p.deal_details,
@@ -1963,8 +2464,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                         setGiftEntryRows(
                           chosen.gift_items.map((g: any) => ({
                             gift_item_id: Number(g.gift_item_id || 0),
-                            gift_quantity: Number(g.gift_quantity || 1),
-                            gift_unit_cost: Number(g.gift_unit_cost || 0),
+                            gift_quantity: toBlankStr(g.gift_quantity, true),
+                            gift_unit_cost: toBlankStr(g.gift_unit_cost, true),
                             batch_number: '',
                             expiry_date: '2028-12-31',
                           }))
@@ -2015,13 +2516,15 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   <input
                     type="number"
                     min="0"
+                    step="any"
                     value={giftForm.main_purchased_qty}
                     onChange={(e) =>
                       setGiftForm((p) => ({
                         ...p,
-                        main_purchased_qty: Number(e.target.value),
+                        main_purchased_qty: e.target.value,
                       }))
                     }
+                    placeholder="Enter Purchased Qty"
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
                   />
                 </div>
@@ -2056,8 +2559,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                           ...prev,
                           {
                             gift_item_id: 0,
-                            gift_quantity: 1,
-                            gift_unit_cost: 0,
+                            gift_quantity: '',
+                            gift_unit_cost: '',
                             batch_number: '',
                             expiry_date: '2028-12-31',
                           },
@@ -2106,18 +2609,19 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       <input
                         type="number"
                         min="1"
-                        step="1"
+                        step="any"
                         required
                         value={row.gift_quantity}
                         onChange={(e) =>
                           setGiftEntryRows((prev) =>
                             prev.map((r, i) =>
                               i === idx
-                                ? { ...r, gift_quantity: Math.max(1, Number(e.target.value)) }
+                                ? { ...r, gift_quantity: e.target.value }
                                 : r
                             )
                           )
                         }
+                        placeholder="Qty"
                         className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs font-bold text-emerald-700"
                       />
                     </div>
@@ -2135,11 +2639,12 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                           setGiftEntryRows((prev) =>
                             prev.map((r, i) =>
                               i === idx
-                                ? { ...r, gift_unit_cost: Math.max(0, Number(e.target.value)) }
+                                ? { ...r, gift_unit_cost: e.target.value }
                                 : r
                             )
                           )
                         }
+                        placeholder="Optional Cost"
                         className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs"
                       />
                     </div>
@@ -2175,36 +2680,51 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
             {/* Right Column: Separate Gift Items Ledger + Gift Items Received/Issued Register */}
             <div className="lg:col-span-7 space-y-4">
               {/* Filter & Print Bar */}
-              <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-xs flex flex-wrap items-center justify-between gap-2 print:hidden">
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={giftSearch}
-                    onChange={(e) => setGiftSearch(e.target.value)}
-                    placeholder="Search gift item, invoice #, supplier..."
-                    className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs w-52"
-                  />
-                  <select
-                    value={giftCompanyFilter}
-                    onChange={(e) => setGiftCompanyFilter(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs"
-                  >
-                    <option value="">All Companies</option>
-                    {companiesList.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={giftTypeFilter}
-                    onChange={(e) => setGiftTypeFilter(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold"
-                  >
-                    <option value="ALL">All Transactions</option>
-                    <option value="RECEIVED">Received From Suppliers</option>
-                    <option value="ISSUED">Issued on Promotions</option>
-                  </select>
+              <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-xs flex flex-wrap items-end justify-between gap-2 print:hidden">
+                <div className="flex flex-wrap items-end gap-2">
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                      Search Gift Ledger
+                    </label>
+                    <input
+                      type="text"
+                      value={giftSearch}
+                      onChange={(e) => setGiftSearch(e.target.value)}
+                      placeholder="Search gift item, invoice #, supplier..."
+                      className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs w-52"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                      Filter Company
+                    </label>
+                    <select
+                      value={giftCompanyFilter}
+                      onChange={(e) => setGiftCompanyFilter(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs"
+                    >
+                      <option value="">All Companies</option>
+                      {companiesList.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                      Transaction Filter
+                    </label>
+                    <select
+                      value={giftTypeFilter}
+                      onChange={(e) => setGiftTypeFilter(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold"
+                    >
+                      <option value="ALL">All Transactions</option>
+                      <option value="RECEIVED">Received From Suppliers</option>
+                      <option value="ISSUED">Issued on Promotions</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -2427,7 +2947,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                                         offer_id: Number(rec.offer_id || 0),
                                         deal_details: rec.deal_details || '',
                                         main_item_id: Number(rec.main_item_id || 0),
-                                        main_purchased_qty: Number(rec.main_purchased_qty || 0),
+                                        main_purchased_qty: toBlankStr(rec.main_purchased_qty, true),
                                         batch_number: rec.batch_number || '',
                                         expiry_date: rec.expiry_date || '2028-12-31',
                                         remarks: rec.remarks || '',
@@ -2435,8 +2955,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                                       setGiftEntryRows([
                                         {
                                           gift_item_id: Number(rec.gift_item_id || 0),
-                                          gift_quantity: qty || 1,
-                                          gift_unit_cost: Number(rec.gift_unit_cost || 0),
+                                          gift_quantity: toBlankStr(qty, true),
+                                          gift_unit_cost: toBlankStr(rec.gift_unit_cost, true),
                                           batch_number: rec.batch_number || '',
                                           expiry_date: rec.expiry_date || '2028-12-31',
                                         },
@@ -2609,7 +3129,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                    Special Discount %
+                    Discount Percentage (%)
                   </label>
                   <input
                     type="number"
@@ -2620,10 +3140,59 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                     onChange={(e) =>
                       setPartyDiscForm((p) => ({
                         ...p,
-                        discount_percent: Number(e.target.value),
+                        discount_percent: e.target.value,
                       }))
                     }
+                    placeholder="Enter Disc %"
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-sky-700"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Fixed Discount Amount (Rs.)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={partyDiscForm.fixed_discount_amount}
+                    onChange={(e) =>
+                      setPartyDiscForm((p) => ({
+                        ...p,
+                        fixed_discount_amount: e.target.value,
+                      }))
+                    }
+                    placeholder="Enter Rs. Amount"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-emerald-700"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Start Date
+                  </label>
+                  <input
+                    type="date"
+                    value={partyDiscForm.start_date}
+                    onChange={(e) =>
+                      setPartyDiscForm((p) => ({ ...p, start_date: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                    Expiry Date
+                  </label>
+                  <input
+                    type="date"
+                    value={partyDiscForm.end_date}
+                    onChange={(e) =>
+                      setPartyDiscForm((p) => ({ ...p, end_date: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
                   />
                 </div>
                 <div>
@@ -2643,33 +3212,19 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                    Start Date
-                  </label>
-                  <input
-                    type="date"
-                    value={partyDiscForm.start_date}
-                    onChange={(e) =>
-                      setPartyDiscForm((p) => ({ ...p, start_date: e.target.value }))
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                    End Date
-                  </label>
-                  <input
-                    type="date"
-                    value={partyDiscForm.end_date}
-                    onChange={(e) =>
-                      setPartyDiscForm((p) => ({ ...p, end_date: e.target.value }))
-                    }
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
-                  />
-                </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
+                  Remarks (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={partyDiscForm.remarks}
+                  onChange={(e) =>
+                    setPartyDiscForm((p) => ({ ...p, remarks: e.target.value }))
+                  }
+                  placeholder="Optional notes on special discount"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                />
               </div>
 
               <button
@@ -2696,7 +3251,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       <th className="py-2.5 px-3">Party Name</th>
                       <th className="py-2.5 px-3">Scope</th>
                       <th className="py-2.5 px-3">Target Item / Company</th>
-                      <th className="py-2.5 px-3 text-center">Special Disc %</th>
+                      <th className="py-2.5 px-3 text-center">Special Reward</th>
                       <th className="py-2.5 px-3">Validity</th>
                       <th className="py-2.5 px-3">Status</th>
                       <th className="py-2.5 px-3 text-right">Actions</th>
@@ -2724,13 +3279,22 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                               : 'All Store Items'}
                           </td>
                           <td className="py-2.5 px-3 text-center font-mono font-extrabold text-sky-700">
-                            {Number(pd.discount_percent || 0).toFixed(2)}%
+                            {[
+                              Number(pd.discount_percent || 0) > 0
+                                ? `${Number(pd.discount_percent).toFixed(2)}%`
+                                : '',
+                              Number(pd.fixed_discount_amount || 0) > 0
+                                ? `Rs.${Number(pd.fixed_discount_amount).toFixed(2)}`
+                                : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' + ') || '—'}
                           </td>
                           <td className="py-2.5 px-3 text-[11px] text-slate-500">
                             {formatAppDate(pd.start_date, '-')} → {formatAppDate(pd.end_date, '-')}
                           </td>
                           <td className="py-2.5 px-3">
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">
                               {pd.status}
                             </span>
                           </td>
@@ -2745,8 +3309,8 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                                   item_id: Number(pd.item_id || 0),
                                   variant_id: Number(pd.variant_id || 0),
                                   company_name: pd.company_name || '',
-                                  discount_percent: Number(pd.discount_percent || 0),
-                                  fixed_discount_amount: Number(pd.fixed_discount_amount || 0),
+                                  discount_percent: toBlankStr(pd.discount_percent, true),
+                                  fixed_discount_amount: toBlankStr(pd.fixed_discount_amount, true),
                                   start_date: pd.start_date || '',
                                   end_date: pd.end_date || '',
                                   status: pd.status || 'Active',
@@ -2833,26 +3397,36 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={batchSearch}
-                onChange={(e) => setBatchSearch(e.target.value)}
-                placeholder="Search item, batch #, company, invoice #..."
-                className="px-3 py-2 rounded-xl border border-slate-300 text-xs w-64"
-              />
-              <select
-                value={batchStatusFilter}
-                onChange={(e) => setBatchStatusFilter(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
-              >
-                <option value="ALL">All Batch Statuses</option>
-                <option value="Active">Active (Eligible FIFO)</option>
-                <option value="Near Expiry">Near Expiry (≤90 Days)</option>
-                <option value="Expired">Expired (Blocked)</option>
-                <option value="Blocked">Manually Blocked</option>
-                <option value="Exhausted">Exhausted (0 Stock)</option>
-              </select>
+            <div className="flex flex-wrap items-end gap-2">
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                  Search Batches
+                </label>
+                <input
+                  type="text"
+                  value={batchSearch}
+                  onChange={(e) => setBatchSearch(e.target.value)}
+                  placeholder="Search item, batch #, company, invoice #..."
+                  className="px-3 py-2 rounded-xl border border-slate-300 text-xs w-64"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                  Batch Status Filter
+                </label>
+                <select
+                  value={batchStatusFilter}
+                  onChange={(e) => setBatchStatusFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+                >
+                  <option value="ALL">All Batch Statuses</option>
+                  <option value="Active">Active (Eligible FIFO)</option>
+                  <option value="Near Expiry">Near Expiry (≤90 Days)</option>
+                  <option value="Expired">Expired (Blocked)</option>
+                  <option value="Blocked">Manually Blocked</option>
+                  <option value="Exhausted">Exhausted (0 Stock)</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -3134,52 +3708,77 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 pt-2 border-t border-slate-100">
-              <input
-                type="date"
-                value={reportFilters.from_date}
-                onChange={(e) => setReportFilters((p) => ({ ...p, from_date: e.target.value }))}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-              />
-              <input
-                type="date"
-                value={reportFilters.to_date}
-                onChange={(e) => setReportFilters((p) => ({ ...p, to_date: e.target.value }))}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-              />
-              <select
-                value={reportFilters.company_name}
-                onChange={(e) => setReportFilters((p) => ({ ...p, company_name: e.target.value }))}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-              >
-                <option value="">All Companies</option>
-                {companiesList.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={reportFilters.town_name}
-                onChange={(e) => setReportFilters((p) => ({ ...p, town_name: e.target.value }))}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
-              >
-                <option value="">All Towns</option>
-                {townsList.map((t) => (
-                  <option key={t.id} value={t.town_name}>
-                    {t.town_name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={ printMode }
-                onChange={(e) => setPrintMode(e.target.value as any)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold"
-              >
-                <option value="A4">Print Format: US Legal Full Page</option>
-                <option value="THERMAL_80">Print Format: 80mm Thermal</option>
-                <option value="THERMAL_58">Print Format: 58mm Thermal</option>
-              </select>
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 pt-2 border-t border-slate-100 items-end">
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                  From Date
+                </label>
+                <input
+                  type="date"
+                  value={reportFilters.from_date}
+                  onChange={(e) => setReportFilters((p) => ({ ...p, from_date: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                  To Date
+                </label>
+                <input
+                  type="date"
+                  value={reportFilters.to_date}
+                  onChange={(e) => setReportFilters((p) => ({ ...p, to_date: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                  Company
+                </label>
+                <select
+                  value={reportFilters.company_name}
+                  onChange={(e) => setReportFilters((p) => ({ ...p, company_name: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                >
+                  <option value="">All Companies</option>
+                  {companiesList.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                  Town
+                </label>
+                <select
+                  value={reportFilters.town_name}
+                  onChange={(e) => setReportFilters((p) => ({ ...p, town_name: e.target.value }))}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+                >
+                  <option value="">All Towns</option>
+                  {townsList.map((t) => (
+                    <option key={t.id} value={t.town_name}>
+                      {t.town_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                  Print Format
+                </label>
+                <select
+                  value={printMode}
+                  onChange={(e) => setPrintMode(e.target.value as any)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-bold"
+                >
+                  <option value="A4">Print Format: US Legal Full Page</option>
+                  <option value="THERMAL_80">Print Format: 80mm Thermal</option>
+                  <option value="THERMAL_58">Print Format: 58mm Thermal</option>
+                </select>
+              </div>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"

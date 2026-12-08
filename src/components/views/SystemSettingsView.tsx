@@ -16,6 +16,10 @@ import {
   FileWarning,
   Network,
   Trash2,
+  Loader2,
+  Clock,
+  Zap,
+  X,
 } from 'lucide-react';
 import {
   CompanySettings,
@@ -26,6 +30,7 @@ import {
   DEFAULT_FIELD_VISIBILITY,
   parseFieldVisibility,
   OperatingModeStatus,
+  DatabaseBoostResult,
 } from '../../types/system';
 import { api } from '../../services/api';
 import { offlineStorage } from '../../services/offlineStorage';
@@ -96,6 +101,13 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   const [clearingDemoLogs, setClearingDemoLogs] = useState(false);
   const [demoClearResult, setDemoClearResult] = useState<any | null>(null);
   const [demoLogsClearResult, setDemoLogsClearResult] = useState<any | null>(null);
+
+  // Database Boost State
+  const [boostingDb, setBoostingDb] = useState(false);
+  const [boostProgressPct, setBoostProgressPct] = useState(0);
+  const [boostStageLabel, setBoostStageLabel] = useState('');
+  const [boostResult, setBoostResult] = useState<DatabaseBoostResult | null>(null);
+  const [boostError, setBoostError] = useState<string | null>(null);
 
   const loadSettingsIntoForm = useCallback((s: CompanySettings | null) => {
     if (!s) return;
@@ -372,6 +384,51 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
     return `${(kb / 1024).toFixed(2)} MB`;
   };
 
+  const handleBoostDatabase = async () => {
+    if (boostingDb) return;
+    setBoostingDb(true);
+    setBoostError(null);
+    setBoostResult(null);
+    setBoostProgressPct(12);
+    setBoostStageLabel('Verifying SQLite database connection & integrity...');
+
+    const stages: Array<{ pct: number; label: string }> = [
+      { pct: 28, label: 'Tuning SQLite cache, memory-mapped I/O & connection PRAGMAs...' },
+      { pct: 48, label: 'Auditing & creating missing query indexes for invoices, items, ledgers & stock...' },
+      { pct: 66, label: 'Clearing temporary caches & expired session tokens safely...' },
+      { pct: 84, label: 'Executing ANALYZE, PRAGMA optimize & safe WAL checkpoint...' },
+      { pct: 94, label: 'Benchmarking Item Search, Customer Search, Invoices, Ledgers & Stock queries...' },
+    ];
+
+    let stageIdx = 0;
+    const progressTimer = window.setInterval(() => {
+      if (stageIdx < stages.length) {
+        const nextStage = stages[stageIdx];
+        setBoostProgressPct(nextStage.pct);
+        setBoostStageLabel(nextStage.label);
+        stageIdx += 1;
+      }
+    }, 240);
+
+    try {
+      const result = await api.boostDatabase();
+      window.clearInterval(progressTimer);
+      setBoostProgressPct(100);
+      setBoostStageLabel('Optimization completed safely.');
+      setBoostResult(result);
+      setSuccessMsg(result.message);
+      await fetchAdminData();
+    } catch (err: unknown) {
+      window.clearInterval(progressTimer);
+      const message = err instanceof Error ? err.message : String(err);
+      setBoostError(message || 'Database boost failed.');
+      setBoostProgressPct(0);
+      setBoostStageLabel('');
+    } finally {
+      setBoostingDb(false);
+    }
+  };
+
   return (
     <div className="space-y-5 max-w-7xl mx-auto pb-12 text-xs">
       {/* Top Sub-Navigation */}
@@ -417,14 +474,33 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={fetchAdminData}
-          className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Refresh</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleBoostDatabase}
+            disabled={boostingDb}
+            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-500 hover:to-blue-500 text-white font-bold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            title="Optimize SQLite query planner, indexes, connections, and temporary caches safely offline"
+          >
+            {boostingDb ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>BOOSTING DATABASE...</span>
+              </>
+            ) : (
+              <span>🚀 BOOST DATABASE</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={fetchAdminData}
+            className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+        </div>
       </div>
 
       {errorMsg && (
@@ -448,6 +524,250 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           <button onClick={() => setSuccessMsg(null)} className="font-bold cursor-pointer">
             Dismiss
           </button>
+        </div>
+      )}
+
+      {/* Database Boost Progress, Error & Optimization Summary Panel */}
+      {(boostingDb || boostError || boostResult) && (
+        <div className="bg-white rounded-2xl border border-indigo-200 shadow-xs overflow-hidden">
+          <div className="px-4 py-3 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="p-1.5 rounded-lg bg-indigo-600/80">
+                <Zap className="w-4 h-4 text-amber-300" />
+              </div>
+              <div>
+                <h3 className="text-xs sm:text-sm font-bold">
+                  AMS Database Boost &amp; Query Optimization
+                </h3>
+                <p className="text-[11px] text-indigo-200">
+                  Offline SQLite PRAGMA optimize, ANALYZE, index tuning &amp; safe cache cleanup (100% non-destructive)
+                </p>
+              </div>
+            </div>
+            {!boostingDb && (
+              <button
+                type="button"
+                onClick={() => {
+                  setBoostResult(null);
+                  setBoostError(null);
+                }}
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                title="Close optimization report"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="p-4 space-y-4">
+            {boostingDb && (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-bold text-indigo-950">
+                  <span className="flex items-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                    <span>{boostStageLabel || 'Running safe database optimization...'}</span>
+                  </span>
+                  <span className="font-mono text-indigo-700">{boostProgressPct}%</span>
+                </div>
+                <div className="w-full h-2.5 bg-slate-100 rounded-lg overflow-hidden border border-slate-200">
+                  <div
+                    className="h-full bg-gradient-to-r from-indigo-600 to-emerald-500 transition-all duration-200"
+                    style={{ width: `${boostProgressPct}%` }}
+                  />
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Safety guarantee: No business records, invoice numbers, customer/supplier balances, stock, or ledgers will be modified or deleted.
+                </div>
+              </div>
+            )}
+
+            {boostError && !boostingDb && (
+              <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">Database Boost Error</div>
+                    <div className="text-[11px] text-rose-800">{boostError}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleBoostDatabase}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                >
+                  Retry Boost
+                </button>
+              </div>
+            )}
+
+            {boostResult && !boostingDb && (
+              <div className="space-y-4">
+                {/* Completion Banner */}
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>{boostResult.message}</span>
+                  </div>
+                  <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-mono text-[11px] font-bold">
+                    Integrity: {boostResult.integrityCheck.toUpperCase()}
+                  </span>
+                </div>
+
+                {/* Before / After Size, Duration & Index Metrics */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Database Size Before
+                    </div>
+                    <div className="text-base font-extrabold font-mono text-slate-900">
+                      {formatBytes(boostResult.sizeBeforeBytes)}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      DB: {formatBytes(boostResult.mainDbBeforeBytes)} | WAL:{' '}
+                      {formatBytes(boostResult.walBeforeBytes)}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Database Size After
+                    </div>
+                    <div className="text-base font-extrabold font-mono text-emerald-700">
+                      {formatBytes(boostResult.sizeAfterBytes)}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      {boostResult.sizeSavedBytes > 0
+                        ? `Reclaimed ${formatBytes(boostResult.sizeSavedBytes)} (WAL ${boostResult.walCheckpointMode})`
+                        : `DB: ${formatBytes(boostResult.mainDbAfterBytes)} | WAL: ${boostResult.walCheckpointMode}`}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                      <Clock className="w-3 h-3" />
+                      <span>Optimization Duration</span>
+                    </div>
+                    <div className="text-base font-extrabold font-mono text-indigo-700">
+                      {boostResult.durationMs.toFixed(0)} ms
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      {(boostResult.durationMs / 1000).toFixed(2)} sec ({boostResult.tablesAnalyzed} tables)
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Query Indexes &amp; Cleanup
+                    </div>
+                    <div className="text-base font-extrabold font-mono text-slate-900">
+                      {boostResult.indexesTotalAfter} Active
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500">
+                      +{boostResult.indexesCreatedCount} added •{' '}
+                      {boostResult.expiredRecordsCleaned.totalCleaned} expired tokens cleared
+                    </div>
+                  </div>
+                </div>
+
+                {/* Completed Tasks Checklist */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    Completed Optimization Tasks
+                  </div>
+                  <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 overflow-hidden bg-slate-50/40">
+                    {boostResult.tasks.map((task) => (
+                      <div
+                        key={task.id}
+                        className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 bg-white"
+                      >
+                        <div className="flex items-start gap-2">
+                          <CheckCircle2
+                            className={`w-4 h-4 shrink-0 mt-0.5 ${
+                              task.status === 'warning' ? 'text-amber-600' : 'text-emerald-600'
+                            }`}
+                          />
+                          <div>
+                            <div className="font-bold text-slate-800">{task.label}</div>
+                            <div className="text-[11px] text-slate-500">{task.detail}</div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {task.durationMs.toFixed(1)} ms
+                        </span>
+                      </div>
+                    ))}
+                    <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 bg-white">
+                      <div className="flex items-start gap-2">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                        <div>
+                          <div className="font-bold text-slate-800">
+                            Cleared client in-memory API read caches &amp; obsolete runtime caches
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Preserved active auth sessions, saved settings, and offline invoice drafts
+                          </div>
+                        </div>
+                      </div>
+                      <span className="font-mono text-[11px] text-emerald-700 font-bold">Done</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Newly Created Indexes (if any) */}
+                {boostResult.indexesCreated.length > 0 && (
+                  <div className="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-1.5">
+                    <div className="text-[11px] font-bold text-indigo-900">
+                      Newly Created Performance Indexes ({boostResult.indexesCreated.length}):
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                      {boostResult.indexesCreated.map((idxName) => (
+                        <span
+                          key={idxName}
+                          className="px-2 py-0.5 rounded bg-white border border-indigo-200 text-indigo-800"
+                        >
+                          {idxName}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Core Query Performance Verification */}
+                {boostResult.queryBenchmarks.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                      Verified Core Query Speed (Offline SQLite)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                      {boostResult.queryBenchmarks.map((bm) => (
+                        <div
+                          key={bm.name}
+                          className="p-2.5 rounded-xl border border-slate-200 bg-slate-50 space-y-1"
+                          title={bm.planDetail}
+                        >
+                          <div className="font-bold text-slate-800 truncate">{bm.name}</div>
+                          <div className="flex items-center justify-between font-mono text-[11px]">
+                            <span className="text-indigo-700 font-bold">
+                              {bm.durationMs.toFixed(2)} ms
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                bm.planUsesIndex
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {bm.planUsesIndex ? 'Indexed' : 'Verified'}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -971,6 +1291,66 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             onDataChanged={fetchAdminData}
           />
 
+          {/* Quick On-Demand Server Backup Card */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                  <Database className="w-4 h-4 text-emerald-600" />
+                  Quick Server Backup Snapshot
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Creates an instant verified SQLite snapshot in{' '}
+                  <code className="font-mono text-slate-700">{backupDir || 'data/backups'}</code>.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial sm:min-w-[340px] justify-end">
+                <input
+                  type="text"
+                  value={backupNotes}
+                  onChange={(e) => setBackupNotes(e.target.value)}
+                  placeholder="Optional backup note..."
+                  className="flex-1 min-w-[180px] px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                />
+                <button
+                  type="button"
+                  disabled={creatingBackup}
+                  onClick={() => void handleManualBackupNow()}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Download className={`w-3.5 h-3.5 ${creatingBackup ? 'animate-bounce' : ''}`} />
+                  <span>{creatingBackup ? 'Creating...' : 'Backup Now'}</span>
+                </button>
+              </div>
+            </div>
+
+            {verificationResult && (
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="font-bold text-emerald-950 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    <span>
+                      Verified: <span className="font-mono">{verificationResult.filename}</span> —
+                      SQLite Integrity: {verificationResult.integrityCheck} ({verificationResult.tablesCount} tables)
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-emerald-900 font-mono">
+                    Items: {verificationResult.coreCounts.items} • Accounts: {verificationResult.coreCounts.accounts} •
+                    Sales: {verificationResult.coreCounts.sales} • Purchases: {verificationResult.coreCounts.purchases} •
+                    Batches: {verificationResult.coreCounts.inventoryBatches}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setVerificationResult(null)}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-900 font-bold text-[11px] cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+          </div>
+
           {/* Backup History Table */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between">
@@ -1008,79 +1388,100 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    backups.map((b) => (
-                      <tr key={b.id} className="hover:bg-slate-50">
-                        <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
-                          {b.filename}
-                        </td>
-                        <td className="py-2.5 px-2.5">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                              b.backup_type === 'manual'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : b.backup_type === 'pre_restore_safety'
-                                ? 'bg-amber-100 text-amber-900'
-                                : 'bg-blue-100 text-blue-800'
-                            }`}
-                          >
-                            {b.backup_type.replace(/_/g, ' ')}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2.5 font-mono">{formatAppDateTime(b.created_at)}</td>
-                        <td className="py-2.5 px-2.5 text-right font-mono font-semibold">
-                          {formatBytes(b.file_size_bytes)}
-                        </td>
-                        <td className="py-2.5 px-2.5 text-center">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                              b.status === 'completed' && b.file_exists !== false
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {b.file_exists === false ? 'Missing File' : b.integrity_status || 'OK'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2.5">
-                          <div className="font-semibold text-slate-800">{b.created_by}</div>
-                          <div className="text-[10px] text-slate-500">{b.notes || ''}</div>
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={verifyingId === b.id || b.file_exists === false}
-                              onClick={() => handleVerifyBackup(b.id)}
-                              className="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold cursor-pointer disabled:opacity-40"
+                    backups.map((b) => {
+                      const fileAvailable = b.file_exists !== false;
+                      const isWindowsLocal = String(b.file_path || '').includes(':\\');
+                      return (
+                        <tr key={b.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
+                            {b.filename}
+                          </td>
+                          <td className="py-2.5 px-2.5">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                b.backup_type === 'manual'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : b.backup_type === 'pre_restore_safety'
+                                  ? 'bg-amber-100 text-amber-900'
+                                  : 'bg-blue-100 text-blue-800'
+                              }`}
                             >
-                              {verifyingId === b.id ? 'Checking...' : 'Verify'}
-                            </button>
-                            {b.file_exists !== false && (
+                              {b.backup_type.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-2.5 font-mono">{formatAppDateTime(b.created_at)}</td>
+                          <td className="py-2.5 px-2.5 text-right font-mono font-semibold">
+                            {formatBytes(b.file_size_bytes)}
+                          </td>
+                          <td className="py-2.5 px-2.5 text-center">
+                            <span
+                              title={!fileAvailable ? `Stored path: ${b.file_path}` : undefined}
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                b.status === 'completed' && fileAvailable
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : !fileAvailable && isWindowsLocal
+                                  ? 'bg-amber-100 text-amber-900'
+                                  : 'bg-rose-100 text-rose-800'
+                              }`}
+                            >
+                              {!fileAvailable
+                                ? isWindowsLocal
+                                  ? 'On Windows PC'
+                                  : 'Not on Server'
+                                : b.integrity_status || 'OK'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-2.5">
+                            <div className="font-semibold text-slate-800">{b.created_by}</div>
+                            <div className="text-[10px] text-slate-500">{b.notes || ''}</div>
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => api.downloadBackup(b.id, b.filename)}
-                                className="px-2.5 py-1 rounded bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-bold inline-flex items-center gap-1 cursor-pointer"
+                                disabled={verifyingId === b.id || !fileAvailable}
+                                title={
+                                  !fileAvailable
+                                    ? 'This snapshot was saved on Windows D: drive — upload it above via "Restore from .db File" to verify or restore.'
+                                    : 'Verify SQLite integrity'
+                                }
+                                onClick={() => handleVerifyBackup(b.id)}
+                                className="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                               >
-                                <Download className="w-3 h-3" />
-                                Download
+                                {verifyingId === b.id ? 'Checking...' : 'Verify'}
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={b.file_exists === false}
-                              onClick={() => {
-                                setRestoreTarget(b);
-                                setRestoreConfirmText('');
-                              }}
-                              className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              Restore
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))
+                              {fileAvailable && (
+                                <button
+                                  type="button"
+                                  onClick={() => api.downloadBackup(b.id, b.filename)}
+                                  className="px-2.5 py-1 rounded bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  Download
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={!fileAvailable}
+                                title={
+                                  !fileAvailable
+                                    ? 'This snapshot was saved on Windows D: drive — upload it above via "Restore from .db File" to restore.'
+                                    : 'Restore database from this snapshot'
+                                }
+                                onClick={() => {
+                                  setRestoreTarget(b);
+                                  setRestoreConfirmText('');
+                                }}
+                                className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Restore
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

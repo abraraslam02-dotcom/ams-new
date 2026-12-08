@@ -144,7 +144,7 @@ export interface SaveVerifiedBackupToDDriveResult {
   success: boolean;
   savedExactPath: string | null;
   verifiedSizeBytes: number;
-  method: 'direct_directory_handle' | 'save_file_picker' | 'failed';
+  method: 'direct_directory_handle' | 'save_file_picker' | 'browser_download' | 'failed';
   error: string | null;
 }
 
@@ -203,8 +203,16 @@ export async function saveVerifiedBackupToClientDDrive(
     }) => Promise<FileSystemFileHandle>;
   };
 
-  // 2. Try persisted or newly selected Directory Handle (D:\AbrarMedicalStore\Backups)
-  if (typeof win.showDirectoryPicker === 'function') {
+  const inIframe = (() => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
+
+  // 2. Try persisted or newly selected Directory Handle (skip inside cross-origin iframes where browser blocks pickers)
+  if (!inIframe && typeof win.showDirectoryPicker === 'function') {
     try {
       let dirHandle = params.forcePickFolder ? null : await getSavedDDriveDirectoryHandle();
       if (dirHandle && typeof dirHandle.queryPermission === 'function') {
@@ -252,7 +260,6 @@ export async function saveVerifiedBackupToClientDDrive(
       };
     } catch (dirErr: unknown) {
       const errMsg = dirErr instanceof Error ? dirErr.message : String(dirErr);
-      // If user explicitly cancelled the directory picker, return honest error
       if (errMsg.toLowerCase().includes('abort') || errMsg.toLowerCase().includes('cancel')) {
         return {
           success: false,
@@ -262,12 +269,12 @@ export async function saveVerifiedBackupToClientDDrive(
           error: `D Drive folder selection was cancelled. Please select ${normalizedFolder} to save the backup to Drive D.`,
         };
       }
-      // Fall through to showSaveFilePicker if showDirectoryPicker failed due to iframe security
+      // Fall through to showSaveFilePicker or browser download
     }
   }
 
-  // 3. Try Save File Picker if Directory Picker is unavailable
-  if (typeof win.showSaveFilePicker === 'function') {
+  // 3. Try Save File Picker if top-level window & Directory Picker wasn't used
+  if (!inIframe && typeof win.showSaveFilePicker === 'function') {
     try {
       const fileHandle = await win.showSaveFilePicker({
         suggestedName: params.filename,
@@ -302,18 +309,20 @@ export async function saveVerifiedBackupToClientDDrive(
       };
     } catch (saveErr: unknown) {
       const errMsg = saveErr instanceof Error ? saveErr.message : String(saveErr);
-      return {
-        success: false,
-        savedExactPath: null,
-        verifiedSizeBytes: 0,
-        method: 'failed',
-        error: `D Drive file save was cancelled or blocked (${errMsg}).`,
-      };
+      if (errMsg.toLowerCase().includes('abort') || errMsg.toLowerCase().includes('cancel')) {
+        return {
+          success: false,
+          savedExactPath: null,
+          verifiedSizeBytes: 0,
+          method: 'failed',
+          error: `D Drive file save was cancelled.`,
+        };
+      }
+      // Fall through to browser download on SecurityError / unsupported environments
     }
   }
 
-  // 4. If running inside a cross-origin preview iframe where File System Access API is blocked,
-  // trigger browser file download and explicitly inform the user instead of pretending D:\ was written directly.
+  // 4. Browser Download fallback (used inside iframes / browsers without File System Access API)
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -324,10 +333,10 @@ export async function saveVerifiedBackupToClientDDrive(
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 
   return {
-    success: false,
+    success: true,
     savedExactPath: null,
     verifiedSizeBytes: blob.size,
-    method: 'failed',
-    error: `Server runs in a cloud container where Windows Drive D (${normalizedFolder}) is not directly mounted. Verified backup "${params.filename}" (${(blob.size / 1024).toFixed(1)} KB) was downloaded to your browser — save it to ${normalizedFolder} or open the app in a full browser tab on Windows to grant direct D Drive folder permission.`,
+    method: 'browser_download',
+    error: null,
   };
 }

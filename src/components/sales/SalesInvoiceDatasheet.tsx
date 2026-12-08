@@ -177,6 +177,22 @@ export function createEmptyRow(): DatasheetRow {
     item_pprice: null,
     saved_cost_price_per_unit: null,
     saved_fifo_batches_json: null,
+    offer_id: null,
+    offer_name: '',
+    applied_slab_label: '',
+    offer_discount_percent: 0,
+    offer_fixed_discount_amount: 0,
+    offer_discount_amount: 0,
+    party_discount_id: null,
+    party_discount_percent: 0,
+    party_discount_amount: 0,
+    bonus_item_id: null,
+    bonus_item_name: '',
+    is_free_other_item: false,
+    offer_removed: false,
+    manual_override_reason: '',
+    is_bonus_line: false,
+    parent_offer_row_id: '',
   };
 }
 
@@ -316,6 +332,13 @@ function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRo
     discount1Percent: rawD1,
     discount2Percent: rawD2,
   });
+  const offerFixedDisc =
+    row.is_bonus_line || row.offer_removed
+      ? 0
+      : Math.max(0, round2(Number(row.offer_fixed_discount_amount || 0)));
+  const totalDiscAmt =
+    gross > 0 ? round2(Math.min(gross, seq.discount_amount + offerFixedDisc)) : seq.discount_amount;
+  const taxableAmt = round2(gross - totalDiscAmt);
   const resolvedTax = resolveItemTaxConfig({
     tax_type: row.tax_type,
     tax_value: row.tax_value,
@@ -333,7 +356,7 @@ function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRo
         taxValue: resolvedTax.tax_value,
         taxPercent: resolvedTax.tax_percent,
       });
-  const lineTotal = round2(gross + taxAmt - seq.discount_amount);
+  const lineTotal = round2(gross + taxAmt - totalDiscAmt);
 
   return {
     ...row,
@@ -348,9 +371,13 @@ function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRo
     discount_2_percent: seq.discount_2_percent,
     net_rate: seq.net_rate,
     net_loose_rate: seq.net_loose_rate,
-    discount_percent: seq.effective_discount_percent,
-    discount_amount: seq.discount_amount,
-    taxable_amount: seq.taxable_amount,
+    discount_percent:
+      gross > 0 && offerFixedDisc > 0
+        ? round2((totalDiscAmt / gross) * 100)
+        : seq.effective_discount_percent,
+    discount_amount: totalDiscAmt,
+    offer_fixed_discount_amount: offerFixedDisc,
+    taxable_amount: taxableAmt,
     tax_type: resolvedTax.tax_type,
     tax_value: resolvedTax.tax_value,
     tax_percent: resolvedTax.tax_percent,
@@ -720,6 +747,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const editingSaleIdRef = useRef<number | null>(null);
   const isResumingRef = useRef<boolean>(false);
   const submittingRef = useRef<boolean>(false);
+  const barcodeLookupInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     editingSaleIdRef.current = editingSaleId;
@@ -1041,6 +1069,159 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     activeCustomerIdRef.current = customerAccountId;
   }, [customerAccountId]);
 
+  const invoiceDateRef = useRef<string>(invoiceDate);
+  useEffect(() => {
+    invoiceDateRef.current = invoiceDate;
+  }, [invoiceDate]);
+
+  const salesmanIdRef = useRef<number | null>(salesmanId);
+  useEffect(() => {
+    salesmanIdRef.current = salesmanId;
+  }, [salesmanId]);
+
+  const customersRef = useRef<Array<Record<string, any>>>(customers);
+  useEffect(() => {
+    customersRef.current = customers;
+  }, [customers]);
+
+  const catalogItemsRef = useRef<FastSearchItem[]>(catalogItems);
+  useEffect(() => {
+    catalogItemsRef.current = catalogItems;
+  }, [catalogItems]);
+
+  const applyOfferCalculationToRows = useCallback(
+    (
+      prev: DatasheetRow[],
+      rowIndex: number,
+      itemId: number,
+      vKey: number,
+      calc: Record<string, any>
+    ): DatasheetRow[] => {
+      const target = prev[rowIndex];
+      if (
+        !target ||
+        target.item_id !== itemId ||
+        Number(target.variant_id || 0) !== vKey ||
+        target.is_bonus_line ||
+        target.offer_removed
+      ) {
+        return prev;
+      }
+
+      const updated: DatasheetRow = { ...target };
+      const grossAmt = Number(calc.gross_amount || 0);
+      const calcFixed = round2(Math.max(0, Number(calc.offer_fixed_discount || 0)));
+      const calcOfferPct = round2(Math.max(0, Number(calc.offer_discount_percent || 0)));
+      const calcPartyPct = round2(Math.max(0, Number(calc.party_discount_percent || 0)));
+      let pctToApply = 0;
+      if (calcFixed > 0 && calcOfferPct === 0 && calcPartyPct === 0) {
+        pctToApply = 0;
+      } else if (calc.applied_discount_source === 'COMBINED' && calcFixed > 0) {
+        const nonFixedAmt = Math.max(0, Number(calc.total_discount_amount || 0) - calcFixed);
+        pctToApply = grossAmt > 0 ? clampDiscountPercent((nonFixedAmt / grossAmt) * 100) : 0;
+      } else if (calcOfferPct > 0 || calcPartyPct > 0) {
+        pctToApply = clampDiscountPercent(
+          calc.applied_discount_source === 'PARTY_DISCOUNT' ? calcPartyPct : calcOfferPct
+        );
+      } else {
+        pctToApply = clampDiscountPercent(calc.effective_discount_percent || 0);
+      }
+
+      if (!target.isRateManuallyEdited) {
+        if (pctToApply > 0) {
+          updated.discount_1_percent = pctToApply;
+        } else if (target.offer_id || target.party_discount_id) {
+          updated.discount_1_percent = 0;
+        }
+        updated.offer_fixed_discount_amount = calcFixed;
+      }
+
+      const isFreeOther = Boolean(
+        calc.is_free_other_item && calc.bonus_item_id && Number(calc.bonus_quantity || 0) > 0
+      );
+      if (isFreeOther) {
+        updated.bonus_quantity = 0;
+        updated.bonus_item_id = Number(calc.bonus_item_id);
+        updated.bonus_item_name = String(calc.bonus_item_name || '');
+        updated.is_free_other_item = true;
+      } else {
+        updated.bonus_item_id = calc.bonus_item_id ? Number(calc.bonus_item_id) : null;
+        updated.bonus_item_name = String(calc.bonus_item_name || '');
+        updated.is_free_other_item = false;
+        if (Number(calc.bonus_quantity || 0) > 0) {
+          updated.bonus_quantity = round2(Number(calc.bonus_quantity));
+        } else if (target.offer_id) {
+          updated.bonus_quantity = 0;
+        }
+      }
+
+      updated.offer_id = calc.offer_id ? Number(calc.offer_id) : null;
+      updated.offer_name = String(calc.offer_name || '');
+      updated.applied_slab_label = String(calc.applied_slab_label || '');
+      updated.offer_discount_percent = calcOfferPct;
+      updated.offer_discount_amount = round2(Number(calc.offer_discount_amount || 0));
+      updated.party_discount_id = calc.party_discount_id ? Number(calc.party_discount_id) : null;
+      updated.party_discount_percent = calcPartyPct;
+      updated.party_discount_amount = round2(Number(calc.party_discount_amount || 0));
+
+      const nextList = [...prev];
+      nextList[rowIndex] = recalcRow(updated, isCustomerTaxExemptRef.current);
+
+      const childIdx = nextList.findIndex(
+        (r) => Boolean(r.is_bonus_line) && r.parent_offer_row_id === target.row_id
+      );
+
+      if (isFreeOther) {
+        const bItemId = Number(calc.bonus_item_id);
+        const bCatalog = catalogItemsRef.current.find((c) => Number(c.id) === bItemId);
+        const childRow: DatasheetRow = recalcRow(
+          {
+            ...createEmptyRow(),
+            row_id: childIdx >= 0 ? nextList[childIdx].row_id : `bonus_${target.row_id}`,
+            item_id: bItemId,
+            item_code: String(bCatalog?.item_code || calc.bonus_item_code || ''),
+            company_name: String(bCatalog?.company_name || ''),
+            item_name: String(bCatalog?.item_name || calc.bonus_item_name || 'Free Bonus Item'),
+            packing: String(bCatalog?.packing || '1x1'),
+            strips_per_box: Number(bCatalog?.strips_per_box || 1),
+            units_per_strip: Number(bCatalog?.units_per_strip || 1),
+            units_per_pack: Math.max(1, Number(bCatalog?.units_per_pack || 1)),
+            inventory_id: bCatalog?.default_batch?.inventory_id || null,
+            batch_number: String(bCatalog?.default_batch?.batch_number || 'B-01'),
+            expiry_date: String(bCatalog?.default_batch?.expiry_date || '2028-12-31'),
+            available_stock_packs: Number(bCatalog?.total_available_packs || 0),
+            available_stock_units: Number(bCatalog?.total_available_units || 0),
+            quantity: 0,
+            bonus_quantity: round2(Number(calc.bonus_quantity || 0)),
+            unit_price: 0,
+            offer_id: updated.offer_id,
+            offer_name: updated.offer_name,
+            applied_slab_label: `Free Bonus for ${target.item_name}`,
+            offer_removed: true,
+            is_bonus_line: true,
+            parent_offer_row_id: target.row_id,
+            remarks: `Free Gift from ${target.item_name}`,
+          },
+          isCustomerTaxExemptRef.current
+        );
+        if (childIdx >= 0) {
+          nextList[childIdx] = childRow;
+        } else {
+          nextList.splice(rowIndex + 1, 0, childRow);
+        }
+        return ensureMinimumRows(nextList);
+      }
+
+      if (childIdx >= 0) {
+        nextList.splice(childIdx, 1);
+        return ensureMinimumRows(nextList);
+      }
+
+      return nextList;
+    },
+    []
+  );
+
   // Fetch Customer + Item Sales History by unique ItemCode (strictly scoped to selected customer AccountID + optional variantId)
   const fetchAndApplyItemHistory = useCallback(
     async (
@@ -1093,34 +1274,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               variant_id: variantId || null,
               quantity: invoiceViewMode === 'pos' ? 1 : 0,
               party_account_id: null,
+              salesman_id: salesmanIdRef.current || null,
+              invoice_date: invoiceDateRef.current,
             }),
           }).then((r) => r.json()).catch(() => null);
 
           if (resCalc?.success && resCalc.calculation) {
             const calc = resCalc.calculation;
-            if (calc.effective_discount_percent > 0 || calc.bonus_quantity > 0) {
-              setRows((prev) => {
-                const next = [...prev];
-                const target = next[rowIndex];
-                if (
-                  !target ||
-                  target.item_id !== itemId ||
-                  Number(target.variant_id || 0) !== vKey ||
-                  target.isRateManuallyEdited
-                ) {
-                  return prev;
-                }
-                const updated = { ...target };
-                if (calc.effective_discount_percent > 0) {
-                  updated.discount_1_percent = clampDiscountPercent(calc.effective_discount_percent);
-                }
-                if (calc.bonus_quantity > 0) {
-                  updated.bonus_quantity = round2(calc.bonus_quantity);
-                }
-                next[rowIndex] = recalcRow(updated, isCustomerTaxExemptRef.current);
-                return next;
-              });
-            }
+            setRows((prev) => applyOfferCalculationToRows(prev, rowIndex, itemId, vKey, calc));
           }
         }
         return;
@@ -1194,6 +1355,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
         if (applySuggestedOffers && itemId > 0) {
           // Evaluate active Trade Deals & Party Special Discounts only for newly added items (not when replacing Item Name to preserve Discount)
+          const custObj = customersRef.current.find((c) => Number(c.id) === Number(custId));
           const resCalc = await fetch('/api/enhancements/calculate-line', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1202,34 +1364,16 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               variant_id: variantId || null,
               quantity: invoiceViewMode === 'pos' ? 1 : 0,
               party_account_id: custId || null,
+              town_id: custObj?.town_id || null,
+              town_name: custObj?.town_name || custObj?.city || '',
+              salesman_id: salesmanIdRef.current || null,
+              invoice_date: invoiceDateRef.current,
             }),
           }).then((r) => r.json()).catch(() => null);
 
           if (resCalc?.success && resCalc.calculation) {
             const calc = resCalc.calculation;
-            if (calc.effective_discount_percent > 0 || calc.bonus_quantity > 0) {
-              setRows((prev) => {
-                const next = [...prev];
-                const target = next[rowIndex];
-                if (
-                  !target ||
-                  target.item_id !== itemId ||
-                  Number(target.variant_id || 0) !== vKey ||
-                  target.isRateManuallyEdited
-                ) {
-                  return prev;
-                }
-                const updated = { ...target };
-                if (calc.effective_discount_percent > 0) {
-                  updated.discount_1_percent = clampDiscountPercent(calc.effective_discount_percent);
-                }
-                if (calc.bonus_quantity > 0) {
-                  updated.bonus_quantity = round2(calc.bonus_quantity);
-                }
-                next[rowIndex] = recalcRow(updated, isCustomerTaxExemptRef.current);
-                return next;
-              });
-            }
+            setRows((prev) => applyOfferCalculationToRows(prev, rowIndex, itemId, vKey, calc));
           }
         }
       } catch {
@@ -1240,7 +1384,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         }
       }
     },
-    []
+    [applyOfferCalculationToRows, invoiceViewMode]
   );
 
   const evaluateOfferAndPartyDiscountForRow = useCallback(
@@ -1250,11 +1394,57 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       qty: number,
       custId: number,
       unitPrice?: number,
-      variantId?: number | null
+      variantId?: number | null,
+      forceClearOnly?: boolean
     ) => {
-      if (!itemId || qty <= 0) return;
+      if (!itemId) return;
       const vKey = Number(variantId || 0);
+      if (qty <= 0 || forceClearOnly) {
+        setRows((prev) => {
+          const target = prev[rowIndex];
+          if (!target || target.item_id !== itemId || target.is_bonus_line) return prev;
+          const hadDeal = Boolean(
+            target.offer_id ||
+              target.party_discount_id ||
+              Number(target.offer_fixed_discount_amount || 0) > 0 ||
+              target.is_free_other_item
+          );
+          if (!hadDeal) return prev;
+          const cleared: DatasheetRow = {
+            ...target,
+            bonus_quantity: target.offer_id ? 0 : target.bonus_quantity,
+            discount_1_percent:
+              !target.isRateManuallyEdited && (target.offer_discount_percent || target.party_discount_percent)
+                ? 0
+                : target.discount_1_percent,
+            offer_id: null,
+            offer_name: '',
+            applied_slab_label: '',
+            offer_discount_percent: 0,
+            offer_fixed_discount_amount: 0,
+            offer_discount_amount: 0,
+            party_discount_id: null,
+            party_discount_percent: 0,
+            party_discount_amount: 0,
+            bonus_item_id: null,
+            bonus_item_name: '',
+            is_free_other_item: false,
+          };
+          const nextList = prev.filter(
+            (r) => !(Boolean(r.is_bonus_line) && r.parent_offer_row_id === target.row_id)
+          );
+          const curIdx = nextList.findIndex((r) => r.row_id === target.row_id);
+          if (curIdx >= 0) {
+            nextList[curIdx] = recalcRow(cleared, isCustomerTaxExemptRef.current);
+          }
+          return ensureMinimumRows(nextList);
+        });
+        return;
+      }
+
       try {
+        const custObj =
+          custId > 0 ? customersRef.current.find((c) => Number(c.id) === Number(custId)) : null;
         const resCalc = await fetch('/api/enhancements/calculate-line', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1264,37 +1454,24 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             quantity: qty,
             trade_price: unitPrice,
             party_account_id: custId || null,
+            town_id: custObj?.town_id || null,
+            town_name: custObj?.town_name || custObj?.city || '',
+            salesman_id: salesmanIdRef.current || null,
+            invoice_date: invoiceDateRef.current,
           }),
         }).then((r) => r.json());
         if (resCalc?.success && resCalc.calculation) {
           const calc = resCalc.calculation;
-          if (calc.effective_discount_percent > 0 || calc.bonus_quantity > 0) {
-            setRows((prev) => {
-              const next = [...prev];
-              const target = next[rowIndex];
-              if (!target || target.item_id !== itemId || Number(target.variant_id || 0) !== vKey) {
-                return prev;
-              }
-              const updated = { ...target };
-              if (calc.effective_discount_percent > 0) {
-                updated.discount_1_percent = clampDiscountPercent(calc.effective_discount_percent);
-              }
-              if (calc.bonus_quantity > 0) {
-                updated.bonus_quantity = round2(calc.bonus_quantity);
-              }
-              next[rowIndex] = recalcRow(updated, isCustomerTaxExemptRef.current);
-              return next;
-            });
-          }
+          setRows((prev) => applyOfferCalculationToRows(prev, rowIndex, itemId, vKey, calc));
         }
       } catch {
         // ignore
       }
     },
-    []
+    [applyOfferCalculationToRows]
   );
 
-  // When Customer changes, clear stale history and refresh Customer-Wise Sales History for populated rows
+  // When Customer changes, clear stale history and refresh Customer-Wise Sales History & Offers for populated rows
   const prevCustomerIdRef = useRef<number>(customerAccountId);
   useEffect(() => {
     if (prevCustomerIdRef.current !== customerAccountId) {
@@ -1313,10 +1490,20 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             r.item_code,
             r.variant_id || null
           );
+          if (r.item_id && !r.is_bonus_line && !r.offer_removed && Number(r.quantity || 0) > 0) {
+            void evaluateOfferAndPartyDiscountForRow(
+              idx,
+              Number(r.item_id),
+              Number(r.quantity),
+              customerAccountId,
+              r.unit_price,
+              r.variant_id || null
+            );
+          }
         }
       });
     }
-  }, [customerAccountId, rows, invoiceType, fetchAndApplyItemHistory]);
+  }, [customerAccountId, rows, invoiceType, fetchAndApplyItemHistory, evaluateOfferAndPartyDiscountForRow]);
 
   // Refresh the currently selected row's Customer Sales History whenever selected row, item, variant, or customer changes
   const selectedRowItemId = rows[selectedRowIndex]?.item_id || 0;
@@ -1431,9 +1618,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   // Load specific Held/Draft or Completed invoice when resumeInvoiceId is passed
   const handleResumeInvoice = useCallback(
     async (idToResume: number) => {
+      if (isResumingRef.current) return;
       try {
         isResumingRef.current = true;
         setErrorMsg(null);
+        setShowSearchDropdown(false);
+        setActiveSearchRowIdx(null);
+        setPendingDuplicatePrompt(null);
+        setPendingVariantPicker(null);
         const res: any = await api.getSaleDetails(idToResume);
         const inv = res?.data || res?.invoice || res?.sale || res || {};
         const invId = Number(inv.id || idToResume);
@@ -1633,6 +1825,27 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               saved_fifo_batches_json: line.fifo_batches_json
                 ? String(line.fifo_batches_json)
                 : null,
+              offer_id: line.offer_id ? Number(line.offer_id) : null,
+              offer_name: String(line.offer_name || ''),
+              applied_slab_label: String(line.applied_slab_label || ''),
+              offer_discount_percent: Number(line.offer_discount_percent || 0),
+              offer_fixed_discount_amount: Number(line.offer_fixed_discount_amount || 0),
+              offer_discount_amount: Number(line.offer_discount_amount || 0),
+              party_discount_id: line.party_discount_id ? Number(line.party_discount_id) : null,
+              party_discount_percent: Number(line.party_discount_percent || 0),
+              party_discount_amount: Number(line.party_discount_amount || 0),
+              bonus_item_id: line.bonus_item_id ? Number(line.bonus_item_id) : null,
+              bonus_item_name: String(line.bonus_item_name || ''),
+              is_free_other_item: Boolean(
+                line.bonus_item_id && Number(line.bonus_item_id) !== Number(line.item_id)
+              ),
+              offer_removed: Boolean(line.offer_removed),
+              manual_override_reason: String(line.manual_override_reason || ''),
+              is_bonus_line: Boolean(
+                Number(line.quantity || 0) === 0 &&
+                  Number(line.bonus_quantity || 0) > 0 &&
+                  Number(line.unit_price || 0) === 0
+              ),
               batches: variantBatches,
               isRateManuallyEdited: true,
               isLooseRateManuallyEdited: true,
@@ -2393,6 +2606,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
     if (!matched) {
       // Async API fallback for barcodes/variant codes not yet in local catalogItems cache
+      if (barcodeLookupInFlightRef.current) return false;
+      barcodeLookupInFlightRef.current = true;
       api
         .lookupBarcodeExact(trimmed)
         .then(async (res) => {
@@ -2438,6 +2653,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               ? `Item Code "${trimmed}" not found. Existing item [${existingCode}] was preserved.`
               : `Item Code "${trimmed}" not found in catalog.`
           );
+        })
+        .finally(() => {
+          barcodeLookupInFlightRef.current = false;
         });
       return false;
     }
@@ -3389,7 +3607,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         if (nextQty < 0) {
           current.bonus_quantity = 0;
         }
-        if (current.item_id && nextQty > 0) {
+        if (current.item_id && !current.is_bonus_line && !current.offer_removed) {
           const curItemId = Number(current.item_id);
           const curVariantId = current.variant_id || null;
           const curUnitPrice = current.unit_price;
@@ -3400,7 +3618,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               nextQty,
               customerAccountId,
               curUnitPrice,
-              curVariantId
+              curVariantId,
+              nextQty <= 0
             );
           }, 10);
         }
@@ -3420,6 +3639,89 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       return next;
     });
   };
+
+  // Authorized user override: Remove an automatically applied deal OR Restore deal detection
+  const handleToggleRowOfferRemoval = useCallback(
+    (rowIdx: number) => {
+      const targetRow = rows[rowIdx];
+      if (!targetRow || !targetRow.item_id || targetRow.is_bonus_line) return;
+      const roleLower = String(user?.role || '').toLowerCase();
+      const isAuthorized =
+        !roleLower ||
+        roleLower.includes('admin') ||
+        roleLower.includes('manager') ||
+        roleLower.includes('pharmacist') ||
+        roleLower.includes('owner') ||
+        roleLower.includes('cashier');
+      if (!isAuthorized) {
+        setErrorMsg('You are not authorized to override or remove trade deals.');
+        return;
+      }
+
+      if (!targetRow.offer_removed) {
+        setRows((prev) => {
+          const target = prev[rowIdx];
+          if (!target) return prev;
+          const cleared: DatasheetRow = {
+            ...target,
+            offer_removed: true,
+            manual_override_reason: `Authorized Override by ${user?.username || user?.role || 'Authorized User'}`,
+            offer_id: null,
+            offer_name: '',
+            applied_slab_label: '',
+            offer_discount_percent: 0,
+            offer_fixed_discount_amount: 0,
+            offer_discount_amount: 0,
+            bonus_quantity: 0,
+            bonus_item_id: null,
+            bonus_item_name: '',
+            is_free_other_item: false,
+            discount_1_percent:
+              target.party_discount_id && Number(target.party_discount_percent || 0) > 0
+                ? clampDiscountPercent(target.party_discount_percent)
+                : 0,
+          };
+          const filtered = prev.filter(
+            (r) => !(Boolean(r.is_bonus_line) && r.parent_offer_row_id === target.row_id)
+          );
+          const idxAfter = filtered.findIndex((r) => r.row_id === target.row_id);
+          if (idxAfter >= 0) {
+            filtered[idxAfter] = recalcRow(cleared, isCustomerTaxExemptRef.current);
+          }
+          return ensureMinimumRows(filtered);
+        });
+      } else {
+        setRows((prev) => {
+          const next = [...prev];
+          const target = next[rowIdx];
+          if (!target) return prev;
+          next[rowIdx] = recalcRow(
+            {
+              ...target,
+              offer_removed: false,
+              manual_override_reason: '',
+              isRateManuallyEdited: false,
+            },
+            isCustomerTaxExemptRef.current
+          );
+          return next;
+        });
+        if (Number(targetRow.quantity || 0) > 0) {
+          setTimeout(() => {
+            void evaluateOfferAndPartyDiscountForRow(
+              rowIdx,
+              Number(targetRow.item_id),
+              Number(targetRow.quantity),
+              customerAccountId,
+              targetRow.unit_price,
+              targetRow.variant_id || null
+            );
+          }, 15);
+        }
+      }
+    },
+    [rows, user, customerAccountId, evaluateOfferAndPartyDiscountForRow]
+  );
 
   // Row Actions: Insert, Delete, Copy, Paste & Record Navigation
   const handleInsertRow = () => {
@@ -3459,7 +3761,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     setEditingItemCode(null);
     setEditingItemName(null);
     setRows((prev) => {
-      const filtered = prev.filter((_, idx) => idx !== index);
+      const deletedRowId = prev[index]?.row_id;
+      const filtered = prev.filter(
+        (r, idx) =>
+          idx !== index &&
+          !(deletedRowId && Boolean(r.is_bonus_line) && r.parent_offer_row_id === deletedRowId)
+      );
       const next = ensureMinimumRows(filtered);
       const nextIdx = Math.max(0, Math.min(index, next.length - 1));
       setSelectedRowIndex(nextIdx);
@@ -4189,6 +4496,21 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           tax_value: isCustomerTaxExempt ? 0 : Number(r.tax_value ?? r.tax_percent ?? 0),
           tax_percent: isCustomerTaxExempt ? 0 : r.tax_percent,
           tax_amount: isCustomerTaxExempt ? 0 : r.tax_amount,
+          offer_id: r.offer_removed ? null : r.offer_id ?? null,
+          offer_name: r.offer_removed ? '' : r.offer_name || '',
+          applied_slab_label: r.offer_removed ? '' : r.applied_slab_label || '',
+          offer_discount_percent: r.offer_removed ? 0 : Number(r.offer_discount_percent || 0),
+          offer_fixed_discount_amount: r.offer_removed ? 0 : Number(r.offer_fixed_discount_amount || 0),
+          offer_discount_amount: r.offer_removed ? 0 : Number(r.offer_discount_amount || 0),
+          party_discount_id: r.party_discount_id ?? null,
+          party_discount_percent: Number(r.party_discount_percent || 0),
+          party_discount_amount: Number(r.party_discount_amount || 0),
+          bonus_item_id: r.offer_removed ? null : r.bonus_item_id ?? null,
+          bonus_item_name: r.offer_removed ? '' : r.bonus_item_name || '',
+          is_free_other_item: Boolean(!r.offer_removed && r.is_free_other_item),
+          offer_removed: Boolean(r.offer_removed),
+          manual_override_reason: String(r.manual_override_reason || ''),
+          is_bonus_line: Boolean(r.is_bonus_line),
           saved_cost_price_per_unit: r.saved_cost_price_per_unit ?? null,
           remarks: String(r.remarks || '').trim(),
         })),
@@ -4441,6 +4763,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         tax_percent: r.tax_percent,
         tax_amount: r.tax_amount,
         line_total: r.line_total,
+        offer_id: r.offer_removed ? null : r.offer_id ?? null,
+        offer_name: r.offer_removed ? '' : r.offer_name || '',
+        applied_slab_label: r.offer_removed ? '' : r.applied_slab_label || '',
+        offer_discount_percent: r.offer_removed ? 0 : Number(r.offer_discount_percent || 0),
+        offer_fixed_discount_amount: r.offer_removed ? 0 : Number(r.offer_fixed_discount_amount || 0),
         remarks: String(r.remarks || ''),
       })),
     };
@@ -6553,6 +6880,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                               return;
                             }
                           }
+                          if (barcodeLookupInFlightRef.current) return;
+                          barcodeLookupInFlightRef.current = true;
                           api
                             .lookupBarcodeExact(qTrim)
                             .then(async (res) => {
@@ -6588,7 +6917,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 }
                               }
                             })
-                            .catch(() => null);
+                            .catch(() => null)
+                            .finally(() => {
+                              barcodeLookupInFlightRef.current = false;
+                            });
                           return;
                         }
                         focusCell(selectedRowIndex, 'item_name', 'pos_row');
@@ -7362,6 +7694,64 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 </span>
                               )}
                             </div>
+                            {hasItem &&
+                              (row.is_bonus_line ||
+                                row.offer_id ||
+                                Number(row.offer_fixed_discount_amount || 0) > 0 ||
+                                row.offer_removed ||
+                                row.party_discount_id) && (
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1 px-1">
+                                  {row.is_bonus_line ? (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-teal-100 text-teal-900 border border-teal-300 text-[9.5px] font-bold leading-none">
+                                      Free Deal Gift (+{row.bonus_quantity})
+                                    </span>
+                                  ) : row.offer_removed ? (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-300 text-[9.5px] font-semibold leading-none">
+                                      Deal Removed
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleToggleRowOfferRemoval(rIdx);
+                                        }}
+                                        className="text-emerald-700 hover:text-emerald-900 underline font-bold cursor-pointer"
+                                      >
+                                        Restore
+                                      </button>
+                                    </span>
+                                  ) : row.offer_id ? (
+                                    <span
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-[9.5px] font-bold leading-none"
+                                      title={row.offer_name}
+                                    >
+                                      {row.applied_slab_label || row.offer_name}
+                                      {Number(row.offer_fixed_discount_amount || 0) > 0 &&
+                                      !String(row.applied_slab_label || '').includes('Rs.')
+                                        ? ` · Rs.${row.offer_fixed_discount_amount} Off`
+                                        : ''}
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleToggleRowOfferRemoval(rIdx);
+                                        }}
+                                        title="Authorized Override: Remove Applied Deal"
+                                        className="ml-0.5 px-1 rounded hover:bg-rose-200 text-rose-700 font-black cursor-pointer"
+                                      >
+                                        ×
+                                      </button>
+                                    </span>
+                                  ) : null}
+                                  {!row.is_bonus_line &&
+                                    !row.offer_id &&
+                                    !row.offer_removed &&
+                                    row.party_discount_id && (
+                                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[9.5px] font-semibold leading-none">
+                                        Party Disc {Number(row.party_discount_percent || 0)}%
+                                      </span>
+                                    )}
+                                </div>
+                              )}
                             {renderSalesExcelItemCombobox('row', rIdx)}
                           </td>
 
@@ -8533,6 +8923,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                               return;
                             }
                           }
+                          if (barcodeLookupInFlightRef.current) return;
+                          barcodeLookupInFlightRef.current = true;
                           api
                             .lookupBarcodeExact(qTrim)
                             .then(async (res) => {
@@ -8568,7 +8960,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 }
                               }
                             })
-                            .catch(() => null);
+                            .catch(() => null)
+                            .finally(() => {
+                              barcodeLookupInFlightRef.current = false;
+                            });
                           return;
                         }
                         focusCell(selectedRowIndex, 'item_name', 'cell');
@@ -8993,6 +9388,43 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                     title={row.variant_name}
                                   >
                                     {row.variant_name}
+                                  </span>
+                                )}
+                                {hasItem && row.is_bonus_line && (
+                                  <span className="px-1 rounded bg-teal-100 text-teal-900 border border-teal-300 text-[8.5px] font-bold shrink-0 leading-tight">
+                                    GIFT+{row.bonus_quantity}
+                                  </span>
+                                )}
+                                {hasItem && !row.is_bonus_line && row.offer_removed && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleToggleRowOfferRemoval(rIdx);
+                                    }}
+                                    title="Restore Eligible Trade Deal"
+                                    className="px-1 rounded bg-slate-100 text-slate-600 border border-slate-300 text-[8px] font-bold shrink-0 hover:bg-emerald-50 hover:text-emerald-800 cursor-pointer leading-tight"
+                                  >
+                                    Restore Deal
+                                  </button>
+                                )}
+                                {hasItem && !row.is_bonus_line && !row.offer_removed && row.offer_id && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 px-1 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-[8.5px] font-bold shrink-0 max-w-[140px] truncate leading-tight"
+                                    title={`${row.offer_name}: ${row.applied_slab_label || 'Active Deal'}`}
+                                  >
+                                    <span className="truncate">{row.applied_slab_label || row.offer_name}</span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleToggleRowOfferRemoval(rIdx);
+                                      }}
+                                      title="Authorized Override: Remove Applied Deal"
+                                      className="text-rose-700 hover:text-rose-900 font-black px-0.5 cursor-pointer"
+                                    >
+                                      ×
+                                    </button>
                                   </span>
                                 )}
                               </div>
@@ -10491,8 +10923,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       <tr
                         key={h.id}
                         onClick={() => handleResumeInvoice(h.id)}
-                        onDoubleClick={() => handleResumeInvoice(h.id)}
-                        title="Click or double-click to open this held invoice in datasheet"
+                        title="Click to open this held invoice in datasheet"
                         className="border-b border-slate-100 cursor-pointer hover:bg-emerald-50/70 transition-colors"
                       >
                         <td className="px-3 py-2 font-mono font-bold text-slate-900">{h.invoice_number}</td>
@@ -10584,8 +11015,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       <tr
                         key={p.id}
                         onClick={() => handleResumeInvoice(p.id)}
-                        onDoubleClick={() => handleResumeInvoice(p.id)}
-                        title="Click or double-click to reopen this pending invoice in datasheet"
+                        title="Click to reopen this pending invoice in datasheet"
                         className="border-b border-slate-100 cursor-pointer hover:bg-indigo-50/70 transition-colors"
                       >
                         <td className="px-3 py-2 font-mono font-bold text-slate-900">{p.invoice_number}</td>
@@ -10912,6 +11342,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               : 'Walk-in Cash Customer'
           }
           isSavedInvoice={Boolean(editingSaleId)}
+          remarks={remarks}
           rows={rows}
           catalogItems={catalogItems}
         />

@@ -182,6 +182,7 @@ export function runMigrations(): MigrationResult {
     '045_committee_management',
     '046_high_performance_ledger_indexes',
     '047_renumber_med_10001_to_2493',
+    '048_ensure_system_control_accounts',
   ];
 
   // CRITICAL DB PROTECTION: Before executing any pending migration on an existing database,
@@ -5101,13 +5102,13 @@ export function runMigrations(): MigrationResult {
     if (!existingUdharControlAcc) {
       db.prepare(`
         INSERT OR IGNORE INTO accounts (
-          account_code, account_name, account_group, account_type, financial_category,
+          account_code, account_name, main_group, account_group, account_type, financial_category,
           opening_balance, opening_balance_type, current_balance, current_balance_type,
-          is_system_account, status, notes
+          filer_status, is_system_account, status, notes
         ) VALUES (
-          '1155', 'Local Udhar Register', 'Current Asset', 'Asset', 'Asset',
+          '1155', 'Local Udhar Register', 'FINANCIAL ACCOUNTS', 'Assets', 'Asset', 'Assets',
           0.0, 'Debit', 0.0, 'Debit',
-          1, 'Active', 'System control account for Local Udhar Register Cashbook receipts (separate from formal Customer Master accounts)'
+          'Filer', 1, 'Active', 'System control account for Local Udhar Register Cashbook receipts (separate from formal Customer Master accounts)'
         )
       `).run();
     }
@@ -5445,13 +5446,13 @@ export function runMigrations(): MigrationResult {
     if (!existingCP) {
       db.prepare(`
         INSERT OR IGNORE INTO accounts (
-          account_code, account_name, account_group, account_type, financial_category,
+          account_code, account_name, main_group, account_group, account_type, financial_category,
           opening_balance, opening_balance_type, current_balance, current_balance_type,
-          is_system_account, status, notes
+          filer_status, is_system_account, status, notes
         ) VALUES (
-          '2150', 'Committee Payable', 'Current Liability', 'Liability', 'Liabilities',
+          '2150', 'Committee Payable', 'FINANCIAL ACCOUNTS', 'Liabilities', 'Liability', 'Liabilities',
           0.0, 'Credit', 0.0, 'Credit',
-          1, 'Active', 'System control account for Committee Installment Payments'
+          'Filer', 1, 'Active', 'System control account for Committee Installment Payments'
         )
       `).run();
     }
@@ -5460,13 +5461,13 @@ export function runMigrations(): MigrationResult {
     if (!existingCR) {
       db.prepare(`
         INSERT OR IGNORE INTO accounts (
-          account_code, account_name, account_group, account_type, financial_category,
+          account_code, account_name, main_group, account_group, account_type, financial_category,
           opening_balance, opening_balance_type, current_balance, current_balance_type,
-          is_system_account, status, notes
+          filer_status, is_system_account, status, notes
         ) VALUES (
-          '1160', 'Committee Receivable', 'Current Asset', 'Asset', 'Assets',
+          '1160', 'Committee Receivable', 'FINANCIAL ACCOUNTS', 'Assets', 'Asset', 'Assets',
           0.0, 'Debit', 0.0, 'Debit',
-          1, 'Active', 'System control account for Committee Amount Received'
+          'Filer', 1, 'Active', 'System control account for Committee Amount Received'
         )
       `).run();
     }
@@ -5539,6 +5540,116 @@ export function runMigrations(): MigrationResult {
       );
     }
 
+    // =========================================================================
+    // MIGRATION 48: ENSURE SYSTEM CONTROL ACCOUNTS (1155, 2150, 1160)
+    // =========================================================================
+    const migrationName48 = '048_ensure_system_control_accounts';
+    const applied48 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName48);
+
+    if (!applied48) {
+      // 1. Local Udhar Register Control Account (1155)
+      const existingUdhar = db
+        .prepare("SELECT id FROM accounts WHERE account_code = '1155' OR account_name = 'Local Udhar Register' LIMIT 1")
+        .get();
+      if (!existingUdhar) {
+        db.prepare(`
+          INSERT OR IGNORE INTO accounts (
+            account_code, account_name, main_group, account_group, account_type, financial_category,
+            opening_balance, opening_balance_type, current_balance, current_balance_type,
+            filer_status, is_system_account, status, notes
+          ) VALUES (
+            '1155', 'Local Udhar Register', 'FINANCIAL ACCOUNTS', 'Assets', 'Asset', 'Assets',
+            0.0, 'Debit', 0.0, 'Debit',
+            'Filer', 1, 'Active', 'System control account for Local Udhar Register Cashbook receipts (separate from formal Customer Master accounts)'
+          )
+        `).run();
+      }
+
+      // 2. Committee Payable Account (2150)
+      const existingCP = db
+        .prepare("SELECT id FROM accounts WHERE account_code = '2150' OR account_name = 'Committee Payable' LIMIT 1")
+        .get();
+      if (!existingCP) {
+        db.prepare(`
+          INSERT OR IGNORE INTO accounts (
+            account_code, account_name, main_group, account_group, account_type, financial_category,
+            opening_balance, opening_balance_type, current_balance, current_balance_type,
+            filer_status, is_system_account, status, notes
+          ) VALUES (
+            '2150', 'Committee Payable', 'FINANCIAL ACCOUNTS', 'Liabilities', 'Liability', 'Liabilities',
+            0.0, 'Credit', 0.0, 'Credit',
+            'Filer', 1, 'Active', 'System control account for Committee Installment Payments'
+          )
+        `).run();
+      }
+
+      // 3. Committee Receivable Account (1160)
+      const existingCR = db
+        .prepare("SELECT id FROM accounts WHERE account_code = '1160' OR account_name = 'Committee Receivable' LIMIT 1")
+        .get();
+      if (!existingCR) {
+        db.prepare(`
+          INSERT OR IGNORE INTO accounts (
+            account_code, account_name, main_group, account_group, account_type, financial_category,
+            opening_balance, opening_balance_type, current_balance, current_balance_type,
+            filer_status, is_system_account, status, notes
+          ) VALUES (
+            '1160', 'Committee Receivable', 'FINANCIAL ACCOUNTS', 'Assets', 'Asset', 'Assets',
+            0.0, 'Debit', 0.0, 'Debit',
+            'Filer', 1, 'Active', 'System control account for Committee Amount Received'
+          )
+        `).run();
+      }
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName48,
+        48
+      );
+    }
+
+    // =========================================================================
+    // MIGRATION 49: DEALS & OFFERS AUDIT UPGRADE (SAFE ADDITIVE COLUMNS)
+    // =========================================================================
+    const migrationName49 = '049_deals_offers_audit_upgrade_columns';
+    const applied49 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName49);
+
+    const ensureOfferCols = (table: string, cols: Array<{ name: string; def: string }>) => {
+      const existing = db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all() as Array<{ name: string }>;
+      const existingSet = new Set(existing.map((c) => c.name));
+      for (const col of cols) {
+        if (!existingSet.has(col.name)) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.def};`);
+        }
+      }
+    };
+
+    ensureOfferCols('trade_offers', [
+      { name: 'category_name', def: "TEXT DEFAULT ''" },
+      { name: 'fixed_discount_mode', def: "TEXT DEFAULT 'per_transaction'" },
+      { name: 'allow_combined_rewards', def: 'INTEGER NOT NULL DEFAULT 0' },
+    ]);
+
+    ensureOfferCols('sale_items', [
+      { name: 'applied_slab_label', def: "TEXT DEFAULT ''" },
+      { name: 'offer_fixed_discount_amount', def: 'REAL NOT NULL DEFAULT 0.0' },
+      { name: 'bonus_item_id', def: 'INTEGER DEFAULT NULL' },
+      { name: 'bonus_item_name', def: "TEXT DEFAULT ''" },
+      { name: 'offer_removed', def: 'INTEGER NOT NULL DEFAULT 0' },
+    ]);
+
+    if (!applied49) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName49,
+        49
+      );
+    }
+
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
@@ -5552,7 +5663,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}, ${migrationName48}, ${migrationName49}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

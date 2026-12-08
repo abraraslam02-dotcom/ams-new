@@ -32,6 +32,10 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     null
   );
 
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
+
   // Local Backup Settings & History
   const [backupFolder, setBackupFolder] = useState('D:\\AbrarMedicalStore\\Backups');
   const [autoDaily, setAutoDaily] = useState(false);
@@ -41,6 +45,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
   const [superAdminEmail, setSuperAdminEmail] = useState('abrar.aslam02@gmail.com');
   const [backupsList, setBackupsList] = useState<Array<Record<string, any>>>([]);
   const [creatingBackup, setCreatingBackup] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
 
   // Restore from Local Hard Drive state (No email OTP required — Super Admin direct verified restore)
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -111,20 +116,34 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
         setSuperAdminEmail(bRes.settings?.super_admin_email || 'abrar.aslam02@gmail.com');
         setBackupsList(bRes.backups || []);
       }
+      if (!bRes.success && bRes.error) {
+        setBanner({ type: 'error', message: String(bRes.error) });
+      }
       if (rPrev.success) {
         setResetPreview(rPrev);
       }
       if (lRes.success) {
         setProtectedLogs(lRes.logs || []);
       }
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      setBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to load backup settings.',
+      });
     }
   }, [getAuthHeaders]);
 
   useEffect(() => {
     loadBackupSettingsAndLogs();
   }, [loadBackupSettingsAndLogs]);
+
+  useEffect(() => {
+    const onOpenRestorePicker = () => {
+      setSection('backup-restore');
+    };
+    window.addEventListener('ams-open-local-restore-picker', onOpenRestorePicker);
+    return () => window.removeEventListener('ams-open-local-restore-picker', onOpenRestorePicker);
+  }, []);
 
   const handleSaveBackupConfig = async () => {
     try {
@@ -140,97 +159,117 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
         }),
       });
       const data = await res.json();
-      if (data.success) {
+      if (res.ok && data.success) {
         setBanner({
           type: 'success',
           message: `Local Backup configuration saved (Target path: ${backupFolder}).`,
         });
+      } else {
+        setBanner({
+          type: 'error',
+          message: data?.error || `Failed to save backup configuration (HTTP ${res.status}).`,
+        });
       }
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      setBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to save backup configuration.',
+      });
     }
   };
 
-  // Part 13 & 14: CREATE LOCAL BACKUP (Saves verified .db to D:\AbrarMedicalStore\Backups)
+  // Part 13 & 14: CREATE LOCAL BACKUP (Saves verified .db to D:\AbrarMedicalStore\Backups or downloads directly)
   const handleCreateLocalBackup = async () => {
     setCreatingBackup(true);
     setBanner(null);
     try {
       let createdOnlineDb = false;
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        try {
-          const res = await fetch('/api/enhancements/local-backup/create', {
-            method: 'POST',
-            headers: getAuthHeaders(true),
-            body: JSON.stringify({
-              backup_type: 'manual_local',
-              custom_folder: backupFolder,
-              notes: `Manual Local Backup to ${backupFolder}`,
-            }),
-          });
-          const data = await res.json();
-          if (res.ok && data.success) {
-            const backupMeta = data.backup;
-            if (backupMeta.writtenDirectlyToDDrive) {
-              setBanner({
-                type: 'success',
-                message: `Verified D Drive Backup created at "${backupMeta.dDriveExactFilePath}" (${(
-                  Number(backupMeta.file_size_bytes || 0) / 1024
-                ).toFixed(1)} KB) — Integrity Check: PASSED.`,
-              });
-              createdOnlineDb = true;
-              await loadBackupSettingsAndLogs();
-              return;
-            }
-
-            const downloadUrl = `/api/enhancements/local-backup/download/${backupMeta.id}`;
-            const binRes = await fetch(downloadUrl, { headers: getAuthHeaders(false) });
-            const blob = await binRes.blob();
-
-            let savedViaPicker = false;
-            if (typeof (window as any).showSaveFilePicker === 'function') {
-              try {
-                const handle = await (window as any).showSaveFilePicker({
-                  suggestedName: backupMeta.file_name,
-                  types: [
-                    {
-                      description: 'SQLite Database Backup (.db)',
-                      accept: { 'application/octet-stream': ['.db', '.sqlite'] },
-                    },
-                  ],
-                });
-                const writable = await handle.createWritable();
-                await writable.write(blob);
-                await writable.close();
-                savedViaPicker = true;
-              } catch {
-                // fall back to standard download
-              }
-            }
-
-            if (!savedViaPicker) {
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = backupMeta.file_name;
-              document.body.appendChild(a);
-              a.click();
-              document.body.removeChild(a);
-              URL.revokeObjectURL(url);
-            }
-
-            setBanner({
-              type: 'success',
-              message: `Verified Local Backup created: "${backupMeta.file_name}" (${(
-                Number(backupMeta.file_size_bytes || 0) / 1024
-              ).toFixed(1)} KB) — Integrity Check: PASSED.`,
-            });
-            createdOnlineDb = true;
-            await loadBackupSettingsAndLogs();
-          }
-        } catch {
-          // Offline fallback below
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+      if (isOnline) {
+        const res = await fetch('/api/enhancements/local-backup/create', {
+          method: 'POST',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify({
+            backup_type: 'manual_local',
+            local_target_folder: backupFolder,
+            notes: `Manual Local Backup to ${backupFolder}`,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success || !data.backup) {
+          throw new Error(data?.error || `Failed to create SQLite backup (HTTP ${res.status}).`);
         }
+
+        const backupMeta = data.backup;
+        if (backupMeta.writtenDirectlyToDDrive) {
+          setBanner({
+            type: 'success',
+            message: `Verified D Drive Backup created at "${backupMeta.dDriveExactFilePath}" (${(
+              Number(backupMeta.file_size_bytes || 0) / 1024
+            ).toFixed(1)} KB) — Integrity Check: PASSED.`,
+          });
+          createdOnlineDb = true;
+          await loadBackupSettingsAndLogs();
+          onDataChanged?.();
+          return;
+        }
+
+        const downloadUrl = `/api/enhancements/local-backup/download/${backupMeta.id}`;
+        const binRes = await fetch(downloadUrl, { headers: getAuthHeaders(false) });
+        if (!binRes.ok) {
+          throw new Error(`Backup created on server (${backupMeta.file_name}), but download failed (HTTP ${binRes.status}).`);
+        }
+        const blob = await binRes.blob();
+
+        const inIframe = (() => {
+          try {
+            return typeof window !== 'undefined' && window.self !== window.top;
+          } catch {
+            return true;
+          }
+        })();
+
+        let savedViaPicker = false;
+        if (!inIframe && typeof (window as any).showSaveFilePicker === 'function') {
+          try {
+            const handle = await (window as any).showSaveFilePicker({
+              suggestedName: backupMeta.file_name,
+              types: [
+                {
+                  description: 'SQLite Database Backup (.db)',
+                  accept: { 'application/octet-stream': ['.db', '.sqlite'] },
+                },
+              ],
+            });
+            const writable = await handle.createWritable();
+            await writable.write(blob);
+            await writable.close();
+            savedViaPicker = true;
+          } catch {
+            // fall back to standard download
+          }
+        }
+
+        if (!savedViaPicker) {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = backupMeta.file_name;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+        }
+
+        setBanner({
+          type: 'success',
+          message: `Verified Local Backup created & downloaded: "${backupMeta.file_name}" (${(
+            Number(backupMeta.file_size_bytes || 0) / 1024
+          ).toFixed(1)} KB) — Integrity Check: PASSED.`,
+        });
+        createdOnlineDb = true;
+        await loadBackupSettingsAndLogs();
+        onDataChanged?.();
       }
 
       if (!createdOnlineDb) {
@@ -320,6 +359,12 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
         return;
       }
 
+      if (!file.name.toLowerCase().endsWith('.json') && file.size > 72 * 1024 * 1024) {
+        throw new Error(
+          `Backup file "${file.name}" (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds the 72 MB upload limit.`
+        );
+      }
+
       const base64Data = await fileToBase64(file);
       const walBase64 = activeWal ? await fileToBase64(activeWal) : undefined;
 
@@ -365,7 +410,51 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     }
   };
 
+  const handleDownloadExistingBackup = async (bk: Record<string, any>) => {
+    const idNum = Number(bk.id || 0);
+    const filename = String(bk.file_name || bk.filename || `backup_${idNum}.db`);
+    if (!idNum) return;
+    setDownloadingId(idNum);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/enhancements/local-backup/download/${idNum}`, {
+        headers: getAuthHeaders(false),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody?.error || `Download failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setBanner({
+        type: 'success',
+        message: `Downloaded backup file "${filename}" (${(blob.size / 1024).toFixed(1)} KB).`,
+      });
+    } catch (err: unknown) {
+      setBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to download backup file.',
+      });
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
   const handleSelectExistingBackupForRestore = (bk: Record<string, any>) => {
+    if (bk.file_exists === false) {
+      setBanner({
+        type: 'error',
+        message: `Backup "${bk.file_name || bk.filename}" is stored on another machine (${bk.file_path || 'D: drive'}) and is not on this server. Use "RESTORE FROM .DB FILE" on the right to upload it.`,
+      });
+      return;
+    }
     setSelectedFile(null);
     setRestoreConfirmationText('');
     setStagedBackup({
@@ -643,38 +732,60 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                 Recent Verified Backups ({backupsList.length})
               </h4>
               <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
-                {backupsList.map((bk) => (
-                  <div
-                    key={bk.id}
-                    className="p-2.5 flex items-center justify-between gap-2 text-xs hover:bg-slate-50"
-                  >
-                    <div>
-                      <div className="font-mono font-bold text-slate-900">{bk.file_name}</div>
-                      <div className="text-[10px] text-slate-500">
-                        {formatAppDateTime(bk.created_at)} • {(Number(bk.file_size_bytes || 0) / 1024).toFixed(1)} KB •{' '}
-                        <span className="text-emerald-700 font-bold">Verified</span>
+                {backupsList.map((bk) => {
+                  const fileAvailable = bk.file_exists !== false;
+                  const isWinPath = String(bk.file_path || '').includes(':\\');
+                  return (
+                    <div
+                      key={bk.id}
+                      className="p-2.5 flex items-center justify-between gap-2 text-xs hover:bg-slate-50"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-slate-900 truncate">{bk.file_name}</div>
+                        <div className="text-[10px] text-slate-500">
+                          {formatAppDateTime(bk.created_at)} • {(Number(bk.file_size_bytes || 0) / 1024).toFixed(1)} KB •{' '}
+                          {fileAvailable ? (
+                            <span className="text-emerald-700 font-bold">Verified on Server</span>
+                          ) : (
+                            <span className="text-amber-700 font-bold">
+                              {isWinPath ? 'Saved on Windows PC' : 'Not on Server'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={!fileAvailable || downloadingId === Number(bk.id)}
+                          onClick={() => void handleDownloadExistingBackup(bk)}
+                          title={
+                            fileAvailable
+                              ? 'Download .db backup file'
+                              : 'File is not stored on this server'
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed text-slate-800 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                          {downloadingId === Number(bk.id) ? 'Saving...' : 'Download .db'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!fileAvailable}
+                          onClick={() => handleSelectExistingBackupForRestore(bk)}
+                          title={
+                            fileAvailable
+                              ? 'Stage this backup for restoration'
+                              : 'File is on Windows D: drive — upload via "RESTORE FROM .DB FILE"'
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Restore
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <a
-                        href={`/api/enhancements/local-backup/download/${bk.id}`}
-                        download={bk.file_name}
-                        className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-[11px] flex items-center gap-1"
-                      >
-                        <Download className="w-3 h-3" />
-                        Download .db
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectExistingBackupForRestore(bk)}
-                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        Restore
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

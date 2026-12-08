@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { X, Save, AlertCircle, CheckCircle2, Calculator, Info, Layers, RotateCcw, Lock, Unlock } from 'lucide-react';
+import { X, Save, AlertCircle, CheckCircle2, Calculator, Info, Layers, RotateCcw, Lock, Unlock, Barcode, Wand2, Printer } from 'lucide-react';
 import { Item, ItemFormData, ItemTaxType } from '../../types/item';
 import { api } from '../../services/api';
 import { NumericInput } from '../common/NumericInput';
@@ -15,6 +15,8 @@ import {
 import { resolveItemTaxConfig } from '../../utils/taxCalculation';
 import { ITEM_CATEGORIES, classifyItemCategory } from '../../utils/itemCategory';
 import { convertEnglishItemNameToUrdu } from '../../utils/urduTransliteration';
+import { generateStoreEan13, renderBarcodeSvgString } from '../../utils/barcodeGenerator';
+import { BarcodeLabelPrintModal } from '../common/BarcodeLabelPrintModal';
 
 interface ItemFormModalProps {
   isOpen: boolean;
@@ -87,6 +89,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
   const [loadedNotice, setLoadedNotice] = useState<string | null>(null);
   const [urduManuallyEdited, setUrduManuallyEdited] = useState<boolean>(false);
   const [englishChangedAfterManualUrdu, setEnglishChangedAfterManualUrdu] = useState<boolean>(false);
+  const [showBarcodePrintModal, setShowBarcodePrintModal] = useState<boolean>(false);
 
   const hydrateFormFromItem = useCallback((source: Item) => {
     const savedLoose =
@@ -760,9 +763,37 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
 
               {/* Barcode */}
               <div className="space-y-1">
-                <label className="block text-xs font-semibold text-slate-700">
-                  Barcode
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                    <Barcode className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Barcode</span>
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const newBc = generateStoreEan13(formData.item_code || Date.now().toString());
+                        setFormData({ ...formData, barcode: newBc });
+                      }}
+                      className="px-2 py-0.5 text-[10px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
+                      title="Auto-generate standard retail EAN-13 barcode"
+                    >
+                      <Wand2 className="w-2.5 h-2.5" />
+                      <span>Generate</span>
+                    </button>
+                    {formData.barcode && (
+                      <button
+                        type="button"
+                        onClick={() => setShowBarcodePrintModal(true)}
+                        className="px-2 py-0.5 text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded flex items-center gap-1 cursor-pointer transition-colors"
+                        title="Print barcode label sticker"
+                      >
+                        <Printer className="w-2.5 h-2.5" />
+                        <span>Print</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <input
                   type="text"
                   value={formData.barcode || ''}
@@ -770,6 +801,22 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                   placeholder="Scan or enter barcode"
                   className="w-full px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 bg-slate-50 focus:bg-white text-slate-800 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                 />
+                {formData.barcode && formData.barcode.trim().length >= 3 && (
+                  <div className="pt-1 flex items-center gap-2">
+                    <div
+                      className="bg-white border border-slate-200 rounded p-1 inline-block shadow-2xs"
+                      dangerouslySetInnerHTML={{
+                        __html: renderBarcodeSvgString(formData.barcode.trim(), {
+                          widthPx: 120,
+                          heightPx: 22,
+                        }),
+                      }}
+                    />
+                    <span className="text-[10px] font-mono text-slate-500">
+                      Scannable vector preview
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1349,6 +1396,20 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
           </div>
         </form>
       </div>
+
+      {showBarcodePrintModal && (
+        <BarcodeLabelPrintModal
+          isOpen={showBarcodePrintModal}
+          onClose={() => setShowBarcodePrintModal(false)}
+          title={formData.item_name || 'Item Label'}
+          subtitle={formData.generic_name || undefined}
+          itemCode={formData.item_code}
+          barcode={formData.barcode || formData.item_code}
+          price={Number(formData.retail_price) || 0}
+          packing={formData.packing}
+          stock={Number(formData.opening_stock) || 0}
+        />
+      )}
     </div>
   );
 };

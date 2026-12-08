@@ -333,4 +333,395 @@ export interface BackupAndSyncNowResponse {
   error?: string;
 }
 
+export interface SalesInvoiceVisibilityFields {
+  // 17 Original Fields (Preserved identically for backward compatibility)
+  customer_address: boolean;
+  customer_phone: boolean;
+  item_company: boolean;
+  item_code: boolean;
+  barcode: boolean;
+  batch_number: boolean;
+  expiry_date: boolean;
+  discount: boolean;
+  tax: boolean;
+  bonus_quantity: boolean;
+  loose_quantity: boolean;
+  packing_details: boolean;
+  previous_balance: boolean;
+  paid_amount: boolean;
+  remaining_balance: boolean;
+  remarks: boolean;
+  footer_note: boolean;
+  // Expanded Header & Store Info
+  store_logo: boolean;
+  custom_heading: boolean;
+  invoice_title: boolean;
+  invoice_subtitle: boolean;
+  store_address: boolean;
+  store_phone: boolean;
+  drug_license: boolean;
+  ntn_strn: boolean;
+  invoice_time: boolean;
+  // Expanded Customer & Billing Info
+  customer_code: boolean;
+  customer_city: boolean;
+  customer_filer_status: boolean;
+  buyer_name: boolean;
+  payment_method: boolean;
+  salesman_name: boolean;
+  deliveryman_name: boolean;
+  document_status: boolean;
+  // Expanded Item Table & Line Details
+  serial_number: boolean;
+  unit_rate: boolean;
+  line_remarks: boolean;
+  // Expanded Tax & Discount
+  discount_breakdown: boolean;
+  taxable_amount: boolean;
+  // Expanded Payment & Totals
+  items_qty_summary: boolean;
+  gross_total: boolean;
+  delivery_charges: boolean;
+  net_total: boolean;
+  total_receivable: boolean;
+  // Expanded Footer & Signatures
+  custom_terms: boolean;
+  thank_you_message: boolean;
+  signature_line: boolean;
+  print_timestamp: boolean;
+}
 
+export type SalesInvoiceTextAlign = 'left' | 'center' | 'right';
+export type SalesInvoiceLineHeight = 'compact' | 'normal' | 'relaxed';
+
+export interface SalesInvoiceLayoutConfig {
+  header_alignment: SalesInvoiceTextAlign;
+  footer_alignment: SalesInvoiceTextAlign;
+  store_name_font_px: number;
+  header_meta_font_px: number;
+  table_header_font_px: number;
+  item_name_font_px: number;
+  item_subtext_font_px: number;
+  table_number_font_px: number;
+  totals_font_px: number;
+  net_total_font_px: number;
+  footer_font_px: number;
+  page_padding_mm: number;
+  section_gap_px: number;
+  row_padding_y_px: number;
+  row_padding_x_px: number;
+  line_height: SalesInvoiceLineHeight;
+  col_width_serial_pct: number;
+  col_width_item_pct: number;
+  col_width_qty_pct: number;
+  col_width_bonus_pct: number;
+  col_width_rate_pct: number;
+  col_width_disc_pct: number;
+  col_width_amount_pct: number;
+  align_item_col: SalesInvoiceTextAlign;
+  align_qty_col: SalesInvoiceTextAlign;
+  align_bonus_col: SalesInvoiceTextAlign;
+  align_rate_col: SalesInvoiceTextAlign;
+  align_disc_col: SalesInvoiceTextAlign;
+  align_amount_col: SalesInvoiceTextAlign;
+  compact_item_meta_inline: boolean;
+}
+
+export interface SalesInvoiceMoreOptionsData {
+  store_name: string;
+  invoice_title: string;
+  invoice_subtitle: string;
+  address: string;
+  phone: string;
+  ntn_strn: string;
+  custom_heading: string;
+  footer_note: string;
+  custom_terms: string;
+  thank_you_message: string;
+  visibility: {
+    entry: SalesInvoiceVisibilityFields;
+    preview: SalesInvoiceVisibilityFields;
+    a4: SalesInvoiceVisibilityFields;
+    thermal: SalesInvoiceVisibilityFields;
+  };
+  layout: {
+    a4: SalesInvoiceLayoutConfig;
+    thermal: SalesInvoiceLayoutConfig;
+  };
+}
+
+export const DEFAULT_A4_VISIBILITY_FIELDS: SalesInvoiceVisibilityFields = {
+  customer_address: true,
+  customer_phone: true,
+  item_company: true,
+  item_code: true,
+  barcode: true,
+  batch_number: true,
+  expiry_date: true,
+  discount: true,
+  tax: true,
+  bonus_quantity: true,
+  loose_quantity: true,
+  packing_details: true,
+  previous_balance: true,
+  paid_amount: true,
+  remaining_balance: true,
+  remarks: true,
+  footer_note: true,
+  store_logo: true,
+  custom_heading: true,
+  invoice_title: true,
+  invoice_subtitle: true,
+  store_address: true,
+  store_phone: true,
+  drug_license: true,
+  ntn_strn: true,
+  invoice_time: false,
+  customer_code: true,
+  customer_city: true,
+  customer_filer_status: true,
+  buyer_name: true,
+  payment_method: true,
+  salesman_name: true,
+  deliveryman_name: true,
+  document_status: true,
+  serial_number: true,
+  unit_rate: true,
+  line_remarks: true,
+  discount_breakdown: true,
+  taxable_amount: true,
+  items_qty_summary: true,
+  gross_total: true,
+  delivery_charges: true,
+  net_total: true,
+  total_receivable: true,
+  custom_terms: true,
+  thank_you_message: true,
+  signature_line: true,
+  print_timestamp: false,
+};
+
+export const DEFAULT_THERMAL_VISIBILITY_FIELDS: SalesInvoiceVisibilityFields = {
+  customer_address: false,
+  customer_phone: false,
+  item_company: false,
+  item_code: false,
+  barcode: false,
+  batch_number: true,
+  expiry_date: true,
+  discount: true,
+  tax: true,
+  bonus_quantity: false,
+  loose_quantity: false,
+  packing_details: false,
+  previous_balance: true,
+  paid_amount: true,
+  remaining_balance: true,
+  remarks: true,
+  footer_note: true,
+  store_logo: true,
+  custom_heading: false,
+  invoice_title: false,
+  invoice_subtitle: false,
+  store_address: true,
+  store_phone: true,
+  drug_license: true,
+  ntn_strn: true,
+  invoice_time: true,
+  customer_code: false,
+  customer_city: true,
+  customer_filer_status: false,
+  buyer_name: true,
+  payment_method: false,
+  salesman_name: false,
+  deliveryman_name: false,
+  document_status: false,
+  serial_number: true,
+  unit_rate: true,
+  line_remarks: true,
+  discount_breakdown: true,
+  taxable_amount: false,
+  items_qty_summary: true,
+  gross_total: true,
+  delivery_charges: true,
+  net_total: true,
+  total_receivable: true,
+  custom_terms: true,
+  thank_you_message: true,
+  signature_line: true,
+  print_timestamp: false,
+};
+
+export const DEFAULT_A4_LAYOUT_CONFIG: SalesInvoiceLayoutConfig = {
+  header_alignment: 'left',
+  footer_alignment: 'left',
+  store_name_font_px: 28,
+  header_meta_font_px: 13,
+  table_header_font_px: 12,
+  item_name_font_px: 13.5,
+  item_subtext_font_px: 11.5,
+  table_number_font_px: 13,
+  totals_font_px: 14,
+  net_total_font_px: 18,
+  footer_font_px: 12,
+  page_padding_mm: 7,
+  section_gap_px: 16,
+  row_padding_y_px: 8,
+  row_padding_x_px: 6,
+  line_height: 'normal',
+  col_width_serial_pct: 4,
+  col_width_item_pct: 32,
+  col_width_qty_pct: 7,
+  col_width_bonus_pct: 6,
+  col_width_rate_pct: 8,
+  col_width_disc_pct: 12,
+  col_width_amount_pct: 11,
+  align_item_col: 'left',
+  align_qty_col: 'right',
+  align_bonus_col: 'right',
+  align_rate_col: 'right',
+  align_disc_col: 'right',
+  align_amount_col: 'right',
+  compact_item_meta_inline: false,
+};
+
+export const DEFAULT_THERMAL_LAYOUT_CONFIG: SalesInvoiceLayoutConfig = {
+  header_alignment: 'center',
+  footer_alignment: 'center',
+  store_name_font_px: 18,
+  header_meta_font_px: 11.5,
+  table_header_font_px: 10.5,
+  item_name_font_px: 12,
+  item_subtext_font_px: 10,
+  table_number_font_px: 11,
+  totals_font_px: 12,
+  net_total_font_px: 15,
+  footer_font_px: 11,
+  page_padding_mm: 2.5,
+  section_gap_px: 6,
+  row_padding_y_px: 4,
+  row_padding_x_px: 4,
+  line_height: 'compact',
+  col_width_serial_pct: 7,
+  col_width_item_pct: 40,
+  col_width_qty_pct: 10,
+  col_width_bonus_pct: 9,
+  col_width_rate_pct: 11,
+  col_width_disc_pct: 12,
+  col_width_amount_pct: 16,
+  align_item_col: 'left',
+  align_qty_col: 'center',
+  align_bonus_col: 'center',
+  align_rate_col: 'center',
+  align_disc_col: 'center',
+  align_amount_col: 'right',
+  compact_item_meta_inline: true,
+};
+
+export const DEFAULT_SALES_INVOICE_MORE_OPTIONS: SalesInvoiceMoreOptionsData = {
+  store_name: 'ABRAR MEDICAL STORE',
+  invoice_title: 'TAX / COMMERCIAL INVOICE',
+  invoice_subtitle: 'Retail & Wholesale Pharmacy Solutions',
+  address: 'Main Bazar, Mandi Ahmad Abad',
+  phone: '0300-1234567',
+  ntn_strn: '1234567-8',
+  custom_heading: '',
+  footer_note:
+    'Thank you for choosing Abrar Medical Store! Medicines once sold will not be taken back without receipt.',
+  custom_terms:
+    '1. Expired/damaged items will be claimed as per company policy.\n2. Please check your medicines and change before leaving counter.',
+  thank_you_message: 'Get Well Soon & Thank You For Your Visit!',
+  visibility: {
+    entry: { ...DEFAULT_A4_VISIBILITY_FIELDS },
+    preview: { ...DEFAULT_A4_VISIBILITY_FIELDS },
+    a4: { ...DEFAULT_A4_VISIBILITY_FIELDS },
+    thermal: { ...DEFAULT_THERMAL_VISIBILITY_FIELDS },
+  },
+  layout: {
+    a4: { ...DEFAULT_A4_LAYOUT_CONFIG },
+    thermal: { ...DEFAULT_THERMAL_LAYOUT_CONFIG },
+  },
+};
+
+export function mergeSalesInvoiceMoreOptions(raw: any): SalesInvoiceMoreOptionsData {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  let parsedFromJson: any = {};
+  if (typeof src.sales_invoice_more_options_json === 'string' && src.sales_invoice_more_options_json.trim()) {
+    try {
+      parsedFromJson = JSON.parse(src.sales_invoice_more_options_json);
+    } catch {
+      parsedFromJson = {};
+    }
+  }
+  const mergedSrc = { ...parsedFromJson, ...src };
+  return {
+    store_name: mergedSrc.store_name ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.store_name,
+    invoice_title: mergedSrc.invoice_title ?? mergedSrc.invoice_heading ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.invoice_title,
+    invoice_subtitle: mergedSrc.invoice_subtitle ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.invoice_subtitle,
+    address: mergedSrc.address ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.address,
+    phone: mergedSrc.phone ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.phone,
+    ntn_strn: mergedSrc.ntn_strn ?? mergedSrc.ntn_tax_number ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.ntn_strn,
+    custom_heading: mergedSrc.custom_heading ?? mergedSrc.custom_invoice_heading ?? '',
+    footer_note: mergedSrc.footer_note ?? mergedSrc.invoice_footer_note ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.footer_note,
+    custom_terms: mergedSrc.custom_terms ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.custom_terms,
+    thank_you_message: mergedSrc.thank_you_message ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.thank_you_message,
+    visibility: {
+      entry: { ...DEFAULT_A4_VISIBILITY_FIELDS, ...(mergedSrc.visibility?.entry || {}) },
+      preview: { ...DEFAULT_A4_VISIBILITY_FIELDS, ...(mergedSrc.visibility?.preview || {}) },
+      a4: { ...DEFAULT_A4_VISIBILITY_FIELDS, ...(mergedSrc.visibility?.a4 || {}) },
+      thermal: { ...DEFAULT_THERMAL_VISIBILITY_FIELDS, ...(mergedSrc.visibility?.thermal || {}) },
+    },
+    layout: {
+      a4: { ...DEFAULT_A4_LAYOUT_CONFIG, ...(mergedSrc.layout?.a4 || {}) },
+      thermal: { ...DEFAULT_THERMAL_LAYOUT_CONFIG, ...(mergedSrc.layout?.thermal || {}) },
+    },
+  };
+}
+
+export interface BoostTaskResult {
+  id: string;
+  label: string;
+  category: 'optimization' | 'indexes' | 'cleanup' | 'connection' | 'verification';
+  status: 'completed' | 'skipped' | 'warning';
+  detail: string;
+  durationMs: number;
+}
+
+export interface BoostQueryBenchmark {
+  name: string;
+  durationMs: number;
+  planUsesIndex: boolean;
+  planDetail: string;
+}
+
+export interface DatabaseBoostResult {
+  success: boolean;
+  message: string;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  databasePath: string;
+  journalMode: string;
+  sizeBeforeBytes: number;
+  sizeAfterBytes: number;
+  mainDbBeforeBytes: number;
+  mainDbAfterBytes: number;
+  walBeforeBytes: number;
+  walAfterBytes: number;
+  sizeSavedBytes: number;
+  indexesExistingBefore: number;
+  indexesCreatedCount: number;
+  indexesCreated: string[];
+  indexesTotalAfter: number;
+  expiredRecordsCleaned: {
+    expiredSessions: number;
+    expiredRecoveryCodes: number;
+    expiredSecurityCodes: number;
+    totalCleaned: number;
+  };
+  integrityCheck: string;
+  tablesAnalyzed: number;
+  walCheckpointMode: 'TRUNCATE' | 'PASSIVE' | 'SKIPPED';
+  tasks: BoostTaskResult[];
+  queryBenchmarks: BoostQueryBenchmark[];
+}

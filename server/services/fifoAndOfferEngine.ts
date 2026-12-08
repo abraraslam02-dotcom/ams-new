@@ -609,9 +609,83 @@ export interface OfferSlab {
   max_qty?: number | null;
   discount_percent?: number;
   fixed_discount_amount?: number;
+  fixed_discount?: number;
+  fixed_discount_mode?: 'per_transaction' | 'per_item';
   bonus_quantity?: number;
+  bonus_qty?: number;
   bonus_item_id?: number | null;
+  bonus_item_code?: string;
   bonus_item_name?: string;
+}
+
+export function normalizeOfferSlabs(rawSlabs: unknown): OfferSlab[] {
+  let list: Array<Record<string, unknown>> = [];
+  if (Array.isArray(rawSlabs)) {
+    list = rawSlabs as Array<Record<string, unknown>>;
+  } else if (typeof rawSlabs === 'string' && rawSlabs.trim()) {
+    try {
+      const parsed = JSON.parse(rawSlabs);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  const normalized: OfferSlab[] = [];
+  for (const s of list) {
+    const minQ = round2(Number(s.min_qty ?? s.min_quantity ?? 0));
+    if (!Number.isFinite(minQ) || minQ <= 0) continue;
+    const rawMax = s.max_qty ?? s.max_quantity;
+    const maxQNum = rawMax !== undefined && rawMax !== null && rawMax !== '' ? round2(Number(rawMax)) : null;
+    const maxQ = maxQNum !== null && maxQNum > 0 ? maxQNum : null;
+    const discPct = round2(Math.max(0, Math.min(100, Number(s.discount_percent ?? 0))));
+    const fixedAmt = round2(Math.max(0, Number(s.fixed_discount_amount ?? s.fixed_discount ?? 0)));
+    const fixedMode = String(s.fixed_discount_mode || 'per_transaction') === 'per_item' ? 'per_item' : 'per_transaction';
+    const bonusQ = round2(Math.max(0, Number(s.bonus_quantity ?? s.bonus_qty ?? 0)));
+    const bonusItemId = s.bonus_item_id ? Number(s.bonus_item_id) : null;
+    normalized.push({
+      min_qty: minQ,
+      max_qty: maxQ,
+      discount_percent: discPct,
+      fixed_discount_amount: fixedAmt,
+      fixed_discount_mode: fixedMode,
+      bonus_quantity: bonusQ,
+      bonus_item_id: bonusItemId,
+      bonus_item_code: String(s.bonus_item_code || '').trim(),
+      bonus_item_name: String(s.bonus_item_name || '').trim(),
+    });
+  }
+  return normalized.sort((a, b) => a.min_qty - b.min_qty);
+}
+
+export function validateOfferSlabs(slabs: OfferSlab[]): string | null {
+  if (slabs.length === 0) {
+    return 'At least one valid slab with Min Qty > 0 is required for Multi-Slab offers.';
+  }
+  const sorted = [...slabs].sort((a, b) => a.min_qty - b.min_qty);
+  for (let i = 0; i < sorted.length; i++) {
+    const cur = sorted[i];
+    if (cur.min_qty <= 0) {
+      return `Slab #${i + 1}: Minimum Quantity must be greater than 0.`;
+    }
+    if (cur.max_qty !== null && cur.max_qty !== undefined && cur.max_qty < cur.min_qty) {
+      return `Slab #${i + 1}: Maximum Quantity (${cur.max_qty}) cannot be less than Minimum Quantity (${cur.min_qty}).`;
+    }
+    const curHasReward =
+      Number(cur.discount_percent || 0) > 0 ||
+      Number(cur.fixed_discount_amount || 0) > 0 ||
+      Number(cur.bonus_quantity || 0) > 0;
+    if (!curHasReward) {
+      return `Slab #${i + 1} (Qty ${cur.min_qty}${cur.max_qty ? `–${cur.max_qty}` : '+'}): Please enter at least one reward (Bonus Qty, Discount %, or Fixed Discount).`;
+    }
+    if (i < sorted.length - 1) {
+      const next = sorted[i + 1];
+      const curEnd = cur.max_qty !== null && cur.max_qty !== undefined ? cur.max_qty : Infinity;
+      if (next.min_qty <= curEnd) {
+        return `Conflicting slabs: Slab ${cur.min_qty}–${cur.max_qty ?? '∞'} overlaps with Slab ${next.min_qty}–${next.max_qty ?? '∞'}.`;
+      }
+    }
+  }
+  return null;
 }
 
 export interface LineOfferEvaluationInput {
@@ -622,6 +696,7 @@ export interface LineOfferEvaluationInput {
   itemCode?: string;
   itemName?: string;
   companyName?: string;
+  categoryName?: string;
   quantity: number;
   tradePrice: number;
   partyAccountId?: number | null;
@@ -629,6 +704,7 @@ export interface LineOfferEvaluationInput {
   townName?: string;
   salesmanId?: number | null;
   invoiceDate?: string;
+  offerRemoved?: boolean;
   manualDiscountPercent?: number | null;
   manualBonusQuantity?: number | null;
   manualOverrideReason?: string;
@@ -640,6 +716,7 @@ export interface LineOfferEvaluationResult {
   item_code: string;
   item_name: string;
   company_name: string;
+  category_name: string;
   sale_quantity: number;
   trade_price: number;
   gross_amount: number;
@@ -648,12 +725,16 @@ export interface LineOfferEvaluationResult {
   offer_code: string;
   offer_name: string;
   offer_type: string;
+  applied_slab_label: string;
   offer_discount_percent: number;
   offer_fixed_discount: number;
+  offer_fixed_discount_mode: string;
   offer_discount_amount: number;
   bonus_quantity: number;
   bonus_item_id: number | null;
+  bonus_item_code: string;
   bonus_item_name: string;
+  is_free_other_item: boolean;
   // Party Discount evaluation
   party_discount_id: number | null;
   party_discount_code: string;
@@ -668,6 +749,7 @@ export interface LineOfferEvaluationResult {
   net_amount: number;
   // FIFO Batch Preview
   fifo_allocation: FIFOAllocationPreviewResult;
+  bonus_item_fifo_allocation?: FIFOAllocationPreviewResult | null;
 }
 
 /**
@@ -679,13 +761,16 @@ export function evaluateLineOfferAndPartyDiscount(
 ): LineOfferEvaluationResult {
   const db = getDatabase();
   const itemRow = db
-    .prepare('SELECT id, item_code, item_name, company_name, packing, trade_price, wholesale_price, retail_price FROM items WHERE id = ?')
+    .prepare(
+      'SELECT id, item_code, item_name, company_name, category, packing, trade_price, wholesale_price, retail_price FROM items WHERE id = ?'
+    )
     .get(input.itemId) as Record<string, any> | undefined;
 
   const itemId = Number(input.itemId);
   const itemCode = String(input.itemCode || itemRow?.item_code || '');
   const itemName = String(input.itemName || itemRow?.item_name || '');
   const companyName = String(input.companyName || itemRow?.company_name || '');
+  const categoryName = String(input.categoryName || itemRow?.category || '');
   const saleQty = round2(Math.max(0, Number(input.quantity || 0)));
   const tradePrice = round2(
     Math.max(
@@ -702,98 +787,172 @@ export function evaluateLineOfferAndPartyDiscount(
   const grossAmount = round2(saleQty * tradePrice);
   const invoiceDate = String(input.invoiceDate || getPakistanDateISO()).slice(0, 10);
 
+  let resolvedTownId = input.townId ? Number(input.townId) : null;
+  let resolvedTownName = String(input.townName || '').trim();
+  if (input.partyAccountId && (!resolvedTownId || !resolvedTownName)) {
+    const partyLoc = db
+      .prepare('SELECT town_id, town_name, city FROM accounts WHERE id = ?')
+      .get(Number(input.partyAccountId)) as
+      | { town_id?: number | null; town_name?: string; city?: string }
+      | undefined;
+    if (partyLoc) {
+      if (!resolvedTownId && partyLoc.town_id) resolvedTownId = Number(partyLoc.town_id);
+      if (!resolvedTownName) resolvedTownName = String(partyLoc.town_name || partyLoc.city || '').trim();
+    }
+  }
+
   const settings = db
     .prepare('SELECT discount_stacking_rule FROM company_settings LIMIT 1')
     .get() as { discount_stacking_rule?: string } | undefined;
   const stackingRule = String(settings?.discount_stacking_rule || 'higher_only');
 
-  // 1. Evaluate Active Trade Offers matching Date, Variant/Item/Company/All, Town, Party, Salesman, and Quantity
+  // 1. Evaluate Active Trade Offers matching Date, Variant/Item/Category/Company/All, Town, Party, Salesman, and Quantity
   const variantId = input.variantId ? Number(input.variantId) : 0;
   const activeOffers = db
     .prepare(`
       SELECT *
       FROM trade_offers
-      WHERE status = 'Active'
+      WHERE LOWER(COALESCE(status, '')) = 'active'
         AND date(start_date) <= date(?)
         AND date(end_date) >= date(?)
       ORDER BY
         CASE
           WHEN scope_type = 'item' AND item_id = ? AND variant_id IS NOT NULL AND variant_id = ? THEN 0
           WHEN scope_type = 'item' AND item_id = ? AND (variant_id IS NULL OR variant_id = 0) THEN 1
-          WHEN scope_type = 'company' AND LOWER(company_name) = LOWER(?) THEN 2
-          WHEN scope_type = 'all_items' THEN 3
-          ELSE 4
+          WHEN scope_type = 'category' AND LOWER(TRIM(COALESCE(category_name, ''))) = LOWER(TRIM(?)) AND TRIM(?) != '' THEN 2
+          WHEN scope_type = 'company' AND LOWER(TRIM(COALESCE(company_name, ''))) = LOWER(TRIM(?)) AND TRIM(?) != '' THEN 3
+          WHEN scope_type = 'all_items' THEN 4
+          ELSE 5
         END ASC,
         min_quantity DESC,
         id DESC
     `)
-    .all(invoiceDate, invoiceDate, itemId, variantId, itemId, companyName) as Array<Record<string, any>>;
+    .all(
+      invoiceDate,
+      invoiceDate,
+      itemId,
+      variantId,
+      itemId,
+      categoryName,
+      categoryName,
+      companyName,
+      companyName
+    ) as Array<Record<string, any>>;
 
   let matchedOffer: Record<string, any> | null = null;
+  let appliedSlabLabel = '';
   let offerDiscPct = 0;
   let offerFixedDisc = 0;
+  let offerFixedMode: 'per_transaction' | 'per_item' = 'per_transaction';
   let offerDiscAmt = 0;
   let bonusQty = 0;
   let bonusItemId: number | null = null;
+  let bonusItemCode = '';
   let bonusItemName = '';
 
-  if (saleQty > 0) {
+  if (saleQty > 0 && !input.offerRemoved) {
     for (const offer of activeOffers) {
+      // Skip purchase-only supplier schemes during Sales evaluation
+      const schemeScope = String(offer.scheme_scope || '').trim().toLowerCase();
+      if (schemeScope === 'purchase') {
+        continue;
+      }
+
       // Scope check
-      const scope = String(offer.scope_type || 'item');
-      if (scope === 'item' && Number(offer.item_id) !== itemId && String(offer.item_code || '').toLowerCase() !== itemCode.toLowerCase()) {
+      const scope = String(offer.scope_type || 'item').toLowerCase();
+      if (
+        scope === 'item' &&
+        Number(offer.item_id) !== itemId &&
+        String(offer.item_code || '').toLowerCase() !== itemCode.toLowerCase()
+      ) {
         continue;
       }
       if (scope === 'item' && offer.variant_id && Number(offer.variant_id) > 0 && Number(offer.variant_id) !== variantId) {
         continue;
       }
-      if (scope === 'company' && String(offer.company_name || '').toLowerCase() !== companyName.toLowerCase()) {
+      if (
+        scope === 'category' &&
+        (!categoryName ||
+          String(offer.category_name || '').trim().toLowerCase() !== categoryName.trim().toLowerCase())
+      ) {
+        continue;
+      }
+      if (
+        scope === 'company' &&
+        (!companyName ||
+          String(offer.company_name || '').trim().toLowerCase() !== companyName.trim().toLowerCase())
+      ) {
         continue;
       }
 
-      // Optional Territory / Party / Salesman filters
-      if (offer.town_id && input.townId && Number(offer.town_id) !== Number(input.townId)) {
-        continue;
+      // Optional Territory / Party / Salesman filters (strict: if offer specifies restriction, customer must match)
+      if (offer.town_id && Number(offer.town_id) > 0) {
+        if (!resolvedTownId || Number(offer.town_id) !== Number(resolvedTownId)) continue;
       }
-      if (offer.town_name && input.townName && String(offer.town_name).toLowerCase() !== String(input.townName).toLowerCase()) {
-        continue;
-      }
-      if (offer.party_account_id && Number(offer.party_account_id) !== Number(input.partyAccountId || 0)) {
-        continue;
-      }
-      if (offer.salesman_id && Number(offer.salesman_id) !== Number(input.salesmanId || 0)) {
-        continue;
-      }
-
-      const offerType = String(offer.offer_type || 'percentage_discount');
-
-      if (offerType === 'slab_based') {
-        let slabs: OfferSlab[] = [];
-        try {
-          slabs = JSON.parse(String(offer.slabs_json || '[]'));
-        } catch {
-          slabs = [];
+      if (offer.town_name && String(offer.town_name).trim() !== '') {
+        if (
+          !resolvedTownName ||
+          String(offer.town_name).trim().toLowerCase() !== resolvedTownName.toLowerCase()
+        ) {
+          continue;
         }
-        // Sort slabs by min_qty descending so highest qualifying slab matches
+      }
+      if (offer.party_account_id && Number(offer.party_account_id) > 0) {
+        if (Number(offer.party_account_id) !== Number(input.partyAccountId || 0)) continue;
+      }
+      if (offer.salesman_id && Number(offer.salesman_id) > 0) {
+        if (Number(offer.salesman_id) !== Number(input.salesmanId || 0)) continue;
+      }
+
+      const offerType = String(offer.offer_type || 'percentage_discount').toLowerCase();
+      const allowCombined = Number(offer.allow_combined_rewards || 0) === 1 || offerType === 'combined';
+
+      if (offerType === 'slab_based' || offerType === 'slab_offer') {
+        const slabs = normalizeOfferSlabs(offer.slabs_json);
+        // Sort slabs by min_qty descending so highest qualifying slab matches cleanly
         const sortedSlabs = [...slabs].sort((a, b) => Number(b.min_qty || 0) - Number(a.min_qty || 0));
         const matchingSlab = sortedSlabs.find((sl) => {
           const minQ = Number(sl.min_qty || 0);
-          const maxQ = sl.max_qty !== undefined && sl.max_qty !== null && Number(sl.max_qty) > 0 ? Number(sl.max_qty) : null;
+          const maxQ =
+            sl.max_qty !== undefined && sl.max_qty !== null && Number(sl.max_qty) > 0
+              ? Number(sl.max_qty)
+              : null;
           return saleQty >= minQ && (maxQ === null || saleQty <= maxQ);
         });
 
         if (matchingSlab) {
           matchedOffer = offer;
           offerDiscPct = round2(Number(matchingSlab.discount_percent || 0));
-          offerFixedDisc = round2(Number(matchingSlab.fixed_discount_amount || 0));
-          offerDiscAmt = round2((grossAmount * offerDiscPct) / 100 + offerFixedDisc);
+          const rawSlabFixed = round2(Number(matchingSlab.fixed_discount_amount || 0));
+          offerFixedMode =
+            matchingSlab.fixed_discount_mode === 'per_item' ||
+            String(offer.fixed_discount_mode || '') === 'per_item'
+              ? 'per_item'
+              : 'per_transaction';
+          offerFixedDisc =
+            offerFixedMode === 'per_item' ? round2(rawSlabFixed * saleQty) : rawSlabFixed;
+          offerDiscAmt = round2(
+            Math.min(grossAmount, (grossAmount * offerDiscPct) / 100 + offerFixedDisc)
+          );
           bonusQty = round2(Number(matchingSlab.bonus_quantity || 0));
-          bonusItemId = matchingSlab.bonus_item_id ? Number(matchingSlab.bonus_item_id) : itemId;
-          bonusItemName = String(matchingSlab.bonus_item_name || itemName);
+          bonusItemId = matchingSlab.bonus_item_id
+            ? Number(matchingSlab.bonus_item_id)
+            : offer.bonus_item_id
+            ? Number(offer.bonus_item_id)
+            : itemId;
+          bonusItemCode = String(matchingSlab.bonus_item_code || '');
+          bonusItemName = String(matchingSlab.bonus_item_name || '');
+
+          const parts: string[] = [];
+          if (bonusQty > 0) parts.push(`+${bonusQty} Bonus`);
+          if (offerDiscPct > 0) parts.push(`${offerDiscPct}% Disc`);
+          if (offerFixedDisc > 0) parts.push(`Rs.${offerFixedDisc} Off`);
+          const rangeText = `${matchingSlab.min_qty}${matchingSlab.max_qty ? `–${matchingSlab.max_qty}` : '+'}`;
+          appliedSlabLabel = `Slab ${rangeText}${parts.length > 0 ? `: ${parts.join(' + ')}` : ''}`;
           break;
         }
       } else {
-        const minQ = Number(offer.min_quantity || 1);
+        const minQ = Math.max(1, Number(offer.min_quantity || 1));
         const maxQ =
           offer.max_quantity !== undefined && offer.max_quantity !== null && Number(offer.max_quantity) > 0
             ? Number(offer.max_quantity)
@@ -804,23 +963,96 @@ export function evaluateLineOfferAndPartyDiscount(
         matchedOffer = offer;
         if (offerType === 'percentage_discount') {
           offerDiscPct = round2(Number(offer.discount_percent || 0));
-          offerDiscAmt = round2((grossAmount * offerDiscPct) / 100);
+          offerDiscAmt = round2(Math.min(grossAmount, (grossAmount * offerDiscPct) / 100));
+          appliedSlabLabel = `Qty ${minQ}+: ${offerDiscPct}% Off`;
         } else if (offerType === 'fixed_discount') {
-          offerFixedDisc = round2(Number(offer.fixed_discount_amount || 0));
+          const rawFixed = round2(Number(offer.fixed_discount_amount || 0));
+          offerFixedMode =
+            String(offer.fixed_discount_mode || 'per_transaction') === 'per_item'
+              ? 'per_item'
+              : 'per_transaction';
+          offerFixedDisc = offerFixedMode === 'per_item' ? round2(rawFixed * saleQty) : rawFixed;
           offerDiscAmt = round2(Math.min(grossAmount, offerFixedDisc));
-          offerDiscPct = grossAmount > 0 ? round2((offerDiscAmt / grossAmount) * 100) : 0;
-        } else if (offerType === 'bonus_quantity') {
-          // If no max_quantity is set, check if there is a higher tier offer for the same item first (already sorted by min_quantity DESC!)
-          const baseBonus = Number(offer.bonus_quantity || 0);
+          offerDiscPct = 0; // Keep % at 0 so fixed discount is not double-counted or rounded inaccurately
+          appliedSlabLabel =
+            offerFixedMode === 'per_item'
+              ? `Rs.${rawFixed}/unit Off (Total Rs.${offerDiscAmt})`
+              : `Rs.${offerDiscAmt} Fixed Off`;
+        } else if (
+          offerType === 'bonus_quantity' ||
+          offerType === 'free_item' ||
+          offerType === 'gift_offer' ||
+          offerType === 'combined'
+        ) {
+          let baseBonus = Number(offer.bonus_quantity || 0);
+          let fallbackGiftItemId: number | null = null;
+          let fallbackGiftItemCode = '';
+          let fallbackGiftItemName = '';
+          if (baseBonus <= 0 || !offer.bonus_item_id) {
+            try {
+              const gifts = JSON.parse(String(offer.gift_items_json || '[]'));
+              if (Array.isArray(gifts) && gifts.length > 0) {
+                const g0 = gifts[0];
+                if (baseBonus <= 0) baseBonus = Number(g0.gift_quantity || 0);
+                if (g0.gift_item_id) fallbackGiftItemId = Number(g0.gift_item_id);
+                if (g0.gift_item_code) fallbackGiftItemCode = String(g0.gift_item_code);
+                if (g0.gift_item_name) fallbackGiftItemName = String(g0.gift_item_name);
+              }
+            } catch {
+              // ignore parse failure
+            }
+          }
           const multiplier = maxQ === null && minQ > 0 ? Math.floor(saleQty / minQ) : 1;
           bonusQty = round2(baseBonus * Math.max(1, multiplier));
-          bonusItemId = offer.bonus_item_id ? Number(offer.bonus_item_id) : itemId;
-          bonusItemName = String(offer.bonus_item_name || itemName);
-          // Optional accompanying discount on bonus offer
-          offerDiscPct = round2(Number(offer.discount_percent || 0));
-          offerDiscAmt = round2((grossAmount * offerDiscPct) / 100);
+          bonusItemId = offer.bonus_item_id
+            ? Number(offer.bonus_item_id)
+            : fallbackGiftItemId || itemId;
+          bonusItemCode = String(offer.bonus_item_code || fallbackGiftItemCode || '');
+          bonusItemName = String(offer.bonus_item_name || fallbackGiftItemName || '');
+
+          if (allowCombined) {
+            offerDiscPct = round2(Number(offer.discount_percent || 0));
+            const rawFixed = round2(Number(offer.fixed_discount_amount || 0));
+            offerFixedMode =
+              String(offer.fixed_discount_mode || 'per_transaction') === 'per_item'
+                ? 'per_item'
+                : 'per_transaction';
+            offerFixedDisc = offerFixedMode === 'per_item' ? round2(rawFixed * saleQty) : rawFixed;
+            offerDiscAmt = round2(
+              Math.min(grossAmount, (grossAmount * offerDiscPct) / 100 + offerFixedDisc)
+            );
+          }
+
+          const parts: string[] = [];
+          if (bonusQty > 0) {
+            parts.push(
+              bonusItemId && bonusItemId !== itemId
+                ? `+${bonusQty} Free ${bonusItemName || 'Gift Item'}`
+                : `${minQ}+${baseBonus} (+${bonusQty} Bonus)`
+            );
+          }
+          if (offerDiscPct > 0) parts.push(`${offerDiscPct}% Off`);
+          if (offerFixedDisc > 0) parts.push(`Rs.${offerFixedDisc} Off`);
+          appliedSlabLabel = parts.join(' + ');
         }
         break;
+      }
+    }
+  }
+
+  // Resolve full bonus item details if bonusItemId differs from main itemId
+  if (bonusQty > 0) {
+    if (!bonusItemId) bonusItemId = itemId;
+    if (bonusItemId === itemId) {
+      bonusItemCode = bonusItemCode || itemCode;
+      bonusItemName = bonusItemName || itemName;
+    } else if (!bonusItemName || !bonusItemCode) {
+      const bRow = db
+        .prepare('SELECT item_code, item_name FROM items WHERE id = ?')
+        .get(bonusItemId) as { item_code?: string; item_name?: string } | undefined;
+      if (bRow) {
+        bonusItemCode = bonusItemCode || String(bRow.item_code || '');
+        bonusItemName = bonusItemName || String(bRow.item_name || '');
       }
     }
   }
@@ -837,7 +1069,7 @@ export function evaluateLineOfferAndPartyDiscount(
         SELECT *
         FROM party_discounts
         WHERE party_account_id = ?
-          AND status = 'Active'
+          AND LOWER(COALESCE(status, '')) = 'active'
           AND (start_date IS NULL OR start_date = '' OR date(start_date) <= date(?))
           AND (end_date IS NULL OR end_date = '' OR date(end_date) >= date(?))
         ORDER BY
@@ -850,11 +1082,23 @@ export function evaluateLineOfferAndPartyDiscount(
           END ASC,
           id DESC
       `)
-      .all(Number(input.partyAccountId), invoiceDate, invoiceDate, itemId, variantId, itemId, companyName) as Array<Record<string, any>>;
+      .all(
+        Number(input.partyAccountId),
+        invoiceDate,
+        invoiceDate,
+        itemId,
+        variantId,
+        itemId,
+        companyName
+      ) as Array<Record<string, any>>;
 
     for (const pd of partyDiscounts) {
       const scope = String(pd.scope_type || 'item');
-      if (scope === 'item' && Number(pd.item_id) !== itemId && String(pd.item_code || '').toLowerCase() !== itemCode.toLowerCase()) {
+      if (
+        scope === 'item' &&
+        Number(pd.item_id) !== itemId &&
+        String(pd.item_code || '').toLowerCase() !== itemCode.toLowerCase()
+      ) {
         continue;
       }
       if (scope === 'item' && pd.variant_id && Number(pd.variant_id) > 0 && Number(pd.variant_id) !== variantId) {
@@ -867,9 +1111,6 @@ export function evaluateLineOfferAndPartyDiscount(
       partyDiscPct = round2(Number(pd.discount_percent || 0));
       partyFixedDisc = round2(Number(pd.fixed_discount_amount || 0));
       partyDiscAmt = round2(Math.min(grossAmount, (grossAmount * partyDiscPct) / 100 + partyFixedDisc));
-      if (partyFixedDisc > 0 && partyDiscPct === 0 && grossAmount > 0) {
-        partyDiscPct = round2((partyDiscAmt / grossAmount) * 100);
-      }
       break;
     }
   }
@@ -879,6 +1120,7 @@ export function evaluateLineOfferAndPartyDiscount(
   let effectiveDiscPct = 0;
   let totalDiscountAmt = 0;
   let finalOfferDiscPct = 0;
+  let finalOfferFixedDisc = 0;
   let finalOfferDiscAmt = 0;
   let finalPartyDiscPct = 0;
   let finalPartyDiscAmt = 0;
@@ -896,6 +1138,7 @@ export function evaluateLineOfferAndPartyDiscount(
     if (stackingRule === 'combine_both') {
       appliedSource = 'COMBINED';
       finalOfferDiscPct = offerDiscPct;
+      finalOfferFixedDisc = offerFixedDisc;
       finalOfferDiscAmt = offerDiscAmt;
       finalPartyDiscPct = partyDiscPct;
       finalPartyDiscAmt = partyDiscAmt;
@@ -904,15 +1147,18 @@ export function evaluateLineOfferAndPartyDiscount(
     } else if (stackingRule === 'offer_priority') {
       appliedSource = 'TRADE_OFFER';
       finalOfferDiscPct = offerDiscPct;
+      finalOfferFixedDisc = offerFixedDisc;
       finalOfferDiscAmt = offerDiscAmt;
       totalDiscountAmt = offerDiscAmt;
-      effectiveDiscPct = offerDiscPct;
+      effectiveDiscPct =
+        offerDiscPct > 0 ? offerDiscPct : grossAmount > 0 ? round2((offerDiscAmt / grossAmount) * 100) : 0;
     } else if (stackingRule === 'party_priority') {
       appliedSource = 'PARTY_DISCOUNT';
       finalPartyDiscPct = partyDiscPct;
       finalPartyDiscAmt = partyDiscAmt;
       totalDiscountAmt = partyDiscAmt;
-      effectiveDiscPct = partyDiscPct;
+      effectiveDiscPct =
+        partyDiscPct > 0 ? partyDiscPct : grossAmount > 0 ? round2((partyDiscAmt / grossAmount) * 100) : 0;
     } else {
       // Default: 'higher_only' — apply whichever gives the higher discount
       if (partyDiscAmt > offerDiscAmt) {
@@ -920,27 +1166,33 @@ export function evaluateLineOfferAndPartyDiscount(
         finalPartyDiscPct = partyDiscPct;
         finalPartyDiscAmt = partyDiscAmt;
         totalDiscountAmt = partyDiscAmt;
-        effectiveDiscPct = partyDiscPct;
+        effectiveDiscPct =
+          partyDiscPct > 0 ? partyDiscPct : grossAmount > 0 ? round2((partyDiscAmt / grossAmount) * 100) : 0;
       } else {
         appliedSource = 'TRADE_OFFER';
         finalOfferDiscPct = offerDiscPct;
+        finalOfferFixedDisc = offerFixedDisc;
         finalOfferDiscAmt = offerDiscAmt;
         totalDiscountAmt = offerDiscAmt;
-        effectiveDiscPct = offerDiscPct;
+        effectiveDiscPct =
+          offerDiscPct > 0 ? offerDiscPct : grossAmount > 0 ? round2((offerDiscAmt / grossAmount) * 100) : 0;
       }
     }
   } else if (offerDiscAmt > 0) {
     appliedSource = 'TRADE_OFFER';
     finalOfferDiscPct = offerDiscPct;
+    finalOfferFixedDisc = offerFixedDisc;
     finalOfferDiscAmt = offerDiscAmt;
     totalDiscountAmt = offerDiscAmt;
-    effectiveDiscPct = offerDiscPct;
+    effectiveDiscPct =
+      offerDiscPct > 0 ? offerDiscPct : grossAmount > 0 ? round2((offerDiscAmt / grossAmount) * 100) : 0;
   } else if (partyDiscAmt > 0) {
     appliedSource = 'PARTY_DISCOUNT';
     finalPartyDiscPct = partyDiscPct;
     finalPartyDiscAmt = partyDiscAmt;
     totalDiscountAmt = partyDiscAmt;
-    effectiveDiscPct = partyDiscPct;
+    effectiveDiscPct =
+      partyDiscPct > 0 ? partyDiscPct : grossAmount > 0 ? round2((partyDiscAmt / grossAmount) * 100) : 0;
   } else if (bonusQty > 0) {
     appliedSource = 'TRADE_OFFER';
   }
@@ -951,8 +1203,9 @@ export function evaluateLineOfferAndPartyDiscount(
 
   const netAmount = round2(Math.max(0, grossAmount - totalDiscountAmt));
 
-  // 4. Preview FIFO batch allocation for saleQty + bonusQty (if bonus is same item)
-  const sameItemBonus = !bonusItemId || bonusItemId === itemId ? bonusQty : 0;
+  // 4. Preview FIFO batch allocation for saleQty + bonusQty (if bonus is same item), and separate preview if bonus is Item B
+  const isFreeOtherItem = Boolean(bonusQty > 0 && bonusItemId && bonusItemId !== itemId);
+  const sameItemBonus = !isFreeOtherItem ? bonusQty : 0;
   const fifoAllocation = previewFIFOAllocation({
     itemId,
     variantId: input.variantId,
@@ -961,11 +1214,21 @@ export function evaluateLineOfferAndPartyDiscount(
     preferredInventoryId: input.preferredInventoryId,
   });
 
+  const bonusItemFifoAllocation =
+    isFreeOtherItem && bonusItemId
+      ? previewFIFOAllocation({
+          itemId: bonusItemId,
+          saleQtyPacks: 0,
+          bonusQtyPacks: bonusQty,
+        })
+      : null;
+
   return {
     item_id: itemId,
     item_code: itemCode,
     item_name: itemName,
     company_name: companyName,
+    category_name: categoryName,
     sale_quantity: saleQty,
     trade_price: tradePrice,
     gross_amount: grossAmount,
@@ -973,12 +1236,16 @@ export function evaluateLineOfferAndPartyDiscount(
     offer_code: matchedOffer ? String(matchedOffer.offer_code || '') : '',
     offer_name: matchedOffer ? String(matchedOffer.offer_name || '') : '',
     offer_type: matchedOffer ? String(matchedOffer.offer_type || '') : '',
+    applied_slab_label: appliedSlabLabel,
     offer_discount_percent: finalOfferDiscPct,
-    offer_fixed_discount: offerFixedDisc,
+    offer_fixed_discount: finalOfferFixedDisc,
+    offer_fixed_discount_mode: offerFixedMode,
     offer_discount_amount: finalOfferDiscAmt,
     bonus_quantity: bonusQty,
     bonus_item_id: bonusQty > 0 ? bonusItemId || itemId : null,
+    bonus_item_code: bonusQty > 0 ? bonusItemCode || itemCode : '',
     bonus_item_name: bonusQty > 0 ? bonusItemName || itemName : '',
+    is_free_other_item: isFreeOtherItem,
     party_discount_id: matchedPartyDiscount ? Number(matchedPartyDiscount.id) : null,
     party_discount_code: matchedPartyDiscount ? String(matchedPartyDiscount.discount_code || '') : '',
     party_discount_percent: finalPartyDiscPct,
@@ -990,5 +1257,6 @@ export function evaluateLineOfferAndPartyDiscount(
     total_discount_amount: totalDiscountAmt,
     net_amount: netAmount,
     fifo_allocation: fifoAllocation,
+    bonus_item_fifo_allocation: bonusItemFifoAllocation,
   };
 }

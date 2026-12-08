@@ -19,6 +19,7 @@ import {
   createNumberedAbrarBackup,
   stageAndVerifyUploadedBackup,
   restoreDatabaseFromBackup,
+  resolveBackupFilePath,
   listBackups,
 } from '../services/backupService.ts';
 import {
@@ -29,6 +30,8 @@ import {
   previewFIFOAllocation,
   recordBatchStockMovement,
   evaluateLineOfferAndPartyDiscount,
+  normalizeOfferSlabs,
+  validateOfferSlabs,
 } from '../services/fifoAndOfferEngine.ts';
 import {
   resetCloudPersistenceState,
@@ -1128,6 +1131,102 @@ function normalizeOfferGiftItems(
   return result;
 }
 
+function normalizeOfferType(raw: unknown): string {
+  const s = String(raw || 'percentage_discount').trim().toLowerCase();
+  if (s.includes('slab')) return 'slab_based';
+  if (s.includes('comb')) return 'combined';
+  if (s === 'free_item' || s === 'gift_offer' || s.includes('free_item') || s.includes('gift')) return 'free_item';
+  if (s.includes('bonus')) return 'bonus_quantity';
+  if (s.includes('fix') || s.includes('flat')) return 'fixed_discount';
+  return 'percentage_discount';
+}
+
+function normalizeOfferScope(raw: unknown, itemId: number | null, categoryName: string, companyName: string): string {
+  const s = String(raw || (itemId ? 'item' : categoryName ? 'category' : companyName ? 'company' : 'all_items'))
+    .trim()
+    .toLowerCase();
+  if (s.includes('all')) return 'all_items';
+  if (s.includes('cat')) return 'category';
+  if (s.includes('comp')) return 'company';
+  return 'item';
+}
+
+function normalizeOfferStatus(raw: unknown): 'Active' | 'Inactive' {
+  const s = String(raw || 'Active').trim().toLowerCase();
+  return s === 'inactive' || s === 'disabled' ? 'Inactive' : 'Active';
+}
+
+function checkOverlappingActiveOffer(
+  db: ReturnType<typeof getDatabase>,
+  candidate: {
+    status: string;
+    startDate: string;
+    endDate: string;
+    scopeType: string;
+    schemeScope: string;
+    itemId: number | null;
+    variantId: number | null;
+    categoryName: string;
+    companyName: string;
+    partyAccountId: number | null;
+    townName: string;
+    townId: number | null;
+  },
+  excludeOfferId?: number | null
+): string | null {
+  if (candidate.status !== 'Active') return null;
+
+  const existing = db
+    .prepare(
+      `SELECT * FROM trade_offers
+       WHERE LOWER(COALESCE(status, '')) = 'active'
+         AND (? IS NULL OR id != ?)
+         AND NOT (date(end_date) < date(?) OR date(start_date) > date(?))`
+    )
+    .all(excludeOfferId || null, excludeOfferId || null, candidate.startDate, candidate.endDate) as Array<
+    Record<string, unknown>
+  >;
+
+  const candScheme = String(candidate.schemeScope || 'purchase_and_sales').toLowerCase();
+  const candTown = String(candidate.townName || '').trim().toLowerCase();
+  const candCategory = String(candidate.categoryName || '').trim().toLowerCase();
+  const candCompany = String(candidate.companyName || '').trim().toLowerCase();
+
+  for (const row of existing) {
+    const rowScheme = String(row.scheme_scope || 'purchase_and_sales').toLowerCase();
+    const schemeOverlaps =
+      candScheme.includes('and') ||
+      rowScheme.includes('and') ||
+      (candScheme === 'sales' && rowScheme === 'sales') ||
+      (candScheme === 'purchase' && rowScheme === 'purchase');
+    if (!schemeOverlaps) continue;
+
+    const rowScope = String(row.scope_type || 'item').toLowerCase();
+    if (rowScope !== candidate.scopeType) continue;
+
+    if (candidate.scopeType === 'item') {
+      if (Number(row.item_id || 0) !== Number(candidate.itemId || 0)) continue;
+      if (Number(row.variant_id || 0) !== Number(candidate.variantId || 0)) continue;
+    } else if (candidate.scopeType === 'category') {
+      if (String(row.category_name || '').trim().toLowerCase() !== candCategory) continue;
+    } else if (candidate.scopeType === 'company') {
+      if (String(row.company_name || '').trim().toLowerCase() !== candCompany) continue;
+    }
+
+    const rowParty = row.party_account_id ? Number(row.party_account_id) : null;
+    if ((rowParty || null) !== (candidate.partyAccountId || null)) continue;
+
+    const rowTownId = row.town_id ? Number(row.town_id) : null;
+    const rowTownName = String(row.town_name || '').trim().toLowerCase();
+    if ((rowTownId || null) !== (candidate.townId || null)) continue;
+    if (rowTownName !== candTown) continue;
+
+    return `Overlapping active deal exists (${row.offer_code}: "${row.offer_name}", ${row.start_date} to ${row.end_date}). Deactivate or adjust dates first.`;
+  }
+
+  return null;
+}
+
 enhancementsRouter.get('/offers', authenticateToken, (_req, res) => {
   try {
     const db = getDatabase();
@@ -1140,7 +1239,7 @@ enhancementsRouter.get('/offers', authenticateToken, (_req, res) => {
       const startDate = String(r.start_date || '').slice(0, 10);
       const endDate = String(r.end_date || '').slice(0, 10);
       let lifecycle: 'Active' | 'Upcoming' | 'Expired' | 'Inactive' = 'Active';
-      if (String(r.status) === 'Inactive') {
+      if (String(r.status) === 'Inactive' || String(r.status) === 'Disabled') {
         lifecycle = 'Inactive';
       } else if (endDate && endDate < today) {
         lifecycle = 'Expired';
@@ -1150,12 +1249,7 @@ enhancementsRouter.get('/offers', authenticateToken, (_req, res) => {
         lifecycle = 'Active';
       }
 
-      let slabs = [];
-      try {
-        slabs = JSON.parse(String(r.slabs_json || '[]'));
-      } catch {
-        slabs = [];
-      }
+      const slabs = normalizeOfferSlabs(r.slabs_json);
 
       const giftItems = normalizeOfferGiftItems(
         db,
@@ -1167,6 +1261,7 @@ enhancementsRouter.get('/offers', authenticateToken, (_req, res) => {
       return {
         ...r,
         lifecycle_status: lifecycle,
+        computed_status: lifecycle,
         slabs,
         gift_items: giftItems,
       };
@@ -1200,6 +1295,15 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
       });
     }
 
+    const startDate = String(body.start_date).slice(0, 10);
+    const endDate = String(body.end_date).slice(0, 10);
+    if (startDate > endDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'End Date cannot be earlier than Start Date.',
+      });
+    }
+
     const clientTxId = body.client_tx_id ? String(body.client_tx_id).trim() : null;
     if (clientTxId) {
       const existingByTx = db
@@ -1222,8 +1326,57 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
 
     const itemId = body.item_id ? Number(body.item_id) : null;
     const itemRow = itemId
-      ? (db.prepare('SELECT item_code, item_name, company_name FROM items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined)
+      ? (db.prepare('SELECT item_code, item_name, company_name, category FROM items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined)
       : undefined;
+
+    const categoryNameInput = String(body.category_name || itemRow?.category || '').trim();
+    const companyNameInput = String(body.company_name || itemRow?.company_name || '').trim();
+    const scopeType = normalizeOfferScope(
+      body.scope_type ?? body.applicability_type,
+      itemId,
+      categoryNameInput,
+      companyNameInput
+    );
+    const offerType = normalizeOfferType(body.offer_type);
+    const status = normalizeOfferStatus(body.status);
+
+    if (scopeType === 'item' && !itemId) {
+      return res.status(400).json({ success: false, error: 'Please select an Item for item-level offer.' });
+    }
+    if (scopeType === 'category' && !categoryNameInput) {
+      return res.status(400).json({ success: false, error: 'Please select a Category for category-level offer.' });
+    }
+    if (scopeType === 'company' && !companyNameInput) {
+      return res.status(400).json({ success: false, error: 'Please select a Company for company-level offer.' });
+    }
+
+    const normalizedSlabs = normalizeOfferSlabs(body.slabs ?? body.slabs_json);
+    if (offerType === 'slab_based') {
+      const slabErr = validateOfferSlabs(normalizedSlabs);
+      if (slabErr) {
+        return res.status(400).json({ success: false, error: slabErr });
+      }
+    }
+
+    const minQuantity = Math.max(
+      1,
+      Number(body.min_quantity ?? body.min_qty ?? body.buy_qty ?? (normalizedSlabs[0]?.min_qty || 1))
+    );
+    const maxQuantity =
+      body.max_quantity !== undefined && body.max_quantity !== null && body.max_quantity !== '' && Number(body.max_quantity) > 0
+        ? Number(body.max_quantity)
+        : null;
+    if (maxQuantity !== null && maxQuantity < minQuantity) {
+      return res.status(400).json({
+        success: false,
+        error: `Maximum Quantity (${maxQuantity}) cannot be less than Minimum Quantity (${minQuantity}).`,
+      });
+    }
+
+    const discountPercent = round2(Math.max(0, Math.min(100, Number(body.discount_percent || 0))));
+    const fixedDiscountAmount = round2(Math.max(0, Number(body.fixed_discount_amount ?? body.flat_discount_amount ?? 0)));
+    const fixedDiscountMode = String(body.fixed_discount_mode || 'per_transaction') === 'per_item' ? 'per_item' : 'per_transaction';
+    const allowCombinedRewards = body.allow_combined_rewards || offerType === 'combined' ? 1 : 0;
 
     const normalizedGifts = normalizeOfferGiftItems(
       db,
@@ -1246,6 +1399,7 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
     const townRow = townId
       ? (db.prepare('SELECT town_name FROM towns WHERE id = ?').get(townId) as { town_name: string } | undefined)
       : undefined;
+    const townName = String(body.town_name || townRow?.town_name || '').trim();
 
     const partyId = body.party_account_id || body.party_id ? Number(body.party_account_id || body.party_id) : null;
     const partyRow = partyId
@@ -1262,23 +1416,6 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
       ? (db.prepare('SELECT full_name, name FROM salesmen WHERE id = ?').get(salesmanId) as { full_name: string; name: string } | undefined)
       : undefined;
 
-    // Normalize offer_type and scope_type
-    const rawOfferType = String(body.offer_type || 'percentage_discount').toLowerCase();
-    const offerType = rawOfferType.includes('slab')
-      ? 'slab_based'
-      : rawOfferType.includes('bonus') || rawOfferType.includes('gift')
-      ? 'bonus_quantity'
-      : rawOfferType.includes('fix') || rawOfferType.includes('flat')
-      ? 'fixed_discount'
-      : 'percentage_discount';
-
-    const rawScope = String(body.scope_type || body.applicability_type || (itemId ? 'item' : body.company_name ? 'company' : 'all_items')).toLowerCase();
-    const scopeType = rawScope.includes('all')
-      ? 'all_items'
-      : rawScope.includes('comp')
-      ? 'company'
-      : 'item';
-
     const variantId = scopeType === 'item' && body.variant_id ? Number(body.variant_id) : null;
     const variantRow = variantId
       ? (db
@@ -1288,60 +1425,84 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
 
     const effectiveBonusQty =
       Number(body.bonus_quantity ?? body.bonus_qty ?? 0) > 0
-        ? Number(body.bonus_quantity ?? body.bonus_qty ?? 0)
+        ? round2(Number(body.bonus_quantity ?? body.bonus_qty ?? 0))
         : primaryGift
         ? primaryGift.gift_quantity
         : 0;
+
+    const schemeScope = String(body.scheme_scope || 'purchase_and_sales');
+
+    const overlapErr = checkOverlappingActiveOffer(db, {
+      status,
+      startDate,
+      endDate,
+      scopeType,
+      schemeScope,
+      itemId: scopeType === 'item' ? itemId : null,
+      variantId: variantRow ? variantRow.id : null,
+      categoryName: scopeType === 'category' ? categoryNameInput : '',
+      companyName: scopeType === 'company' ? companyNameInput : '',
+      partyAccountId: partyId,
+      townName,
+      townId,
+    });
+    if (overlapErr) {
+      return res.status(400).json({ success: false, error: overlapErr });
+    }
 
     const ins = db
       .prepare(
         `INSERT INTO trade_offers (
           offer_code, offer_name, offer_type, scope_type,
-          company_name, item_id, item_code, item_name,
+          company_name, category_name, item_id, item_code, item_name,
           variant_id, variant_code, variant_name,
           town_id, town_name, party_account_id, party_name,
           supplier_account_id, supplier_name, deal_conditions, scheme_scope,
           salesman_id, salesman_name,
           min_quantity, max_quantity, discount_percent, fixed_discount_amount,
+          fixed_discount_mode, allow_combined_rewards,
           bonus_quantity, bonus_item_id, bonus_item_code, bonus_item_name,
           slabs_json, gift_items_json, start_date, end_date, status, remarks, created_by, client_tx_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         String(offerCode).trim(),
         String(body.offer_name).trim(),
         offerType,
         scopeType,
-        String(body.company_name || itemRow?.company_name || '').trim(),
-        itemId,
-        String(body.item_code || itemRow?.item_code || ''),
-        String(body.item_name || itemRow?.item_name || ''),
+        scopeType === 'company' ? companyNameInput : String(itemRow?.company_name || companyNameInput).trim(),
+        scopeType === 'category' ? categoryNameInput : '',
+        scopeType === 'item' ? itemId : null,
+        scopeType === 'item' ? String(body.item_code || itemRow?.item_code || '') : '',
+        scopeType === 'item' ? String(body.item_name || itemRow?.item_name || '') : '',
         variantRow ? variantRow.id : null,
         variantRow ? (String(body.variant_code || variantRow.variant_code || '').trim() || null) : null,
         variantRow ? (String(body.variant_name || variantRow.variant_name || '').trim() || null) : null,
         townId,
-        String(body.town_name || townRow?.town_name || ''),
+        townName,
         partyId,
         String(body.party_name || partyRow?.account_name || ''),
         supplierId,
         String(body.supplier_name || supplierRow?.account_name || ''),
         String(body.deal_conditions || ''),
-        String(body.scheme_scope || 'Sales & Purchase'),
+        schemeScope,
         salesmanId,
         String(body.salesman_name || salesmanRow?.full_name || salesmanRow?.name || ''),
-        Number(body.min_quantity ?? body.min_qty ?? body.buy_qty ?? 1),
-        body.max_quantity ? Number(body.max_quantity) : null,
-        Number(body.discount_percent || 0),
-        Number(body.fixed_discount_amount ?? body.flat_discount_amount ?? 0),
+        minQuantity,
+        maxQuantity,
+        discountPercent,
+        fixedDiscountAmount,
+        fixedDiscountMode,
+        allowCombinedRewards,
         effectiveBonusQty,
         bonusItemId,
         String(bonusItemRow?.item_code || ''),
         String(bonusItemRow?.item_name || ''),
-        JSON.stringify(Array.isArray(body.slabs) ? body.slabs : []),
+        JSON.stringify(offerType === 'slab_based' ? normalizedSlabs : []),
         JSON.stringify(normalizedGifts),
-        String(body.start_date).slice(0, 10),
-        String(body.end_date).slice(0, 10),
-        String(body.status || 'Active'),
+        startDate,
+        endDate,
+        status,
         String(body.remarks ?? body.notes ?? ''),
         user.username || 'Super Admin',
         clientTxId
@@ -1354,15 +1515,22 @@ enhancementsRouter.post('/offers', authenticateToken, (req, res) => {
       action: 'CREATE_OFFER',
       module: 'Trade Deals & Offers',
       recordReference: String(offerCode),
-      newValue: { id: ins.lastInsertRowid, offer_name: body.offer_name, offer_type: offerType, gift_items: normalizedGifts },
+      newValue: {
+        id: ins.lastInsertRowid,
+        offer_name: body.offer_name,
+        offer_type: offerType,
+        slabs: normalizedSlabs,
+        gift_items: normalizedGifts,
+      },
       ipAddress: req.ip,
-      details: `Created Trade Offer "${body.offer_name}" (${offerCode}) with ${normalizedGifts.length} gift item(s)`,
+      details: `Created Trade Offer "${body.offer_name}" (${offerCode})`,
     });
 
     return res.json({
       success: true,
       id: ins.lastInsertRowid,
       offer_code: offerCode,
+      slabs: offerType === 'slab_based' ? normalizedSlabs : [],
       gift_items: normalizedGifts,
       message: `Trade Offer "${body.offer_name}" created successfully.`,
     });
@@ -1386,26 +1554,91 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
       return res.status(404).json({ success: false, error: 'Trade Offer not found.' });
     }
 
+    const startDate = String(body.start_date || existing.start_date).slice(0, 10);
+    const endDate = String(body.end_date || existing.end_date).slice(0, 10);
+    if (startDate > endDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'End Date cannot be earlier than Start Date.',
+      });
+    }
+
     const itemId = body.item_id !== undefined ? (body.item_id ? Number(body.item_id) : null) : (existing.item_id as number | null);
     const itemRow = itemId
-      ? (db.prepare('SELECT item_code, item_name, company_name FROM items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined)
+      ? (db.prepare('SELECT item_code, item_name, company_name, category FROM items WHERE id = ?').get(itemId) as Record<string, unknown> | undefined)
       : undefined;
 
-    const rawOfferType = String(body.offer_type || existing.offer_type || 'percentage_discount').toLowerCase();
-    const offerType = rawOfferType.includes('slab')
-      ? 'slab_based'
-      : rawOfferType.includes('bonus') || rawOfferType.includes('gift')
-      ? 'bonus_quantity'
-      : rawOfferType.includes('fix') || rawOfferType.includes('flat')
-      ? 'fixed_discount'
-      : 'percentage_discount';
+    const categoryNameInput = String(
+      body.category_name !== undefined ? body.category_name : existing.category_name ?? itemRow?.category ?? ''
+    ).trim();
+    const companyNameInput = String(
+      body.company_name !== undefined ? body.company_name : existing.company_name ?? itemRow?.company_name ?? ''
+    ).trim();
 
-    const rawScope = String(body.scope_type || body.applicability_type || existing.scope_type || 'item').toLowerCase();
-    const scopeType = rawScope.includes('all')
-      ? 'all_items'
-      : rawScope.includes('comp')
-      ? 'company'
-      : 'item';
+    const offerType = normalizeOfferType(body.offer_type ?? existing.offer_type);
+    const scopeType = normalizeOfferScope(
+      body.scope_type ?? body.applicability_type ?? existing.scope_type,
+      itemId,
+      categoryNameInput,
+      companyNameInput
+    );
+    const status = normalizeOfferStatus(body.status ?? existing.status);
+
+    if (scopeType === 'item' && !itemId) {
+      return res.status(400).json({ success: false, error: 'Please select an Item for item-level offer.' });
+    }
+    if (scopeType === 'category' && !categoryNameInput) {
+      return res.status(400).json({ success: false, error: 'Please select a Category for category-level offer.' });
+    }
+    if (scopeType === 'company' && !companyNameInput) {
+      return res.status(400).json({ success: false, error: 'Please select a Company for company-level offer.' });
+    }
+
+    const normalizedSlabs = normalizeOfferSlabs(
+      body.slabs !== undefined
+        ? body.slabs
+        : body.slabs_json !== undefined
+        ? body.slabs_json
+        : existing.slabs_json
+    );
+    if (offerType === 'slab_based') {
+      const slabErr = validateOfferSlabs(normalizedSlabs);
+      if (slabErr) {
+        return res.status(400).json({ success: false, error: slabErr });
+      }
+    }
+
+    const minQuantity = Math.max(
+      1,
+      Number(body.min_quantity ?? body.min_qty ?? existing.min_quantity ?? (normalizedSlabs[0]?.min_qty || 1))
+    );
+    const maxQuantity =
+      body.max_quantity !== undefined
+        ? body.max_quantity && Number(body.max_quantity) > 0
+          ? Number(body.max_quantity)
+          : null
+        : (existing.max_quantity as number | null);
+    if (maxQuantity !== null && maxQuantity < minQuantity) {
+      return res.status(400).json({
+        success: false,
+        error: `Maximum Quantity (${maxQuantity}) cannot be less than Minimum Quantity (${minQuantity}).`,
+      });
+    }
+
+    const discountPercent = round2(Math.max(0, Math.min(100, Number(body.discount_percent ?? existing.discount_percent ?? 0))));
+    const fixedDiscountAmount = round2(Math.max(0, Number(body.fixed_discount_amount ?? body.flat_discount_amount ?? existing.fixed_discount_amount ?? 0)));
+    const fixedDiscountMode =
+      String(body.fixed_discount_mode ?? existing.fixed_discount_mode ?? 'per_transaction') === 'per_item'
+        ? 'per_item'
+        : 'per_transaction';
+    const allowCombinedRewards =
+      body.allow_combined_rewards !== undefined
+        ? body.allow_combined_rewards || offerType === 'combined'
+          ? 1
+          : 0
+        : Number(existing.allow_combined_rewards || 0) === 1 || offerType === 'combined'
+        ? 1
+        : 0;
 
     const variantId =
       scopeType === 'item'
@@ -1451,6 +1684,24 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
       ? (db.prepare('SELECT item_code, item_name FROM items WHERE id = ?').get(bonusItemId) as Record<string, unknown> | undefined)
       : undefined;
 
+    const townId = body.town_id !== undefined ? (body.town_id ? Number(body.town_id) : null) : (existing.town_id as number | null);
+    const townRow = townId
+      ? (db.prepare('SELECT town_name FROM towns WHERE id = ?').get(townId) as { town_name: string } | undefined)
+      : undefined;
+    const townName = String(
+      body.town_name !== undefined ? body.town_name : townRow?.town_name ?? existing.town_name ?? ''
+    ).trim();
+
+    const partyAccountId =
+      body.party_account_id !== undefined
+        ? body.party_account_id
+          ? Number(body.party_account_id)
+          : null
+        : (existing.party_account_id as number | null);
+    const partyRow = partyAccountId
+      ? (db.prepare('SELECT account_name FROM accounts WHERE id = ?').get(partyAccountId) as { account_name: string } | undefined)
+      : undefined;
+
     const supplierId =
       body.supplier_account_id !== undefined
         ? body.supplier_account_id
@@ -1461,12 +1712,46 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
       ? (db.prepare('SELECT account_name FROM accounts WHERE id = ?').get(supplierId) as { account_name: string } | undefined)
       : undefined;
 
+    const salesmanId =
+      body.salesman_id !== undefined
+        ? body.salesman_id
+          ? Number(body.salesman_id)
+          : null
+        : (existing.salesman_id as number | null);
+    const salesmanRow = salesmanId
+      ? (db.prepare('SELECT full_name, name FROM salesmen WHERE id = ?').get(salesmanId) as { full_name: string; name: string } | undefined)
+      : undefined;
+
     const effectiveBonusQty =
-      Number(body.bonus_quantity ?? body.bonus_qty ?? 0) > 0
-        ? Number(body.bonus_quantity ?? body.bonus_qty ?? 0)
+      body.bonus_quantity !== undefined || body.bonus_qty !== undefined
+        ? round2(Math.max(0, Number(body.bonus_quantity ?? body.bonus_qty ?? 0)))
         : primaryGift
         ? primaryGift.gift_quantity
         : Number(existing.bonus_quantity ?? 0);
+
+    const schemeScope = String(body.scheme_scope ?? existing.scheme_scope ?? 'purchase_and_sales');
+
+    const overlapErr = checkOverlappingActiveOffer(
+      db,
+      {
+        status,
+        startDate,
+        endDate,
+        scopeType,
+        schemeScope,
+        itemId: scopeType === 'item' ? itemId : null,
+        variantId: variantRow ? variantRow.id : null,
+        categoryName: scopeType === 'category' ? categoryNameInput : '',
+        companyName: scopeType === 'company' ? companyNameInput : '',
+        partyAccountId,
+        townName,
+        townId,
+      },
+      id
+    );
+    if (overlapErr) {
+      return res.status(400).json({ success: false, error: overlapErr });
+    }
 
     db.prepare(
       `UPDATE trade_offers
@@ -1474,6 +1759,7 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
            offer_type = ?,
            scope_type = ?,
            company_name = ?,
+           category_name = ?,
            item_id = ?,
            item_code = ?,
            item_name = ?,
@@ -1481,16 +1767,21 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
            variant_code = ?,
            variant_name = ?,
            town_id = ?,
+           town_name = ?,
            party_account_id = ?,
+           party_name = ?,
            supplier_account_id = ?,
            supplier_name = ?,
            deal_conditions = ?,
            scheme_scope = ?,
            salesman_id = ?,
+           salesman_name = ?,
            min_quantity = ?,
            max_quantity = ?,
            discount_percent = ?,
            fixed_discount_amount = ?,
+           fixed_discount_mode = ?,
+           allow_combined_rewards = ?,
            bonus_quantity = ?,
            bonus_item_id = ?,
            bonus_item_code = ?,
@@ -1507,33 +1798,39 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
       String(body.offer_name || existing.offer_name).trim(),
       offerType,
       scopeType,
-      String(body.company_name ?? itemRow?.company_name ?? existing.company_name ?? '').trim(),
-      itemId,
-      String(itemRow?.item_code ?? existing.item_code ?? ''),
-      String(itemRow?.item_name ?? existing.item_name ?? ''),
+      scopeType === 'company' ? companyNameInput : String(itemRow?.company_name ?? existing.company_name ?? '').trim(),
+      scopeType === 'category' ? categoryNameInput : '',
+      scopeType === 'item' ? itemId : null,
+      scopeType === 'item' ? String(itemRow?.item_code ?? existing.item_code ?? '') : '',
+      scopeType === 'item' ? String(itemRow?.item_name ?? existing.item_name ?? '') : '',
       variantRow ? variantRow.id : null,
       variantRow ? (String(variantRow.variant_code || existing.variant_code || '').trim() || null) : null,
       variantRow ? (String(variantRow.variant_name || existing.variant_name || '').trim() || null) : null,
-      body.town_id !== undefined ? (body.town_id ? Number(body.town_id) : null) : existing.town_id,
-      body.party_account_id !== undefined ? (body.party_account_id ? Number(body.party_account_id) : null) : existing.party_account_id,
+      townId,
+      townName,
+      partyAccountId,
+      String(body.party_name ?? partyRow?.account_name ?? existing.party_name ?? ''),
       supplierId,
       String(body.supplier_name ?? supplierRow?.account_name ?? existing.supplier_name ?? ''),
       String(body.deal_conditions ?? existing.deal_conditions ?? ''),
-      String(body.scheme_scope ?? existing.scheme_scope ?? 'Sales & Purchase'),
-      body.salesman_id !== undefined ? (body.salesman_id ? Number(body.salesman_id) : null) : existing.salesman_id,
-      Number(body.min_quantity ?? body.min_qty ?? existing.min_quantity ?? 1),
-      body.max_quantity !== undefined ? (body.max_quantity ? Number(body.max_quantity) : null) : existing.max_quantity,
-      Number(body.discount_percent ?? existing.discount_percent ?? 0),
-      Number(body.fixed_discount_amount ?? body.flat_discount_amount ?? existing.fixed_discount_amount ?? 0),
+      schemeScope,
+      salesmanId,
+      String(body.salesman_name ?? salesmanRow?.full_name ?? salesmanRow?.name ?? existing.salesman_name ?? ''),
+      minQuantity,
+      maxQuantity,
+      discountPercent,
+      fixedDiscountAmount,
+      fixedDiscountMode,
+      allowCombinedRewards,
       effectiveBonusQty,
       bonusItemId,
       String(bonusItemRow?.item_code ?? existing.bonus_item_code ?? ''),
       String(bonusItemRow?.item_name ?? existing.bonus_item_name ?? ''),
-      Array.isArray(body.slabs) ? JSON.stringify(body.slabs) : String(existing.slabs_json || '[]'),
+      JSON.stringify(offerType === 'slab_based' ? normalizedSlabs : []),
       JSON.stringify(normalizedGifts),
-      String(body.start_date || existing.start_date).slice(0, 10),
-      String(body.end_date || existing.end_date).slice(0, 10),
-      String(body.status || existing.status || 'Active'),
+      startDate,
+      endDate,
+      status,
       String(body.remarks ?? body.notes ?? existing.remarks ?? ''),
       id
     );
@@ -1546,12 +1843,17 @@ enhancementsRouter.put('/offers/:id', authenticateToken, (req, res) => {
       module: 'Trade Deals & Offers',
       recordReference: `Offer #${id}`,
       oldValue: existing,
-      newValue: body,
+      newValue: { ...body, slabs: normalizedSlabs },
       ipAddress: req.ip,
       details: `Updated Trade Offer #${id}`,
     });
 
-    return res.json({ success: true, gift_items: normalizedGifts, message: 'Trade Offer updated successfully.' });
+    return res.json({
+      success: true,
+      slabs: offerType === 'slab_based' ? normalizedSlabs : [],
+      gift_items: normalizedGifts,
+      message: 'Trade Offer updated successfully.',
+    });
   } catch (err: unknown) {
     return res.status(500).json({
       success: false,
@@ -1565,11 +1867,12 @@ enhancementsRouter.patch('/offers/:id/status', authenticateToken, (req, res) => 
     const db = getDatabase();
     const id = Number(req.params.id);
     const { status } = req.body || {};
+    const normalized = normalizeOfferStatus(status);
     db.prepare("UPDATE trade_offers SET status = ?, updated_at = datetime('now') WHERE id = ?").run(
-      String(status || 'Active'),
+      normalized,
       id
     );
-    return res.json({ success: true, message: `Offer status updated to ${status}.` });
+    return res.json({ success: true, status: normalized, message: `Offer status updated to ${normalized}.` });
   } catch (err: unknown) {
     return res.status(500).json({
       success: false,
@@ -2423,14 +2726,55 @@ enhancementsRouter.get('/party-discounts', authenticateToken, (req, res) => {
       )
       .all(party_id ? Number(party_id) : null, party_id ? Number(party_id) : null);
 
-    const history = db
+    const rawHistory = db
       .prepare(
         `SELECT h.*
          FROM party_discount_history h
          ORDER BY h.id DESC
          LIMIT 200`
       )
-      .all();
+      .all() as Array<Record<string, unknown>>;
+
+    const history = rawHistory.map((h) => {
+      let oldObj: Record<string, unknown> = {};
+      let newObj: Record<string, unknown> = {};
+      try {
+        if (typeof h.old_values_json === 'string' && h.old_values_json.trim()) {
+          oldObj = JSON.parse(h.old_values_json);
+        }
+      } catch {
+        oldObj = {};
+      }
+      try {
+        if (typeof h.new_values_json === 'string' && h.new_values_json.trim()) {
+          newObj = JSON.parse(h.new_values_json);
+        }
+      } catch {
+        newObj = {};
+      }
+      const partyName = String(newObj.party_name || oldObj.party_name || h.discount_code || '-');
+      const scope = String(newObj.scope_type || oldObj.scope_type || '');
+      const targetLabel =
+        scope === 'all_items'
+          ? 'All Items'
+          : String(
+              newObj.item_name ||
+                newObj.company_name ||
+                oldObj.item_name ||
+                oldObj.company_name ||
+                '-'
+            );
+      return {
+        ...h,
+        changed_at: h.created_at,
+        action_type: h.action,
+        party_name: partyName,
+        target_label: targetLabel,
+        old_discount_percent: Number(oldObj.discount_percent || 0),
+        new_discount_percent: Number(newObj.discount_percent || 0),
+        changed_by: h.performed_by || 'Super Admin',
+      };
+    });
 
     return res.json({
       success: true,
@@ -2452,10 +2796,21 @@ enhancementsRouter.post('/party-discounts', authenticateToken, (req, res) => {
     const body = req.body || {};
 
     const partyAccountId = Number(body.party_account_id || body.party_id || 0);
-    if (!partyAccountId || body.discount_percent === undefined) {
+    const discPct = round2(Math.max(0, Math.min(100, Number(body.discount_percent || 0))));
+    const fixedAmt = round2(Math.max(0, Number(body.fixed_discount_amount || 0)));
+    if (!partyAccountId || (discPct <= 0 && fixedAmt <= 0)) {
       return res.status(400).json({
         success: false,
-        error: 'Party and Discount % are required.',
+        error: 'Party and either Discount % or Fixed Discount Amount (> 0) are required.',
+      });
+    }
+
+    const startDate = body.start_date ? String(body.start_date).slice(0, 10) : '';
+    const endDate = body.end_date ? String(body.end_date).slice(0, 10) : '';
+    if (startDate && endDate && startDate > endDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'End Date cannot be earlier than Start Date.',
       });
     }
 
@@ -2510,19 +2865,19 @@ enhancementsRouter.post('/party-discounts', authenticateToken, (req, res) => {
         variantRow ? variantRow.id : null,
         variantRow ? (String(body.variant_code || variantRow.variant_code || '').trim() || null) : null,
         variantRow ? (String(body.variant_name || variantRow.variant_name || '').trim() || null) : null,
-        round2(Number(body.discount_percent || 0)),
-        round2(Number(body.fixed_discount_amount || 0)),
-        body.start_date ? String(body.start_date).slice(0, 10) : '',
-        body.end_date ? String(body.end_date).slice(0, 10) : '',
+        discPct,
+        fixedAmt,
+        startDate,
+        endDate,
         String(body.status || 'Active'),
         String(body.remarks ?? body.notes ?? ''),
-        user.username
+        user.username || 'Super Admin'
       );
 
     db.prepare(
       `INSERT INTO party_discount_history (
         party_discount_id, discount_code, action, old_values_json, new_values_json, performed_by
-      ) VALUES (?, ?, 'CREATED', '', ?, ?)`
+      ) VALUES (?, ?, 'CREATED', '{}', ?, ?)`
     ).run(
       ins.lastInsertRowid,
       String(discountCode),
@@ -2532,9 +2887,10 @@ enhancementsRouter.post('/party-discounts', authenticateToken, (req, res) => {
         scope_type: scopeType,
         item_name: itemRow?.item_name,
         company_name: body.company_name || itemRow?.company_name,
-        discount_percent: Number(body.discount_percent || 0),
+        discount_percent: discPct,
+        fixed_discount_amount: fixedAmt,
       }),
-      user.username
+      user.username || 'Super Admin'
     );
 
     return res.json({
@@ -2565,6 +2921,17 @@ enhancementsRouter.put('/party-discounts/:id', authenticateToken, (req, res) => 
       return res.status(404).json({ success: false, error: 'Party discount rule not found.' });
     }
 
+    const startDate =
+      body.start_date !== undefined ? String(body.start_date || '').slice(0, 10) : String(existing.start_date || '');
+    const endDate =
+      body.end_date !== undefined ? String(body.end_date || '').slice(0, 10) : String(existing.end_date || '');
+    if (startDate && endDate && startDate > endDate) {
+      return res.status(400).json({
+        success: false,
+        error: 'End Date cannot be earlier than Start Date.',
+      });
+    }
+
     const partyAccountId = Number(body.party_account_id || body.party_id || existing.party_account_id);
     const partyRow = db
       .prepare('SELECT id, account_name FROM accounts WHERE id = ?')
@@ -2583,7 +2950,14 @@ enhancementsRouter.put('/party-discounts/:id', authenticateToken, (req, res) => 
       ? 'company'
       : 'item';
 
-    const newPct = round2(Number(body.discount_percent ?? existing.discount_percent ?? 0));
+    const newPct = round2(Math.max(0, Math.min(100, Number(body.discount_percent ?? existing.discount_percent ?? 0))));
+    const newFixed = round2(Math.max(0, Number(body.fixed_discount_amount ?? existing.fixed_discount_amount ?? 0)));
+    if (newPct <= 0 && newFixed <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Either Discount % or Fixed Discount Amount (> 0) is required.',
+      });
+    }
 
     const variantId =
       scopeType === 'item'
@@ -2631,9 +3005,9 @@ enhancementsRouter.put('/party-discounts/:id', authenticateToken, (req, res) => 
       variantRow ? (String(variantRow.variant_code || existing.variant_code || '').trim() || null) : null,
       variantRow ? (String(variantRow.variant_name || existing.variant_name || '').trim() || null) : null,
       newPct,
-      round2(Number(body.fixed_discount_amount ?? existing.fixed_discount_amount ?? 0)),
-      body.start_date !== undefined ? String(body.start_date || '') : String(existing.start_date || ''),
-      body.end_date !== undefined ? String(body.end_date || '') : String(existing.end_date || ''),
+      newFixed,
+      startDate,
+      endDate,
       String(body.status || existing.status || 'Active'),
       String(body.remarks ?? body.notes ?? existing.remarks ?? ''),
       id
@@ -2647,8 +3021,16 @@ enhancementsRouter.put('/party-discounts/:id', authenticateToken, (req, res) => 
       id,
       String(existing.discount_code || ''),
       JSON.stringify(existing),
-      JSON.stringify({ discount_percent: newPct, status: body.status || existing.status }),
-      user.username
+      JSON.stringify({
+        party_name: partyRow?.account_name || existing.party_name,
+        scope_type: scopeType,
+        item_name: itemRow?.item_name || existing.item_name,
+        company_name: body.company_name ?? existing.company_name,
+        discount_percent: newPct,
+        fixed_discount_amount: newFixed,
+        status: body.status || existing.status,
+      }),
+      user.username || 'Super Admin'
     );
 
     return res.json({ success: true, message: 'Party discount updated.' });
@@ -2771,6 +3153,7 @@ enhancementsRouter.post('/calculate-line', (req, res) => {
     const evaluation = evaluateLineOfferAndPartyDiscount({
       itemId,
       variantId: body.variant_id ? Number(body.variant_id) : null,
+      categoryName: body.category_name ? String(body.category_name) : undefined,
       quantity: Number(body.sale_qty ?? body.quantity ?? 1),
       tradePrice: body.trade_price !== undefined ? Number(body.trade_price) : 0,
       partyAccountId: body.party_id || body.party_account_id ? Number(body.party_id || body.party_account_id) : null,
@@ -2778,6 +3161,7 @@ enhancementsRouter.post('/calculate-line', (req, res) => {
       townName: body.town_name ? String(body.town_name) : undefined,
       salesmanId: body.salesman_id ? Number(body.salesman_id) : null,
       invoiceDate: body.invoice_date ? String(body.invoice_date) : getTodayDateString(),
+      offerRemoved: Boolean(body.offer_removed),
       manualDiscountPercent:
         body.manual_discount_percent !== undefined ? Number(body.manual_discount_percent) : null,
       manualBonusQuantity:
@@ -4532,13 +4916,14 @@ enhancementsRouter.get('/local-backup/download/:id', authenticateToken, (req, re
       .prepare('SELECT * FROM backup_history WHERE id = ?')
       .get(id) as { filename: string; file_path: string } | undefined;
 
-    if (!row || !fs.existsSync(row.file_path)) {
+    const resolvedPath = row ? resolveBackupFilePath(row.file_path, row.filename) : '';
+    if (!row || !resolvedPath || !fs.existsSync(resolvedPath)) {
       return res.status(404).json({ success: false, error: 'Backup file not found on disk.' });
     }
 
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${row.filename}"`);
-    const stream = fs.createReadStream(row.file_path);
+    const stream = fs.createReadStream(resolvedPath);
     stream.pipe(res);
   } catch (err: unknown) {
     return res.status(500).json({
@@ -4801,13 +5186,13 @@ export function ensureLocalUdharTables(db = getDatabase()): { controlAccountId: 
   if (!controlAcc) {
     db.prepare(`
       INSERT OR IGNORE INTO accounts (
-        account_code, account_name, account_group, account_type, financial_category,
+        account_code, account_name, main_group, account_group, account_type, financial_category,
         opening_balance, opening_balance_type, current_balance, current_balance_type,
-        is_system_account, status, notes
+        filer_status, is_system_account, status, notes
       ) VALUES (
-        '1155', 'Local Udhar Register', 'Current Asset', 'Asset', 'Asset',
+        '1155', 'Local Udhar Register', 'FINANCIAL ACCOUNTS', 'Assets', 'Asset', 'Assets',
         0.0, 'Debit', 0.0, 'Debit',
-        1, 'Active', 'System control account for Local Udhar Register Cashbook receipts (separate from formal Customer Master accounts)'
+        'Filer', 1, 'Active', 'System control account for Local Udhar Register Cashbook receipts (separate from formal Customer Master accounts)'
       )
     `).run();
     controlAcc = db
@@ -4815,9 +5200,20 @@ export function ensureLocalUdharTables(db = getDatabase()): { controlAccountId: 
       .get() as { id: number; account_code: string } | undefined;
   }
 
+  // Fallback: If code 1155 had an unexpected constraint conflict, find any active financial asset account
+  if (!controlAcc) {
+    controlAcc = db
+      .prepare("SELECT id, account_code FROM accounts WHERE LOWER(status) = 'active' AND (account_group IN ('Assets', 'Current Asset', 'Cash in Hand') OR main_group = 'FINANCIAL ACCOUNTS') ORDER BY id ASC LIMIT 1")
+      .get() as { id: number; account_code: string } | undefined;
+  }
+
+  if (!controlAcc) {
+    throw new Error('No valid system control account found in Chart of Accounts for Local Udhar Register.');
+  }
+
   return {
-    controlAccountId: Number(controlAcc?.id || 1),
-    controlAccountCode: String(controlAcc?.account_code || '1155'),
+    controlAccountId: Number(controlAcc.id),
+    controlAccountCode: String(controlAcc.account_code || '1155'),
   };
 }
 

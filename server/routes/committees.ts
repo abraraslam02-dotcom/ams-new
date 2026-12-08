@@ -27,6 +27,55 @@ function getNextVoucherNumber(voucherType: string): string {
   return `${prefix}${String(seq).padStart(4, '0')}`;
 }
 
+export function ensureCommitteeAccounts(db = getDatabase()): { cpAccId: number; crAccId: number } {
+  let cpAcc = db
+    .prepare("SELECT id, account_name FROM accounts WHERE account_code = '2150' OR account_name = 'Committee Payable' LIMIT 1")
+    .get() as { id: number; account_name: string } | undefined;
+
+  if (!cpAcc) {
+    db.prepare(`
+      INSERT OR IGNORE INTO accounts (
+        account_code, account_name, main_group, account_group, account_type, financial_category,
+        opening_balance, opening_balance_type, current_balance, current_balance_type,
+        filer_status, is_system_account, status, notes
+      ) VALUES (
+        '2150', 'Committee Payable', 'FINANCIAL ACCOUNTS', 'Liabilities', 'Liability', 'Liabilities',
+        0.0, 'Credit', 0.0, 'Credit',
+        'Filer', 1, 'Active', 'System control account for Committee Installment Payments'
+      )
+    `).run();
+    cpAcc = db
+      .prepare("SELECT id, account_name FROM accounts WHERE account_code = '2150' OR account_name = 'Committee Payable' LIMIT 1")
+      .get() as { id: number; account_name: string } | undefined;
+  }
+
+  let crAcc = db
+    .prepare("SELECT id, account_name FROM accounts WHERE account_code = '1160' OR account_name = 'Committee Receivable' LIMIT 1")
+    .get() as { id: number; account_name: string } | undefined;
+
+  if (!crAcc) {
+    db.prepare(`
+      INSERT OR IGNORE INTO accounts (
+        account_code, account_name, main_group, account_group, account_type, financial_category,
+        opening_balance, opening_balance_type, current_balance, current_balance_type,
+        filer_status, is_system_account, status, notes
+      ) VALUES (
+        '1160', 'Committee Receivable', 'FINANCIAL ACCOUNTS', 'Assets', 'Asset', 'Assets',
+        0.0, 'Debit', 0.0, 'Debit',
+        'Filer', 1, 'Active', 'System control account for Committee Amount Received'
+      )
+    `).run();
+    crAcc = db
+      .prepare("SELECT id, account_name FROM accounts WHERE account_code = '1160' OR account_name = 'Committee Receivable' LIMIT 1")
+      .get() as { id: number; account_name: string } | undefined;
+  }
+
+  return {
+    cpAccId: Number(cpAcc?.id || 0),
+    crAccId: Number(crAcc?.id || 0),
+  };
+}
+
 // 1. Get all committees with summaries
 committeesRouter.get('/', (_req: Request, res: Response) => {
   try {
@@ -169,7 +218,8 @@ committeesRouter.post('/payment', (req: Request, res: Response) => {
       }
     }
 
-    // Get Committee Payable account (2150) & Cash/Bank account
+    // Ensure and get Committee Payable account (2150) & Cash/Bank account
+    ensureCommitteeAccounts(db);
     const cpAcc = db.prepare("SELECT id, account_name FROM accounts WHERE account_code = '2150' LIMIT 1").get() as { id: number; account_name: string } | undefined;
     if (!cpAcc) {
       return res.status(500).json({ success: false, error: 'Committee Payable account (2150) not found in Chart of Accounts.' });
@@ -280,7 +330,8 @@ committeesRouter.post('/receive', (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: `Committee ID ${committeeId} not found.` });
     }
 
-    // Get Committee Receivable account (1160)
+    // Ensure and get Committee Receivable account (1160)
+    ensureCommitteeAccounts(db);
     const crAcc = db.prepare("SELECT id, account_name FROM accounts WHERE account_code = '1160' LIMIT 1").get() as { id: number; account_name: string } | undefined;
     if (!crAcc) {
       return res.status(500).json({ success: false, error: 'Committee Receivable account (1160) not found in Chart of Accounts.' });

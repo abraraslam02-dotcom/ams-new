@@ -12,6 +12,7 @@ import { ensureLocalUdharTables } from './enhancements.ts';
 import {
   getBackupDirectory,
   listBackups,
+  resolveBackupFilePath,
   createDatabaseBackup,
   verifyBackupFile,
   restoreDatabaseFromBackup,
@@ -39,6 +40,8 @@ import {
 import { APP_VERSION as SHARED_APP_VERSION, getBuildMetadata } from '../utils/buildInfo.ts';
 import {
   buildWindowsFullInstallerZip,
+  buildOfflineUpdatePackageZip,
+  getOfflineUpdatePackageInfo,
   generateCloudShortcutBatContent,
 } from '../services/windowsInstallerService.ts';
 import {
@@ -52,6 +55,7 @@ import {
   acquireFirebaseSyncLock,
   releaseFirebaseSyncLock,
 } from '../services/firebaseManualSyncService.ts';
+import { runDatabaseBoostOptimization } from '../services/databaseBoostService.ts';
 
 export const systemRouter = Router();
 
@@ -596,6 +600,174 @@ systemRouter.put('/settings', authenticateToken, (req: Request, res: Response) =
   }
 });
 
+const DEFAULT_A4_VISIBILITY = {
+  customer_address: true,
+  customer_phone: true,
+  item_company: true,
+  item_code: true,
+  barcode: true,
+  batch_number: true,
+  expiry_date: true,
+  discount: true,
+  tax: true,
+  bonus_quantity: true,
+  loose_quantity: true,
+  packing_details: true,
+  previous_balance: true,
+  paid_amount: true,
+  remaining_balance: true,
+  remarks: true,
+  footer_note: true,
+  store_logo: true,
+  custom_heading: true,
+  invoice_title: true,
+  invoice_subtitle: true,
+  store_address: true,
+  store_phone: true,
+  drug_license: true,
+  ntn_strn: true,
+  invoice_time: false,
+  customer_code: true,
+  customer_city: true,
+  customer_filer_status: true,
+  buyer_name: true,
+  payment_method: true,
+  salesman_name: true,
+  deliveryman_name: true,
+  document_status: true,
+  serial_number: true,
+  unit_rate: true,
+  line_remarks: true,
+  discount_breakdown: true,
+  taxable_amount: true,
+  items_qty_summary: true,
+  gross_total: true,
+  delivery_charges: true,
+  net_total: true,
+  total_receivable: true,
+  custom_terms: true,
+  thank_you_message: true,
+  signature_line: true,
+  print_timestamp: false,
+};
+
+const DEFAULT_THERMAL_VISIBILITY = {
+  customer_address: false,
+  customer_phone: false,
+  item_company: false,
+  item_code: false,
+  barcode: false,
+  batch_number: true,
+  expiry_date: true,
+  discount: true,
+  tax: true,
+  bonus_quantity: false,
+  loose_quantity: false,
+  packing_details: false,
+  previous_balance: true,
+  paid_amount: true,
+  remaining_balance: true,
+  remarks: false,
+  footer_note: true,
+  store_logo: true,
+  custom_heading: false,
+  invoice_title: false,
+  invoice_subtitle: false,
+  store_address: true,
+  store_phone: true,
+  drug_license: true,
+  ntn_strn: true,
+  invoice_time: true,
+  customer_code: false,
+  customer_city: true,
+  customer_filer_status: false,
+  buyer_name: true,
+  payment_method: false,
+  salesman_name: false,
+  deliveryman_name: false,
+  document_status: false,
+  serial_number: true,
+  unit_rate: true,
+  line_remarks: true,
+  discount_breakdown: true,
+  taxable_amount: false,
+  items_qty_summary: true,
+  gross_total: true,
+  delivery_charges: true,
+  net_total: true,
+  total_receivable: true,
+  custom_terms: true,
+  thank_you_message: true,
+  signature_line: true,
+  print_timestamp: false,
+};
+
+const DEFAULT_A4_LAYOUT = {
+  header_alignment: 'left',
+  footer_alignment: 'left',
+  store_name_font_px: 28,
+  header_meta_font_px: 13,
+  table_header_font_px: 12,
+  item_name_font_px: 13.5,
+  item_subtext_font_px: 11.5,
+  table_number_font_px: 13,
+  totals_font_px: 14,
+  net_total_font_px: 18,
+  footer_font_px: 12,
+  page_padding_mm: 7,
+  section_gap_px: 16,
+  row_padding_y_px: 8,
+  row_padding_x_px: 6,
+  line_height: 'normal',
+  col_width_serial_pct: 4,
+  col_width_item_pct: 32,
+  col_width_qty_pct: 7,
+  col_width_bonus_pct: 6,
+  col_width_rate_pct: 8,
+  col_width_disc_pct: 12,
+  col_width_amount_pct: 11,
+  align_item_col: 'left',
+  align_qty_col: 'right',
+  align_bonus_col: 'right',
+  align_rate_col: 'right',
+  align_disc_col: 'right',
+  align_amount_col: 'right',
+  compact_item_meta_inline: false,
+};
+
+const DEFAULT_THERMAL_LAYOUT = {
+  header_alignment: 'center',
+  footer_alignment: 'center',
+  store_name_font_px: 18,
+  header_meta_font_px: 11.5,
+  table_header_font_px: 10.5,
+  item_name_font_px: 12,
+  item_subtext_font_px: 10,
+  table_number_font_px: 11,
+  totals_font_px: 12,
+  net_total_font_px: 15,
+  footer_font_px: 11,
+  page_padding_mm: 2.5,
+  section_gap_px: 6,
+  row_padding_y_px: 4,
+  row_padding_x_px: 4,
+  line_height: 'compact',
+  col_width_serial_pct: 7,
+  col_width_item_pct: 40,
+  col_width_qty_pct: 10,
+  col_width_bonus_pct: 9,
+  col_width_rate_pct: 11,
+  col_width_disc_pct: 12,
+  col_width_amount_pct: 16,
+  align_item_col: 'left',
+  align_qty_col: 'center',
+  align_bonus_col: 'center',
+  align_rate_col: 'center',
+  align_disc_col: 'center',
+  align_amount_col: 'right',
+  compact_item_meta_inline: true,
+};
+
 const DEFAULT_SALES_INVOICE_MORE_OPTIONS = {
   store_name: 'ABRAR MEDICAL STORE',
   invoice_title: 'TAX / COMMERCIAL INVOICE',
@@ -608,88 +780,20 @@ const DEFAULT_SALES_INVOICE_MORE_OPTIONS = {
   custom_terms: '1. Expired/damaged items will be claimed as per company policy.\n2. Please check your medicines and change before leaving counter.',
   thank_you_message: 'Get Well Soon & Thank You For Your Visit!',
   visibility: {
-    entry: {
-      customer_address: true,
-      customer_phone: true,
-      item_company: true,
-      item_code: true,
-      barcode: true,
-      batch_number: true,
-      expiry_date: true,
-      discount: true,
-      tax: true,
-      bonus_quantity: true,
-      loose_quantity: true,
-      packing_details: true,
-      previous_balance: true,
-      paid_amount: true,
-      remaining_balance: true,
-      remarks: true,
-      footer_note: true,
-    },
-    preview: {
-      customer_address: true,
-      customer_phone: true,
-      item_company: true,
-      item_code: true,
-      barcode: true,
-      batch_number: true,
-      expiry_date: true,
-      discount: true,
-      tax: true,
-      bonus_quantity: true,
-      loose_quantity: true,
-      packing_details: true,
-      previous_balance: true,
-      paid_amount: true,
-      remaining_balance: true,
-      remarks: true,
-      footer_note: true,
-    },
-    a4: {
-      customer_address: true,
-      customer_phone: true,
-      item_company: true,
-      item_code: true,
-      barcode: true,
-      batch_number: true,
-      expiry_date: true,
-      discount: true,
-      tax: true,
-      bonus_quantity: true,
-      loose_quantity: true,
-      packing_details: true,
-      previous_balance: true,
-      paid_amount: true,
-      remaining_balance: true,
-      remarks: true,
-      footer_note: true,
-    },
-    thermal: {
-      customer_address: false,
-      customer_phone: false,
-      item_company: false,
-      item_code: false,
-      barcode: false,
-      batch_number: true,
-      expiry_date: true,
-      discount: true,
-      tax: true,
-      bonus_quantity: false,
-      loose_quantity: false,
-      packing_details: false,
-      previous_balance: true,
-      paid_amount: true,
-      remaining_balance: true,
-      remarks: false,
-      footer_note: true,
-    },
+    entry: { ...DEFAULT_A4_VISIBILITY },
+    preview: { ...DEFAULT_A4_VISIBILITY },
+    a4: { ...DEFAULT_A4_VISIBILITY },
+    thermal: { ...DEFAULT_THERMAL_VISIBILITY },
+  },
+  layout: {
+    a4: { ...DEFAULT_A4_LAYOUT },
+    thermal: { ...DEFAULT_THERMAL_LAYOUT },
   },
 };
 
 /**
  * GET /api/system/sales-invoice-more-options
- * Fetches dedicated Sales Invoice headings, footer notes, and 4-scope field visibility
+ * Fetches dedicated Sales Invoice headings, footer notes, 4-scope field visibility, and independent A4/Thermal layout
  */
 systemRouter.get('/sales-invoice-more-options', authenticateToken, (_req: Request, res: Response) => {
   try {
@@ -708,21 +812,25 @@ systemRouter.get('/sales-invoice-more-options', authenticateToken, (_req: Reques
     const merged = {
       ...DEFAULT_SALES_INVOICE_MORE_OPTIONS,
       ...parsedOptions,
-      store_name: parsedOptions.store_name || row?.store_name || DEFAULT_SALES_INVOICE_MORE_OPTIONS.store_name,
-      invoice_title: parsedOptions.invoice_title || row?.invoice_heading || DEFAULT_SALES_INVOICE_MORE_OPTIONS.invoice_title,
-      invoice_subtitle: parsedOptions.invoice_subtitle || row?.invoice_subtitle || DEFAULT_SALES_INVOICE_MORE_OPTIONS.invoice_subtitle,
-      address: parsedOptions.address || row?.address || DEFAULT_SALES_INVOICE_MORE_OPTIONS.address,
-      phone: parsedOptions.phone || row?.phone || DEFAULT_SALES_INVOICE_MORE_OPTIONS.phone,
-      ntn_strn: parsedOptions.ntn_strn || row?.ntn_tax_number || DEFAULT_SALES_INVOICE_MORE_OPTIONS.ntn_strn,
-      custom_heading: parsedOptions.custom_heading || row?.custom_invoice_heading || '',
-      footer_note: parsedOptions.footer_note || row?.invoice_footer_note || DEFAULT_SALES_INVOICE_MORE_OPTIONS.footer_note,
-      custom_terms: parsedOptions.custom_terms || DEFAULT_SALES_INVOICE_MORE_OPTIONS.custom_terms,
-      thank_you_message: parsedOptions.thank_you_message || DEFAULT_SALES_INVOICE_MORE_OPTIONS.thank_you_message,
+      store_name: parsedOptions.store_name ?? row?.store_name ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.store_name,
+      invoice_title: parsedOptions.invoice_title ?? row?.invoice_heading ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.invoice_title,
+      invoice_subtitle: parsedOptions.invoice_subtitle ?? row?.invoice_subtitle ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.invoice_subtitle,
+      address: parsedOptions.address ?? row?.address ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.address,
+      phone: parsedOptions.phone ?? row?.phone ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.phone,
+      ntn_strn: parsedOptions.ntn_strn ?? row?.ntn_tax_number ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.ntn_strn,
+      custom_heading: parsedOptions.custom_heading ?? row?.custom_invoice_heading ?? '',
+      footer_note: parsedOptions.footer_note ?? row?.invoice_footer_note ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.footer_note,
+      custom_terms: parsedOptions.custom_terms ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.custom_terms,
+      thank_you_message: parsedOptions.thank_you_message ?? DEFAULT_SALES_INVOICE_MORE_OPTIONS.thank_you_message,
       visibility: {
         entry: { ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.visibility.entry, ...(parsedOptions.visibility?.entry || {}) },
         preview: { ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.visibility.preview, ...(parsedOptions.visibility?.preview || {}) },
         a4: { ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.visibility.a4, ...(parsedOptions.visibility?.a4 || {}) },
         thermal: { ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.visibility.thermal, ...(parsedOptions.visibility?.thermal || {}) },
+      },
+      layout: {
+        a4: { ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.layout.a4, ...(parsedOptions.layout?.a4 || {}) },
+        thermal: { ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.layout.thermal, ...(parsedOptions.layout?.thermal || {}) },
       },
     };
 
@@ -738,7 +846,7 @@ systemRouter.get('/sales-invoice-more-options', authenticateToken, (_req: Reques
 
 /**
  * PUT /api/system/sales-invoice-more-options
- * Super Admin only: Permanently save Sales Invoice headings, footer notes, and field visibility
+ * Super Admin only: Permanently save Sales Invoice headings, footer notes, field visibility, and independent A4/Thermal layout
  */
 systemRouter.put(
   '/sales-invoice-more-options',
@@ -786,6 +894,18 @@ systemRouter.put(
             ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.visibility.thermal,
             ...(currentParsed.visibility?.thermal || {}),
             ...(body.visibility?.thermal || {}),
+          },
+        },
+        layout: {
+          a4: {
+            ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.layout.a4,
+            ...(currentParsed.layout?.a4 || {}),
+            ...(body.layout?.a4 || {}),
+          },
+          thermal: {
+            ...DEFAULT_SALES_INVOICE_MORE_OPTIONS.layout.thermal,
+            ...(currentParsed.layout?.thermal || {}),
+            ...(body.layout?.thermal || {}),
           },
         },
       };
@@ -1030,11 +1150,11 @@ systemRouter.post('/backups/verify', authenticateToken, async (req: Request, res
       if (!row) {
         return res.status(404).json({ success: false, error: 'Backup record not found.' });
       }
-      filePath = row.file_path;
+      filePath = resolveBackupFilePath(row.file_path, row.filename);
       resolvedFilename = row.filename;
     } else if (filename) {
       resolvedFilename = String(filename).replace(/[^a-zA-Z0-9._-]/g, '');
-      filePath = `${getBackupDirectory()}/${resolvedFilename}`;
+      filePath = resolveBackupFilePath('', resolvedFilename);
     } else {
       return res.status(400).json({ success: false, error: 'backupId or filename is required.' });
     }
@@ -1117,7 +1237,8 @@ systemRouter.get('/backups/download/:id', authenticateToken, async (req: Request
       .prepare('SELECT * FROM backup_history WHERE id = ?')
       .get(backupId) as { filename: string; file_path: string } | undefined;
 
-    if (!row || !fs.existsSync(row.file_path)) {
+    const resolvedPath = row ? resolveBackupFilePath(row.file_path, row.filename) : '';
+    if (!row || !resolvedPath || !fs.existsSync(resolvedPath)) {
       return res.status(404).json({
         success: false,
         error: 'Backup file not found on disk.',
@@ -1136,7 +1257,7 @@ systemRouter.get('/backups/download/:id', authenticateToken, async (req: Request
       `Downloaded backup file ${row.filename}`
     );
 
-    return res.download(row.file_path, row.filename);
+    return res.download(resolvedPath, row.filename);
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
     return res.status(500).json({
@@ -1320,6 +1441,53 @@ systemRouter.post('/integrity-check', authenticateToken, (_req: Request, res: Re
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
     res.status(500).json({
+      success: false,
+      error: errorMsg,
+    });
+  }
+});
+
+/**
+ * Run Safe Database Boost Optimization
+ * Executes PRAGMA optimize, ANALYZE, missing index creation, safe WAL checkpoint,
+ * strictly expired token cleanup, and verifies core query execution plans.
+ */
+systemRouter.post('/boost-database', authenticateToken, (req: Request, res: Response) => {
+  const canBoost =
+    canAdministerSystem(req) ||
+    Boolean(
+      req.permissions?.settings?.can_view ||
+        req.permissions?.settings?.can_edit ||
+        req.permissions?.['system-settings']?.can_view ||
+        req.permissions?.backup?.can_view ||
+        req.permissions?.system?.can_view
+    );
+
+  if (!canBoost) {
+    return res.status(403).json({
+      success: false,
+      error: 'Unauthorized: Application Settings or Administrator permission is required to boost the database.',
+    });
+  }
+
+  try {
+    const result = runDatabaseBoostOptimization();
+    return res.json(result);
+  } catch (error: unknown) {
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    try {
+      logSystemError({
+        severity: 'ERROR',
+        module: 'Database Boost',
+        operation: 'POST /api/system/boost-database',
+        userMessage: errorMsg,
+        technicalDetails: errorMsg,
+        username: req.user?.username,
+      });
+    } catch {
+      // non-fatal
+    }
+    return res.status(500).json({
       success: false,
       error: errorMsg,
     });
@@ -3335,12 +3503,14 @@ systemRouter.post(
         ? String(req.body.configuredFolder).trim().slice(0, 260)
         : undefined;
       const error = req.body?.error ? String(req.body.error).trim().slice(0, 400) : null;
+      const downloadedToBrowser = Boolean(req.body?.downloadedToBrowser);
 
       const status = confirmBrowserDDriveBackupSave({
         success,
         savedFilePath,
         configuredFolder,
         error,
+        downloadedToBrowser,
         username: req.user?.username || 'Super Admin',
       });
       return res.json({
@@ -3504,9 +3674,35 @@ systemRouter.post(
 );
 
 /**
- * GET /api/system/windows-installer/download?type=full|shortcut
- * Generates and downloads either:
- * - type=full (Super Admin / Admin): Abrar-Medical-Store-Windows-Installer.zip (complete local Windows server + desktop app + DB snapshot)
+ * GET /api/system/offline-update/info
+ * Returns current installed/running version, build metadata, protected database location,
+ * and local update/rollback history (never touches or reads database records for packaging).
+ */
+systemRouter.get(
+  '/offline-update/info',
+  authenticateToken,
+  (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const info = getOfflineUpdatePackageInfo();
+      return res.json({
+        success: true,
+        ...info,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({
+        success: false,
+        error: `Failed to inspect offline update metadata: ${msg}`,
+      });
+    }
+  }
+);
+
+/**
+ * GET /api/system/windows-installer/download?type=full|shortcut|update
+ * Generates and downloads:
+ * - type=full (Super Admin / Admin): Abrar-Medical-Store-Windows-Installer.zip (complete first-time Windows setup + DB snapshot)
+ * - type=update (Super Admin / Admin): Abrar-Medical-Store-Update-v<ver>.zip (1-click offline updater: code + dist only, ZERO DB files)
  * - type=shortcut (any authenticated user): Install-Abrar-Medical-Store-Shortcut.bat (1-click Desktop & Start Menu POS shortcut)
  */
 systemRouter.get(
@@ -3531,8 +3727,45 @@ systemRouter.get(
     if (!canAdministerSystem(req)) {
       return res.status(403).json({
         success: false,
-        error: 'Access Denied: Only Super Admin or Administrator can download the full Windows Installer package.',
+        error: 'Access Denied: Only Super Admin or Administrator can download Windows installer or update packages.',
       });
+    }
+
+    if (type === 'update') {
+      const rawSummary = String(req.query?.summary || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 300);
+      const forceRebuild = String(req.query?.rebuild || '') === '1';
+      let pkg: { zipPath: string; filename: string; manifest: Record<string, unknown>; cleanup: () => void } | null = null;
+      try {
+        pkg = await buildOfflineUpdatePackageZip({
+          summary: rawSummary || undefined,
+          forceRebuild,
+        });
+        try {
+          const db = getDatabase();
+          db.prepare(
+            `INSERT INTO auth_audit_logs (user_id, username, action, status, ip_address, details)
+             VALUES (?, ?, 'OFFLINE_UPDATE_PACKAGE_DOWNLOADED', 'INFO', ?, ?)`
+          ).run(
+            req.user?.id || null,
+            req.user?.username || 'Super Admin',
+            req.ip || '',
+            `Downloaded ${pkg.filename} (${pkg.manifest.fileCount ?? 0} app files, DB strictly excluded)`
+          );
+        } catch {
+          // ignore non-critical audit log failure
+        }
+
+        return res.download(pkg.zipPath, pkg.filename, () => {
+          pkg?.cleanup();
+        });
+      } catch (err: unknown) {
+        pkg?.cleanup();
+        const msg = err instanceof Error ? err.message : String(err);
+        return res.status(500).json({
+          success: false,
+          error: `Failed to build offline update package: ${msg}`,
+        });
+      }
     }
 
     let pkg: { zipPath: string; filename: string; cleanup: () => void } | null = null;

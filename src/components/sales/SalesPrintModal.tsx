@@ -18,6 +18,9 @@ import {
   InvoiceFieldVisibility,
   DEFAULT_FIELD_VISIBILITY,
   parseFieldVisibility,
+  SalesInvoiceVisibilityFields,
+  SalesInvoiceLayoutConfig,
+  mergeSalesInvoiceMoreOptions,
 } from '../../types/system';
 import { api } from '../../services/api';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
@@ -100,7 +103,12 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
   const [savingDefaults, setSavingDefaults] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [moreOptions, setMoreOptions] = useState<any>(null);
+  const [sessionOverrides, setSessionOverrides] = useState<Partial<SalesInvoiceVisibilityFields>>({});
   const [showUrduPreview, setShowUrduPreview] = useState<boolean>(false);
+
+  useEffect(() => {
+    setSessionOverrides({});
+  }, [format]);
 
   useEffect(() => {
     setFetchedDoc(null);
@@ -270,49 +278,108 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
   const isThermal = format === '80mm' || format === '58mm';
   const isFullPage = !isThermal;
 
-  // Active visibility configuration based on current print / preview scope:
-  const activeVisibility = isThermal
-    ? moreOptions?.visibility?.thermal
-    : isFullPage
-    ? moreOptions?.visibility?.a4
-    : moreOptions?.visibility?.preview;
+  const resolvedMoreOptions = mergeSalesInvoiceMoreOptions(moreOptions);
 
-  // 17 Optional Field Visibility switches
-  const showCustAddress = activeVisibility ? activeVisibility.customer_address !== false : true;
-  const showCustPhone = activeVisibility ? activeVisibility.customer_phone !== false : true;
-  const showItemCompany = activeVisibility ? activeVisibility.item_company !== false : fields.showCompany;
-  const showItemCode = activeVisibility ? activeVisibility.item_code !== false : fields.showItemCode;
-  const showBarcode = activeVisibility ? activeVisibility.barcode !== false : true;
-  const showBatch = activeVisibility ? activeVisibility.batch_number !== false : fields.showBatchExpiry;
-  const showExpiry = activeVisibility ? activeVisibility.expiry_date !== false : fields.showBatchExpiry;
-  const showDiscount = activeVisibility ? activeVisibility.discount !== false : fields.showDiscount;
-  const showTax = activeVisibility ? activeVisibility.tax !== false : fields.showTax;
-  const showBonus = activeVisibility ? activeVisibility.bonus_quantity !== false : true;
-  const showLoose = activeVisibility ? activeVisibility.loose_quantity !== false : true;
-  const showPacking = activeVisibility ? activeVisibility.packing_details !== false : fields.showPacking;
-  const showPrevBalance = activeVisibility ? activeVisibility.previous_balance !== false : fields.showPreviousBalance;
-  const showPaid = activeVisibility ? activeVisibility.paid_amount !== false : true;
-  const showRemaining = activeVisibility ? activeVisibility.remaining_balance !== false : true;
-  const showRemarks = activeVisibility ? activeVisibility.remarks !== false : true;
-  const showFooterNote = activeVisibility ? activeVisibility.footer_note !== false : fields.showFooter;
+  // Independent visibility & layout configurations per print format (A4 vs Thermal 80mm/58mm)
+  const baseVisibility: SalesInvoiceVisibilityFields = isThermal
+    ? resolvedMoreOptions.visibility.thermal
+    : resolvedMoreOptions.visibility.a4;
 
-  const storeName = moreOptions?.store_name || settings?.store_name || 'ABRAR MEDICAL STORE';
-  const storeAddress = moreOptions?.address || settings?.address || 'Main Commercial Market, Lahore, Punjab, Pakistan';
-  const storePhone = moreOptions?.phone || settings?.phone || '+92 42 35789000';
+  const activeVisibility: SalesInvoiceVisibilityFields = {
+    ...baseVisibility,
+    ...sessionOverrides,
+  };
+
+  const activeLayout: SalesInvoiceLayoutConfig = isThermal
+    ? resolvedMoreOptions.layout.thermal
+    : resolvedMoreOptions.layout.a4;
+
+  // Dynamic font size helper combining More Options px settings + toolbar Font Size Scale + 58mm narrow factor
+  const modalFontFactor =
+    fontSizeScale === 'small' ? 0.9 : fontSizeScale === 'large' ? 1.12 : 1;
+  const thermalWidthFactor = format === '58mm' ? 0.85 : 1;
+  const sz = (px: number) =>
+    `${Math.round(px * modalFontFactor * thermalWidthFactor * 10) / 10}px`;
+  const lineHeightCss =
+    activeLayout.line_height === 'compact'
+      ? 1.15
+      : activeLayout.line_height === 'relaxed'
+      ? 1.55
+      : 1.35;
+
+  // Expanded visibility flags (honoring More Options A4/Thermal independently + quick session overrides)
+  const showStoreLogo = activeVisibility.store_logo !== false;
+  const showCustomHeading = activeVisibility.custom_heading !== false;
+  const showInvoiceTitle = activeVisibility.invoice_title !== false;
+  const showInvoiceSubtitle = activeVisibility.invoice_subtitle !== false;
+  const showStoreAddress = activeVisibility.store_address !== false;
+  const showStorePhone = activeVisibility.store_phone !== false;
+  const showDrugLicense = activeVisibility.drug_license !== false;
+  const showNtn = activeVisibility.ntn_strn !== false;
+  const showInvoiceTime = activeVisibility.invoice_time !== false;
+
+  const showCustomerCode = activeVisibility.customer_code !== false;
+  const showCustomerCity = activeVisibility.customer_city !== false;
+  const showCustomerFilerStatus = activeVisibility.customer_filer_status !== false;
+  const showCustAddress = activeVisibility.customer_address !== false;
+  const showCustPhone = activeVisibility.customer_phone !== false;
+  const showBuyerName = activeVisibility.buyer_name !== false;
+  const showPaymentMethod = activeVisibility.payment_method !== false;
+  const showSalesman = activeVisibility.salesman_name !== false;
+  const showDeliveryman = activeVisibility.deliveryman_name !== false;
+  const showDocumentStatus = activeVisibility.document_status !== false;
+
+  const showSerialNumber = activeVisibility.serial_number !== false;
+  const showItemCompany = activeVisibility.item_company !== false;
+  const showItemCode = activeVisibility.item_code !== false;
+  const showBarcode = activeVisibility.barcode !== false;
+  const showBatch = activeVisibility.batch_number !== false;
+  const showExpiry = activeVisibility.expiry_date !== false;
+  const showPacking = activeVisibility.packing_details !== false;
+  const showBonus = activeVisibility.bonus_quantity !== false;
+  const showLoose = activeVisibility.loose_quantity !== false;
+  const showUnitRate = activeVisibility.unit_rate !== false;
+  const showLineRemarks = activeVisibility.line_remarks !== false;
+
+  const showDiscount = activeVisibility.discount !== false;
+  const showDiscountBreakdown = activeVisibility.discount_breakdown !== false;
+  const showTax = activeVisibility.tax !== false;
+  const showTaxableAmount = activeVisibility.taxable_amount !== false;
+
+  const showItemsQtySummary = activeVisibility.items_qty_summary !== false;
+  const showGrossTotal = activeVisibility.gross_total !== false;
+  const showDeliveryCharges = activeVisibility.delivery_charges !== false;
+  const showNetTotal = activeVisibility.net_total !== false;
+  const showPrevBalance = activeVisibility.previous_balance !== false;
+  const showTotalReceivable = activeVisibility.total_receivable !== false;
+  const showPaid = activeVisibility.paid_amount !== false;
+  const showRemaining = activeVisibility.remaining_balance !== false;
+
+  const showRemarks = activeVisibility.remarks !== false;
+  const showFooterNote = activeVisibility.footer_note !== false;
+  const showCustomTerms = activeVisibility.custom_terms !== false;
+  const showThankYouMessage = activeVisibility.thank_you_message !== false;
+  const showSignature = activeVisibility.signature_line !== false;
+  const showPrintTimestamp = activeVisibility.print_timestamp === true;
+
+  const storeName = resolvedMoreOptions.store_name || settings?.store_name || 'ABRAR MEDICAL STORE';
+  const storeAddress = resolvedMoreOptions.address || settings?.address || 'Main Commercial Market, Lahore, Punjab, Pakistan';
+  const storePhone = resolvedMoreOptions.phone || settings?.phone || '+92 42 35789000';
   const storeMobile = settings?.mobile || '';
   const drugLicense = settings?.drug_license_number || 'DL-PK-LHR-2026-0891';
-  const ntnNumber = moreOptions?.ntn_strn || settings?.ntn_tax_number || 'NTN-PK-9812450-7';
+  const ntnNumber = resolvedMoreOptions.ntn_strn || settings?.ntn_tax_number || 'NTN-PK-9812450-7';
   const logoDataUrl = settings?.logo_data_url || '';
   const invoiceHeading = isReturn
     ? 'SALES RETURN / CREDIT NOTE'
-    : moreOptions?.custom_heading || moreOptions?.invoice_title || settings?.invoice_heading || 'TAX / COMMERCIAL INVOICE';
-  const invoiceSubtitle = moreOptions?.invoice_subtitle || '';
+    : resolvedMoreOptions.invoice_title || settings?.invoice_heading || 'TAX / COMMERCIAL INVOICE';
+  const customTopHeading = resolvedMoreOptions.custom_heading || '';
+  const invoiceSubtitle = resolvedMoreOptions.invoice_subtitle || '';
   const footerMessage =
-    moreOptions?.footer_note ||
+    resolvedMoreOptions.footer_note ||
     settings?.invoice_footer_note ||
     'Medicines once sold will only be replaced or returned within 3 days with original bill. Loose & cold-chain items are non-returnable.';
-  const customTerms = moreOptions?.custom_terms || '';
-  const thankYouMessage = moreOptions?.thank_you_message || 'Thank You — Get Well Soon!';
+  const customTerms = resolvedMoreOptions.custom_terms || '';
+  const thankYouMessage = resolvedMoreOptions.thank_you_message || 'Thank You — Get Well Soon!';
 
   const fmtMoney = (val: unknown) =>
     Number(val || 0).toLocaleString('en-PK', {
@@ -345,6 +412,34 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
 
   const toggleField = (key: keyof InvoiceFieldVisibility) => {
     setFields((prev) => ({ ...prev, [key]: !prev[key] }));
+    const mapping: Partial<Record<keyof InvoiceFieldVisibility, Array<keyof SalesInvoiceVisibilityFields>>> = {
+      showLogo: ['store_logo'],
+      showDrugLicense: ['drug_license'],
+      showNtn: ['ntn_strn'],
+      showItemCode: ['item_code'],
+      showCompany: ['item_company'],
+      showPacking: ['packing_details'],
+      showBatchExpiry: ['batch_number', 'expiry_date'],
+      showBonus: ['bonus_quantity'],
+      showDiscount: ['discount'],
+      showTax: ['tax'],
+      showPreviousBalance: ['previous_balance'],
+      showSalesman: ['salesman_name'],
+      showDeliveryman: ['deliveryman_name'],
+      showSignature: ['signature_line'],
+      showFooter: ['footer_note'],
+    };
+    const mappedKeys = mapping[key];
+    if (mappedKeys && mappedKeys.length > 0) {
+      const currentVal = activeVisibility[mappedKeys[0]] !== false;
+      setSessionOverrides((prev) => {
+        const next = { ...prev };
+        for (const mk of mappedKeys) {
+          next[mk] = !currentVal;
+        }
+        return next;
+      });
+    }
   };
 
   const fontScaleClass =
@@ -712,21 +807,21 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
               {[
-                { key: 'showLogo', label: 'Store Logo' },
-                { key: 'showDrugLicense', label: 'Drug License #' },
-                { key: 'showNtn', label: 'NTN / Tax ID' },
-                { key: 'showItemCode', label: 'Item Code' },
-                { key: 'showCompany', label: 'Company Name' },
-                { key: 'showPacking', label: 'Packing' },
-                { key: 'showBatchExpiry', label: 'Batch & Expiry' },
-                { key: 'showDiscount', label: 'Discount Column' },
-                { key: 'showTax', label: 'Tax / Advance Tax' },
-                { key: 'showPreviousBalance', label: 'Previous Balance' },
-                { key: 'showSalesman', label: 'Salesman Name' },
-                { key: 'showDeliveryman', label: 'Deliveryman Name' },
-                { key: 'showSignature', label: 'Authorized Signature' },
-                { key: 'showFooter', label: 'Footer Note' },
-                { key: 'showAccountingVerification', label: 'GL Journal Proof' },
+                { key: 'showLogo', label: 'Store Logo', checked: showStoreLogo },
+                { key: 'showDrugLicense', label: 'Drug License #', checked: showDrugLicense },
+                { key: 'showNtn', label: 'NTN / Tax ID', checked: showNtn },
+                { key: 'showItemCode', label: 'Item Code', checked: showItemCode },
+                { key: 'showCompany', label: 'Company Name', checked: showItemCompany },
+                { key: 'showPacking', label: 'Packing', checked: showPacking },
+                { key: 'showBatchExpiry', label: 'Batch & Expiry', checked: showBatch || showExpiry },
+                { key: 'showDiscount', label: 'Discount Column', checked: showDiscount },
+                { key: 'showTax', label: 'Tax / Advance Tax', checked: showTax },
+                { key: 'showPreviousBalance', label: 'Previous Balance', checked: showPrevBalance },
+                { key: 'showSalesman', label: 'Salesman Name', checked: showSalesman },
+                { key: 'showDeliveryman', label: 'Deliveryman Name', checked: showDeliveryman },
+                { key: 'showSignature', label: 'Authorized Signature', checked: showSignature },
+                { key: 'showFooter', label: 'Footer Note', checked: showFooterNote },
+                { key: 'showAccountingVerification', label: 'GL Journal Proof', checked: Boolean(fields.showAccountingVerification) },
               ].map((item) => (
                 <label
                   key={item.key}
@@ -734,7 +829,7 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 >
                   <input
                     type="checkbox"
-                    checked={Boolean(fields[item.key as keyof InvoiceFieldVisibility])}
+                    checked={item.checked}
                     onChange={() => toggleField(item.key as keyof InvoiceFieldVisibility)}
                     className="rounded text-emerald-600 focus:ring-emerald-500"
                   />
@@ -803,11 +898,15 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                ========================================================= */
             <div
               ref={printAreaRef}
+              style={{
+                padding: `${activeLayout.page_padding_mm}mm`,
+                lineHeight: lineHeightCss,
+              }}
               className={`ams-sales-print-a4 bg-white border border-slate-400 shadow-[0_12px_32px_rgba(0,0,0,0.45)] ${
                 orientation === 'landscape'
                   ? 'w-[297mm] max-w-[297mm] min-h-[210mm]'
                   : 'w-[210mm] max-w-[210mm] min-h-[297mm]'
-              } p-6 lg:p-7 text-slate-900 ${fontScaleClass} leading-snug relative print:border-0 print:shadow-none print:p-2 print:w-full print:max-w-none print:min-h-0`}
+              } text-slate-900 ${fontScaleClass} relative print:border-0 print:shadow-none print:p-2 print:w-full print:max-w-none print:min-h-0`}
             >
               {/* Multi-Page Visual Page Break Markers (Screen Preview Only) */}
               {zoomState.totalPages > 1 &&
@@ -848,10 +947,40 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 </div>
               )}
 
+              {/* Custom Top Banner Heading (if configured & enabled) */}
+              {showCustomHeading && customTopHeading && (
+                <div
+                  style={{
+                    textAlign: activeLayout.header_alignment,
+                    fontSize: sz(activeLayout.header_meta_font_px),
+                  }}
+                  className="font-bold uppercase tracking-wider text-slate-700 border-b border-slate-200 pb-1.5 mb-2"
+                >
+                  {customTopHeading}
+                </div>
+              )}
+
               {/* Store Header */}
-              <div className="border-b-2 border-slate-900 pb-4 mb-4 flex items-start justify-between gap-4">
-                <div className="flex items-start gap-3.5">
-                  {fields.showLogo && logoDataUrl && (
+              <div
+                style={{ marginBottom: `${activeLayout.section_gap_px}px` }}
+                className={`border-b-2 border-slate-900 pb-4 flex ${
+                  activeLayout.header_alignment === 'center'
+                    ? 'flex-col items-center text-center gap-3'
+                    : activeLayout.header_alignment === 'right'
+                    ? 'flex-row-reverse items-start justify-between gap-4 text-right'
+                    : 'items-start justify-between gap-4'
+                }`}
+              >
+                <div
+                  className={`flex ${
+                    activeLayout.header_alignment === 'center'
+                      ? 'flex-col items-center'
+                      : activeLayout.header_alignment === 'right'
+                      ? 'flex-row-reverse items-start'
+                      : 'items-start'
+                  } gap-3.5`}
+                >
+                  {showStoreLogo && logoDataUrl && (
                     <img
                       src={logoDataUrl}
                       alt={storeName}
@@ -859,39 +988,81 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                     />
                   )}
                   <div>
-                    <h1 className="text-3xl font-black tracking-tight text-slate-950 uppercase leading-tight">
+                    <h1
+                      style={{ fontSize: sz(activeLayout.store_name_font_px) }}
+                      className="font-black tracking-tight text-slate-950 uppercase leading-tight"
+                    >
                       {storeName}
                     </h1>
-                    {invoiceSubtitle && (
-                      <p className="text-sm font-semibold text-slate-700 tracking-wide mt-0.5">{invoiceSubtitle}</p>
+                    {showInvoiceSubtitle && invoiceSubtitle && (
+                      <p
+                        style={{ fontSize: sz(activeLayout.header_meta_font_px) }}
+                        className="font-semibold text-slate-700 tracking-wide mt-0.5"
+                      >
+                        {invoiceSubtitle}
+                      </p>
                     )}
-                    <p className="text-sm font-semibold text-slate-700 mt-0.5">{storeAddress}</p>
-                    <p className="text-xs text-slate-700 mt-1">
-                      Phone: <span className="font-semibold text-slate-900">{storePhone}</span>
-                      {storeMobile ? ` · Mobile: ${storeMobile}` : ''}
-                      {fields.showDrugLicense && drugLicense
-                        ? ` · Drug License: ${drugLicense}`
-                        : ''}
-                      {fields.showNtn && ntnNumber ? ` · NTN: ${ntnNumber}` : ''}
-                    </p>
+                    {showStoreAddress && storeAddress && (
+                      <p
+                        style={{ fontSize: sz(activeLayout.header_meta_font_px) }}
+                        className="font-semibold text-slate-700 mt-0.5"
+                      >
+                        {storeAddress}
+                      </p>
+                    )}
+                    {(showStorePhone || showDrugLicense || showNtn) && (
+                      <p
+                        style={{ fontSize: sz(Math.max(10, activeLayout.header_meta_font_px - 1)) }}
+                        className="text-slate-700 mt-1"
+                      >
+                        {showStorePhone && storePhone ? (
+                          <>
+                            Phone: <span className="font-semibold text-slate-900">{storePhone}</span>
+                            {storeMobile ? ` · Mobile: ${storeMobile}` : ''}
+                          </>
+                        ) : null}
+                        {showDrugLicense && drugLicense
+                          ? `${showStorePhone && storePhone ? ' · ' : ''}Drug License: ${drugLicense}`
+                          : ''}
+                        {showNtn && ntnNumber
+                          ? `${(showStorePhone && storePhone) || (showDrugLicense && drugLicense) ? ' · ' : ''}NTN: ${ntnNumber}`
+                          : ''}
+                      </p>
+                    )}
                   </div>
                 </div>
 
-                <div className="text-right shrink-0">
-                  <div className="inline-block px-3.5 py-1.5 rounded bg-slate-900 text-white text-sm font-black tracking-wider uppercase">
-                    {isReturn
-                      ? 'SALES RETURN / CREDIT NOTE'
-                      : `${docRecord.invoice_type || 'RETAIL'} — ${invoiceHeading}`}
-                  </div>
+                <div
+                  className={`shrink-0 ${
+                    activeLayout.header_alignment === 'center'
+                      ? 'text-center'
+                      : activeLayout.header_alignment === 'right'
+                      ? 'text-left'
+                      : 'text-right'
+                  }`}
+                >
+                  {showInvoiceTitle && (
+                    <div className="inline-block px-3.5 py-1.5 rounded bg-slate-900 text-white text-sm font-black tracking-wider uppercase">
+                      {isReturn
+                        ? 'SALES RETURN / CREDIT NOTE'
+                        : `${docRecord.invoice_type || 'RETAIL'} — ${invoiceHeading}`}
+                    </div>
+                  )}
                   <div className="mt-2 text-lg font-black font-mono text-slate-950">
                     {isReturn
                       ? `Return #: ${docRecord.return_number}`
                       : `Invoice #: ${docRecord.invoice_number}`}
                   </div>
-                  <div className="text-sm text-slate-700 mt-0.5">
+                  <div
+                    style={{ fontSize: sz(activeLayout.header_meta_font_px) }}
+                    className="text-slate-700 mt-0.5"
+                  >
                     Date:{' '}
                     <span className="font-bold text-slate-950">
                       {formatAppDate(isReturn ? docRecord.return_date : docRecord.invoice_date)}
+                      {showInvoiceTime && docRecord.created_at
+                        ? ` ${formatPKT24Time(docRecord.created_at)}`
+                        : ''}
                     </span>
                   </div>
                   {isReturn && docRecord.original_invoice_number && (
@@ -903,28 +1074,44 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
               </div>
 
               {/* Customer & Billing Details Grid */}
-              <div className="grid grid-cols-2 gap-4 mb-4 p-3.5 rounded-lg bg-slate-50 border border-slate-300">
+              <div
+                style={{
+                  marginBottom: `${activeLayout.section_gap_px}px`,
+                  fontSize: sz(activeLayout.header_meta_font_px),
+                }}
+                className="grid grid-cols-2 gap-4 p-3.5 rounded-lg bg-slate-50 border border-slate-300"
+              >
                 <div>
                   <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
                     Customer Details
                   </div>
                   <div className="text-lg font-black text-slate-950 mt-0.5 leading-snug">
                     {docRecord.customer_name || 'Walk-in Cash Customer'}
+                    {showCustomerCity && docRecord.customer_city ? ` (${docRecord.customer_city})` : ''}
                   </div>
-                  {!isReturn && docRecord.buyer_name && (
-                    <div className="text-[13px] font-bold text-slate-800 mt-0.5">
+                  {!isReturn && showBuyerName && docRecord.buyer_name && (
+                    <div className="font-bold text-slate-800 mt-0.5">
                       Buyer: {docRecord.buyer_name}
                     </div>
                   )}
-                  <div className="text-[13px] text-slate-700 mt-1">
-                    {docRecord.customer_code ? `Account Code: ${docRecord.customer_code} · ` : ''}
-                    Tax Status:{' '}
-                    <span className="font-semibold text-slate-900">
-                      {docRecord.customer_filer_status || 'Filer'}
-                    </span>
-                  </div>
+                  {((showCustomerCode && docRecord.customer_code) || showCustomerFilerStatus) && (
+                    <div className="text-slate-700 mt-1">
+                      {showCustomerCode && docRecord.customer_code
+                        ? `Account Code: ${docRecord.customer_code}`
+                        : ''}
+                      {showCustomerCode && docRecord.customer_code && showCustomerFilerStatus ? ' · ' : ''}
+                      {showCustomerFilerStatus ? (
+                        <>
+                          Tax Status:{' '}
+                          <span className="font-semibold text-slate-900">
+                            {docRecord.customer_filer_status || 'Filer'}
+                          </span>
+                        </>
+                      ) : null}
+                    </div>
+                  )}
                   {((showCustPhone && docRecord.customer_phone) || (showCustAddress && docRecord.customer_address)) && (
-                    <div className="text-[13px] text-slate-700 mt-0.5">
+                    <div className="text-slate-700 mt-0.5">
                       {showCustPhone && docRecord.customer_phone ? `Contact: ${docRecord.customer_phone}` : ''}
                       {showCustPhone && docRecord.customer_phone && showCustAddress && docRecord.customer_address ? ' · ' : ''}
                       {showCustAddress && docRecord.customer_address ? `Address: ${docRecord.customer_address}` : ''}
@@ -934,341 +1121,598 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
 
                 <div className="text-right">
                   <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                    Payment & Billing Info
+                    Payment &amp; Billing Info
                   </div>
-                  <div className="text-sm font-bold text-slate-950 mt-0.5">
-                    {isReturn ? 'Settlement Mode' : 'Payment Method'}:{' '}
-                    <span className="uppercase">{paymentMethodLabel}</span>
-                  </div>
+                  {showPaymentMethod && (
+                    <div className="font-bold text-slate-950 mt-0.5">
+                      {isReturn ? 'Settlement Mode' : 'Payment Method'}:{' '}
+                      <span className="uppercase">{paymentMethodLabel}</span>
+                    </div>
+                  )}
                   {isReturn ? (
-                    <div className="text-[13px] text-slate-700 mt-1">
+                    <div className="text-slate-700 mt-1">
                       Reason: {docRecord.return_reason || 'Customer Return'}
                     </div>
                   ) : (
                     <>
-                      {fields.showSalesman && (
-                        <div className="text-[13px] text-slate-700 mt-1">
-                          Salesman: <span className="font-semibold text-slate-900">{docRecord.salesman || 'Counter Pharmacist'}</span>
+                      {showSalesman && (
+                        <div className="text-slate-700 mt-1">
+                          Salesman:{' '}
+                          <span className="font-semibold text-slate-900">
+                            {docRecord.salesman || 'Counter Pharmacist'}
+                          </span>
                         </div>
                       )}
-                      {fields.showDeliveryman && docRecord.deliveryman_name && (
-                        <div className="text-[13px] text-slate-700 mt-0.5">
-                          Deliveryman: <span className="font-semibold text-slate-900">{docRecord.deliveryman_name}</span>
+                      {showDeliveryman && docRecord.deliveryman_name && (
+                        <div className="text-slate-700 mt-0.5">
+                          Deliveryman:{' '}
+                          <span className="font-semibold text-slate-900">
+                            {docRecord.deliveryman_name}
+                          </span>
                           {docRecord.delivery_status ? ` (${docRecord.delivery_status})` : ''}
                         </div>
                       )}
                     </>
                   )}
-                  <div className="text-[13px] text-slate-700 mt-0.5">
-                    Document Status:{' '}
-                    <span
-                      className={`font-bold uppercase ${
-                        isCancelled ? 'text-rose-600' : 'text-emerald-700'
-                      }`}
-                    >
-                      {docRecord.status || 'completed'}
-                    </span>
-                  </div>
+                  {showDocumentStatus && (
+                    <div className="text-slate-700 mt-0.5">
+                      Document Status:{' '}
+                      <span
+                        className={`font-bold uppercase ${
+                          isCancelled ? 'text-rose-600' : 'text-emerald-700'
+                        }`}
+                      >
+                        {docRecord.status || 'completed'}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
               {/* Line Items Table (Supports Multi-Page Automatic Header Repetition) */}
-              <table className="w-full border-collapse border border-slate-300 mb-4 tabular-nums">
-                <thead>
-                  <tr className="bg-slate-900 text-white text-xs font-bold uppercase tracking-wide">
-                    <th className="py-2.5 px-1.5 text-left border border-slate-700 w-7">#</th>
-                    {fields.showItemCode && (
-                      <th className="py-2.5 px-1.5 text-left border border-slate-700">Code</th>
-                    )}
-                    <th className="py-2.5 px-1.5 text-left border border-slate-700">
-                      Item Description
-                    </th>
-                    {fields.showPacking && (
-                      <th className="py-2.5 px-1.5 text-center border border-slate-700">Packing</th>
-                    )}
-                    {fields.showBatchExpiry && (
-                      <th className="py-2.5 px-1.5 text-left border border-slate-700">
-                        Batch / Expiry
-                      </th>
-                    )}
-                    <th className="py-2.5 px-1.5 text-right border border-slate-700">
-                      {isReturn ? 'Ret. Qty' : 'Pack Qty'}
-                    </th>
-                    {!isReturn && (
-                      <th className="py-2.5 px-1.5 text-right border border-slate-700">Bonus</th>
-                    )}
-                    <th className="py-2.5 px-1.5 text-right border border-slate-700">Loose</th>
-                    <th className="py-2.5 px-1.5 text-right border border-slate-700">Rate</th>
-                    {fields.showDiscount && (
-                      <>
-                        <th className="py-2.5 px-1 text-right border border-slate-700 whitespace-nowrap">
-                          Disc 1%
-                        </th>
-                        <th className="py-2.5 px-1 text-right border border-slate-700 whitespace-nowrap">
-                          Disc 2%
-                        </th>
-                        <th className="py-2.5 px-1 text-right border border-slate-700 whitespace-nowrap">
-                          Net Rate
-                        </th>
-                        <th className="py-2.5 px-1.5 text-right border border-slate-700 whitespace-nowrap">
-                          Disc Amt
-                        </th>
-                      </>
-                    )}
-                    {fields.showTax && (
-                      <th className="py-2.5 px-1.5 text-right border border-slate-700">Tax</th>
-                    )}
-                    <th className="py-2.5 px-1.5 text-right border border-slate-700">Line Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {items.map((line, idx) => {
-                    const packQty = isReturn
-                      ? Number(line.return_quantity ?? line.quantity ?? 0)
-                      : Number(line.quantity ?? 0);
-                    const looseQty = isReturn
-                      ? Number(line.return_loose_quantity ?? line.loose_quantity ?? 0)
-                      : Number(line.loose_quantity ?? 0);
-                    const discAmt = Number(line.discount_amount ?? 0);
-                    const seq = resolveLineSequentialDiscounts(line, Number(line.unit_price || 0));
-                    const taxAmt = isReturn
-                      ? Number(line.gst_amount ?? line.tax_amount ?? 0)
-                      : Number(line.tax_amount ?? 0);
+              {(() => {
+                const cellPad = {
+                  padding: `${activeLayout.row_padding_y_px}px ${activeLayout.row_padding_x_px}px`,
+                };
+                const totalQtyCount = items.reduce((sum, line) => {
+                  const p = isReturn
+                    ? Number(line.return_quantity ?? line.quantity ?? 0)
+                    : Number(line.quantity ?? 0);
+                  const l = isReturn
+                    ? Number(line.return_loose_quantity ?? line.loose_quantity ?? 0)
+                    : Number(line.loose_quantity ?? 0);
+                  const b = !isReturn ? Number(line.bonus_quantity ?? 0) : 0;
+                  return sum + p + l + b;
+                }, 0);
 
-                    return (
-                      <tr key={line.id || idx} className="text-[13px] leading-snug">
-                        <td className="py-2 px-1.5 border border-slate-200 font-mono text-slate-600 font-semibold">
-                          {idx + 1}
-                        </td>
-                        {fields.showItemCode && (
-                          <td className="py-2 px-1.5 border border-slate-200 font-mono font-semibold text-slate-800">
-                            {line.item_code}
-                          </td>
-                        )}
-                        <td className="py-2 px-1.5 border border-slate-200 break-words">
-                          <div className="font-bold text-[13.5px] text-slate-950 break-words">
-                            {formatItemNameWithRemarks(line.item_name, line.remarks)}
-                            {line.variant_name && !String(line.item_name || '').includes(line.variant_name) ? (
-                              <span className="ml-1.5 text-[11.5px] font-semibold text-emerald-900">
-                                — {line.variant_name}
-                              </span>
-                            ) : null}
-                          </div>
-                          {fields.showCompany && line.company_name && (
-                            <div className="text-[11.5px] text-slate-600 mt-0.5">{line.company_name}</div>
+                return (
+                  <>
+                    <table
+                      style={{ marginBottom: `${activeLayout.section_gap_px}px` }}
+                      className="w-full border-collapse border border-slate-300 tabular-nums"
+                    >
+                      <thead>
+                        <tr
+                          style={{ fontSize: sz(activeLayout.table_header_font_px) }}
+                          className="bg-slate-900 text-white font-bold uppercase tracking-wide"
+                        >
+                          {showSerialNumber && (
+                            <th
+                              style={{ ...cellPad, width: `${activeLayout.col_width_serial_pct}%` }}
+                              className="text-left border border-slate-700"
+                            >
+                              #
+                            </th>
                           )}
-                        </td>
-                        {fields.showPacking && (
-                          <td className="py-2 px-1.5 border border-slate-200 text-center font-mono">
-                            {line.packing}
-                          </td>
+                          {showItemCode && (
+                            <th style={cellPad} className="text-left border border-slate-700">
+                              Code
+                            </th>
+                          )}
+                          <th
+                            style={{
+                              ...cellPad,
+                              width: `${activeLayout.col_width_item_pct}%`,
+                              textAlign: activeLayout.align_item_col,
+                            }}
+                            className="border border-slate-700"
+                          >
+                            Item Description
+                          </th>
+                          {showPacking && (
+                            <th style={cellPad} className="text-center border border-slate-700">
+                              Packing
+                            </th>
+                          )}
+                          {(showBatch || showExpiry) && (
+                            <th style={cellPad} className="text-left border border-slate-700">
+                              {showBatch && showExpiry
+                                ? 'Batch / Expiry'
+                                : showBatch
+                                ? 'Batch'
+                                : 'Expiry'}
+                            </th>
+                          )}
+                          <th
+                            style={{
+                              ...cellPad,
+                              width: `${activeLayout.col_width_qty_pct}%`,
+                              textAlign: activeLayout.align_qty_col,
+                            }}
+                            className="border border-slate-700"
+                          >
+                            {isReturn ? 'Ret. Qty' : 'Pack Qty'}
+                          </th>
+                          {!isReturn && showBonus && (
+                            <th
+                              style={{
+                                ...cellPad,
+                                width: `${activeLayout.col_width_bonus_pct}%`,
+                                textAlign: activeLayout.align_bonus_col,
+                              }}
+                              className="border border-slate-700"
+                            >
+                              Bonus
+                            </th>
+                          )}
+                          {showLoose && (
+                            <th style={cellPad} className="text-right border border-slate-700">
+                              Loose
+                            </th>
+                          )}
+                          {showUnitRate && (
+                            <th
+                              style={{
+                                ...cellPad,
+                                width: `${activeLayout.col_width_rate_pct}%`,
+                                textAlign: activeLayout.align_rate_col,
+                              }}
+                              className="border border-slate-700"
+                            >
+                              Rate
+                            </th>
+                          )}
+                          {showDiscount && (
+                            <>
+                              {showDiscountBreakdown && (
+                                <>
+                                  <th style={cellPad} className="text-right border border-slate-700 whitespace-nowrap">
+                                    Disc 1%
+                                  </th>
+                                  <th style={cellPad} className="text-right border border-slate-700 whitespace-nowrap">
+                                    Disc 2%
+                                  </th>
+                                  <th style={cellPad} className="text-right border border-slate-700 whitespace-nowrap">
+                                    Net Rate
+                                  </th>
+                                </>
+                              )}
+                              <th
+                                style={{
+                                  ...cellPad,
+                                  width: `${activeLayout.col_width_disc_pct}%`,
+                                  textAlign: activeLayout.align_disc_col,
+                                }}
+                                className="border border-slate-700 whitespace-nowrap"
+                              >
+                                Disc Amt
+                              </th>
+                            </>
+                          )}
+                          {showTax && (
+                            <th style={cellPad} className="text-right border border-slate-700">
+                              Tax
+                            </th>
+                          )}
+                          <th
+                            style={{
+                              ...cellPad,
+                              width: `${activeLayout.col_width_amount_pct}%`,
+                              textAlign: activeLayout.align_amount_col,
+                            }}
+                            className="border border-slate-700"
+                          >
+                            Line Total
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {items.map((line, idx) => {
+                          const packQty = isReturn
+                            ? Number(line.return_quantity ?? line.quantity ?? 0)
+                            : Number(line.quantity ?? 0);
+                          const looseQty = isReturn
+                            ? Number(line.return_loose_quantity ?? line.loose_quantity ?? 0)
+                            : Number(line.loose_quantity ?? 0);
+                          const discAmt = Number(line.discount_amount ?? 0);
+                          const seq = resolveLineSequentialDiscounts(line, Number(line.unit_price || 0));
+                          const taxAmt = isReturn
+                            ? Number(line.gst_amount ?? line.tax_amount ?? 0)
+                            : Number(line.tax_amount ?? 0);
+
+                          return (
+                            <tr
+                              key={line.id || idx}
+                              style={{ fontSize: sz(activeLayout.table_number_font_px) }}
+                            >
+                              {showSerialNumber && (
+                                <td
+                                  style={cellPad}
+                                  className="border border-slate-200 font-mono text-slate-600 font-semibold"
+                                >
+                                  {idx + 1}
+                                </td>
+                              )}
+                              {showItemCode && (
+                                <td
+                                  style={cellPad}
+                                  className="border border-slate-200 font-mono font-semibold text-slate-800"
+                                >
+                                  {line.item_code}
+                                </td>
+                              )}
+                              <td
+                                style={{ ...cellPad, textAlign: activeLayout.align_item_col }}
+                                className="border border-slate-200 break-words"
+                              >
+                                <div
+                                  style={{ fontSize: sz(activeLayout.item_name_font_px) }}
+                                  className="font-bold text-slate-950 break-words"
+                                >
+                                  {formatItemNameWithRemarks(
+                                    line.item_name,
+                                    showLineRemarks ? line.remarks : undefined
+                                  )}
+                                  {line.variant_name &&
+                                  !String(line.item_name || '').includes(line.variant_name) ? (
+                                    <span className="ml-1.5 font-semibold text-emerald-900">
+                                      — {line.variant_name}
+                                    </span>
+                                  ) : null}
+                                </div>
+                                {((showItemCompany && line.company_name) ||
+                                  (showBarcode && line.barcode)) && (
+                                  <div
+                                    style={{ fontSize: sz(activeLayout.item_subtext_font_px) }}
+                                    className="text-slate-600 mt-0.5"
+                                  >
+                                    {showItemCompany && line.company_name ? line.company_name : ''}
+                                    {showItemCompany && line.company_name && showBarcode && line.barcode
+                                      ? ' · '
+                                      : ''}
+                                    {showBarcode && line.barcode ? `BC: ${line.barcode}` : ''}
+                                  </div>
+                                )}
+                              </td>
+                              {showPacking && (
+                                <td
+                                  style={cellPad}
+                                  className="border border-slate-200 text-center font-mono"
+                                >
+                                  {line.packing}
+                                </td>
+                              )}
+                              {(showBatch || showExpiry) && (
+                                <td
+                                  style={{ ...cellPad, fontSize: sz(activeLayout.item_subtext_font_px) }}
+                                  className="border border-slate-200 font-mono"
+                                >
+                                  {showBatch && (
+                                    <div className="font-semibold text-slate-800">
+                                      {line.batch_number || '-'}
+                                    </div>
+                                  )}
+                                  {showExpiry && line.expiry_date && (
+                                    <div className="text-slate-600">
+                                      Exp: {formatAppDate(line.expiry_date)}
+                                    </div>
+                                  )}
+                                </td>
+                              )}
+                              <td
+                                style={{ ...cellPad, textAlign: activeLayout.align_qty_col }}
+                                className="border border-slate-200 font-mono font-bold text-slate-950"
+                              >
+                                {packQty}
+                              </td>
+                              {!isReturn && showBonus && (
+                                <td
+                                  style={{ ...cellPad, textAlign: activeLayout.align_bonus_col }}
+                                  className="border border-slate-200 font-mono font-bold text-emerald-800"
+                                >
+                                  {Number(line.bonus_quantity || 0) > 0
+                                    ? Number(line.bonus_quantity)
+                                    : '-'}
+                                </td>
+                              )}
+                              {showLoose && (
+                                <td
+                                  style={cellPad}
+                                  className="border border-slate-200 text-right font-mono"
+                                >
+                                  {looseQty > 0 ? looseQty : '-'}
+                                </td>
+                              )}
+                              {showUnitRate && (
+                                <td
+                                  style={{ ...cellPad, textAlign: activeLayout.align_rate_col }}
+                                  className="border border-slate-200 font-mono font-semibold"
+                                >
+                                  {fmtMoney(line.unit_price)}
+                                </td>
+                              )}
+                              {showDiscount && (
+                                <>
+                                  {showDiscountBreakdown && (
+                                    <>
+                                      <td style={cellPad} className="border border-slate-200 text-right font-mono">
+                                        {seq.discount_1_percent > 0 ? `${seq.discount_1_percent}%` : '-'}
+                                      </td>
+                                      <td style={cellPad} className="border border-slate-200 text-right font-mono">
+                                        {seq.discount_2_percent > 0 ? `${seq.discount_2_percent}%` : '-'}
+                                      </td>
+                                      <td style={cellPad} className="border border-slate-200 text-right font-mono font-semibold">
+                                        {fmtMoney(seq.net_rate)}
+                                      </td>
+                                    </>
+                                  )}
+                                  <td
+                                    style={{ ...cellPad, textAlign: activeLayout.align_disc_col }}
+                                    className="border border-slate-200 font-mono"
+                                  >
+                                    {discAmt > 0 ? fmtMoney(discAmt) : '-'}
+                                  </td>
+                                </>
+                              )}
+                              {showTax && (
+                                <td
+                                  style={cellPad}
+                                  className="border border-slate-200 text-right font-mono"
+                                >
+                                  {taxAmt > 0 ? fmtMoney(taxAmt) : '-'}
+                                </td>
+                              )}
+                              <td
+                                style={{
+                                  ...cellPad,
+                                  textAlign: activeLayout.align_amount_col,
+                                  fontSize: sz(activeLayout.table_number_font_px),
+                                }}
+                                className="border border-slate-200 font-mono font-bold text-slate-950"
+                              >
+                                {fmtMoney(line.line_total)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {items.length === 0 && (
+                          <tr>
+                            <td
+                              colSpan={16}
+                              className="py-5 px-3 text-center text-xs font-semibold text-amber-800 bg-amber-50/60 border border-slate-200"
+                            >
+                              {loadingDetails
+                                ? 'Loading invoice items...'
+                                : 'No saved item rows exist for this invoice in the database (0 items).'}
+                            </td>
+                          </tr>
                         )}
-                        {fields.showBatchExpiry && (
-                          <td className="py-2 px-1.5 border border-slate-200 font-mono text-[11.5px]">
-                            <div className="font-semibold text-slate-800">{line.batch_number || '-'}</div>
-                            {line.expiry_date && (
-                              <div className="text-slate-600">Exp: {formatAppDate(line.expiry_date)}</div>
+                      </tbody>
+                    </table>
+
+                    {/* Totals, Previous Balance, Paid & Remaining Summary */}
+                    <div className="grid grid-cols-12 gap-6 items-start ams-avoid-break">
+                      <div
+                        style={{
+                          textAlign: activeLayout.footer_alignment,
+                          fontSize: sz(activeLayout.footer_font_px),
+                        }}
+                        className="col-span-7 space-y-2.5"
+                      >
+                        {showRemarks && docRecord.remarks && (
+                          <div className="p-2.5 rounded bg-slate-50 border border-slate-200">
+                            <span className="font-bold text-slate-800">Remarks: </span>
+                            <span className="text-slate-700">{docRecord.remarks}</span>
+                          </div>
+                        )}
+
+                        {((showFooterNote && footerMessage) ||
+                          (showCustomTerms && customTerms) ||
+                          (showThankYouMessage && thankYouMessage)) && (
+                          <div className="p-3 rounded border border-slate-200 text-slate-700 space-y-1.5">
+                            {showFooterNote && footerMessage && (
+                              <div>
+                                <div className="font-bold text-slate-900 uppercase text-[11px]">
+                                  Terms &amp; Store Policy:
+                                </div>
+                                <p className="whitespace-pre-line text-slate-700 leading-snug">
+                                  {footerMessage}
+                                </p>
+                              </div>
                             )}
-                          </td>
+                            {showCustomTerms && customTerms && (
+                              <div className="pt-1 border-t border-slate-200">
+                                <div className="font-bold text-slate-900 uppercase text-[11px]">
+                                  Custom Terms &amp; Conditions:
+                                </div>
+                                <p className="whitespace-pre-line text-slate-700 leading-snug">
+                                  {customTerms}
+                                </p>
+                              </div>
+                            )}
+                            {showThankYouMessage && thankYouMessage && (
+                              <div className="pt-1 text-emerald-800 font-bold">
+                                {thankYouMessage}
+                              </div>
+                            )}
+                          </div>
                         )}
-                        <td className="py-2 px-1.5 border border-slate-200 text-right font-mono font-bold text-slate-950">
-                          {packQty}
-                        </td>
-                        {!isReturn && (
-                          <td className="py-2 px-1.5 border border-slate-200 text-right font-mono font-bold text-emerald-800">
-                            {Number(line.bonus_quantity || 0) > 0 ? Number(line.bonus_quantity) : '-'}
-                          </td>
+
+                        {showSignature && (
+                          <div className="pt-8 grid grid-cols-2 gap-8 text-center">
+                            <div className="border-t border-slate-400 pt-1 text-xs font-semibold text-slate-700">
+                              Customer Signature
+                            </div>
+                            <div className="border-t border-slate-400 pt-1 text-xs font-semibold text-slate-700">
+                              Authorized Pharmacist / Signature
+                            </div>
+                          </div>
                         )}
-                        <td className="py-2 px-1.5 border border-slate-200 text-right font-mono">
-                          {looseQty > 0 ? looseQty : '-'}
-                        </td>
-                        <td className="py-2 px-1.5 border border-slate-200 text-right font-mono font-semibold">
-                          {fmtMoney(line.unit_price)}
-                        </td>
-                        {fields.showDiscount && (
+
+                        {showPrintTimestamp && (
+                          <div className="text-[10px] text-slate-400 font-mono">
+                            Printed: {formatAppDate(new Date().toISOString())}
+                          </div>
+                        )}
+                      </div>
+
+                      <div
+                        style={{ fontSize: sz(activeLayout.totals_font_px) }}
+                        className="col-span-5 bg-slate-50 rounded-lg border border-slate-300 p-3.5 space-y-2 tabular-nums"
+                      >
+                        {showItemsQtySummary && (
+                          <div className="flex justify-between text-xs font-bold text-slate-700 border-b border-slate-200 pb-1.5">
+                            <span>
+                              Items: <span className="font-mono text-slate-950">{items.length}</span>
+                            </span>
+                            <span>
+                              Total Qty:{' '}
+                              <span className="font-mono text-slate-950">
+                                {Math.round(totalQtyCount * 100) / 100}
+                              </span>
+                            </span>
+                          </div>
+                        )}
+
+                        {showGrossTotal && (
+                          <div className="flex justify-between">
+                            <span className="text-slate-700 font-medium">
+                              {isReturn ? 'Gross Return Amount:' : 'Gross Amount:'}
+                            </span>
+                            <span className="font-mono font-bold text-slate-900">
+                              Rs. {fmtMoney(savedGross)}
+                            </span>
+                          </div>
+                        )}
+
+                        {showDiscount && (savedItemDisc > 0 || savedTotalDisc > 0) && (
                           <>
-                            <td className="py-2 px-1 border border-slate-200 text-right font-mono">
-                              {seq.discount_1_percent > 0 ? `${seq.discount_1_percent}%` : '-'}
-                            </td>
-                            <td className="py-2 px-1 border border-slate-200 text-right font-mono">
-                              {seq.discount_2_percent > 0 ? `${seq.discount_2_percent}%` : '-'}
-                            </td>
-                            <td className="py-2 px-1 border border-slate-200 text-right font-mono font-semibold">
-                              {fmtMoney(seq.net_rate)}
-                            </td>
-                            <td className="py-2 px-1.5 border border-slate-200 text-right font-mono">
-                              {discAmt > 0 ? fmtMoney(discAmt) : '-'}
-                            </td>
+                            {savedItemDisc > 0 && (
+                              <div className="flex justify-between text-slate-700">
+                                <span>Item Discounts:</span>
+                                <span className="font-mono font-semibold">
+                                  - Rs. {fmtMoney(savedItemDisc)}
+                                </span>
+                              </div>
+                            )}
+                            {savedInvoiceDisc > 0 && (
+                              <div className="flex justify-between text-slate-700">
+                                <span>
+                                  Invoice Discount ({Number(docRecord.invoice_discount_percent || 0)}%):
+                                </span>
+                                <span className="font-mono font-semibold">
+                                  - Rs. {fmtMoney(savedInvoiceDisc)}
+                                </span>
+                              </div>
+                            )}
+                            {savedItemDisc === 0 && savedInvoiceDisc === 0 && savedTotalDisc > 0 && (
+                              <div className="flex justify-between text-slate-700">
+                                <span>Discount Adjustment:</span>
+                                <span className="font-mono font-semibold">
+                                  - Rs. {fmtMoney(savedTotalDisc)}
+                                </span>
+                              </div>
+                            )}
                           </>
                         )}
-                        {fields.showTax && (
-                          <td className="py-2 px-1.5 border border-slate-200 text-right font-mono">
-                            {taxAmt > 0 ? fmtMoney(taxAmt) : '-'}
-                          </td>
+
+                        {showTaxableAmount && (
+                          <div className="flex justify-between border-t border-slate-200 pt-1.5">
+                            <span className="text-slate-800 font-semibold">Taxable Amount:</span>
+                            <span className="font-mono font-bold text-slate-900">
+                              Rs. {fmtMoney(savedTaxable)}
+                            </span>
+                          </div>
                         )}
-                        <td className="py-2 px-1.5 border border-slate-200 text-right font-mono font-bold text-[13.5px] text-slate-950">
-                          {fmtMoney(line.line_total)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {items.length === 0 && (
-                    <tr>
-                      <td
-                        colSpan={15}
-                        className="py-5 px-3 text-center text-xs font-semibold text-amber-800 bg-amber-50/60 border border-slate-200"
-                      >
-                        {loadingDetails
-                          ? 'Loading invoice items...'
-                          : 'No saved item rows exist for this invoice in the database (0 items).'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
 
-              {/* Totals, Previous Balance, Paid & Remaining Summary */}
-              <div className="grid grid-cols-12 gap-6 items-start ams-avoid-break">
-                <div className="col-span-7 space-y-2.5">
-                  {showRemarks && docRecord.remarks && (
-                    <div className="p-2.5 rounded bg-slate-50 border border-slate-200 text-[13px]">
-                      <span className="font-bold text-slate-800">Remarks: </span>
-                      <span className="text-slate-700">{docRecord.remarks}</span>
-                    </div>
-                  )}
+                        {showTax && (
+                          <>
+                            {savedGst > 0 && (
+                              <div className="flex justify-between text-slate-700">
+                                <span>GST / Sales Tax:</span>
+                                <span className="font-mono font-semibold">
+                                  + Rs. {fmtMoney(savedGst)}
+                                </span>
+                              </div>
+                            )}
+                            {(Number(docRecord.advance_tax_applicable) === 1 || savedAdvTax > 0) && (
+                              <div className="flex justify-between text-slate-700">
+                                <span>Advance Tax ({savedAdvTaxRate}%):</span>
+                                <span className="font-mono font-semibold">
+                                  + Rs. {fmtMoney(savedAdvTax)}
+                                </span>
+                              </div>
+                            )}
+                          </>
+                        )}
 
-                  {showFooterNote && (footerMessage || customTerms || thankYouMessage) && (
-                    <div className="p-3 rounded border border-slate-200 text-xs text-slate-700 space-y-1.5">
-                      {footerMessage && (
-                        <div>
-                          <div className="font-bold text-slate-900 uppercase text-[11px]">
-                            Terms & Store Policy:
+                        {showDeliveryCharges && Number(docRecord.delivery_charges || 0) > 0 && (
+                          <div className="flex justify-between text-slate-700">
+                            <span>Delivery / Add Expense:</span>
+                            <span className="font-mono font-semibold">
+                              + Rs. {fmtMoney(docRecord.delivery_charges)}
+                            </span>
                           </div>
-                          <p className="whitespace-pre-line text-slate-700 leading-snug">{footerMessage}</p>
-                        </div>
-                      )}
-                      {customTerms && (
-                        <div className="pt-1 border-t border-slate-200">
-                          <div className="font-bold text-slate-900 uppercase text-[11px]">
-                            Custom Terms & Conditions:
+                        )}
+
+                        {showNetTotal && (
+                          <div
+                            style={{ fontSize: sz(activeLayout.net_total_font_px) }}
+                            className="flex justify-between items-baseline border-t-2 border-slate-900 pt-2 font-black text-slate-950"
+                          >
+                            <span>{isReturn ? 'Net Return Amount:' : 'Net Invoice Amount:'}</span>
+                            <span className="font-mono">Rs. {fmtMoney(savedNetTotal)}</span>
                           </div>
-                          <p className="whitespace-pre-line text-slate-700 leading-snug">{customTerms}</p>
-                        </div>
-                      )}
-                      {thankYouMessage && (
-                        <div className="pt-1 text-emerald-800 font-bold text-[13px]">
-                          {thankYouMessage}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                        )}
 
-                  {fields.showSignature && (
-                    <div className="pt-8 grid grid-cols-2 gap-8 text-center">
-                      <div className="border-t border-slate-400 pt-1 text-xs font-semibold text-slate-700">
-                        Customer Signature
+                        {!isReturn && showPrevBalance && (
+                          <div className="flex justify-between text-slate-700 pt-1.5 border-t border-slate-200">
+                            <span>Previous Customer Balance:</span>
+                            <span className="font-mono font-semibold">
+                              Rs. {fmtMoney(savedPrevBalance)} ({savedPrevBalanceType})
+                            </span>
+                          </div>
+                        )}
+
+                        {!isReturn && showTotalReceivable && (showPrevBalance || savedPrevBalance !== 0) && (
+                          <div className="flex justify-between font-bold text-slate-900">
+                            <span>Total Receivable:</span>
+                            <span className="font-mono">Rs. {fmtMoney(savedTotalReceivable)}</span>
+                          </div>
+                        )}
+
+                        {showPaid && (
+                          <div className="flex justify-between text-emerald-800 font-bold pt-1.5 border-t border-slate-200">
+                            <span>
+                              {isReturn
+                                ? `Refunded (${paymentMethodLabel}):`
+                                : `Paid Amount (${paymentMethodLabel}):`}
+                            </span>
+                            <span className="font-mono">Rs. {fmtMoney(savedPaidAmount)}</span>
+                          </div>
+                        )}
+
+                        {!isReturn && showRemaining && (
+                          <div className="flex justify-between border-t border-slate-300 pt-1.5 text-[15px] font-black text-slate-950">
+                            <span>Remaining Balance:</span>
+                            <span className="font-mono">Rs. {fmtMoney(savedRemainingBalance)}</span>
+                          </div>
+                        )}
                       </div>
-                      <div className="border-t border-slate-400 pt-1 text-xs font-semibold text-slate-700">
-                        Authorized Pharmacist / Signature
-                      </div>
                     </div>
-                  )}
-                </div>
-
-                <div className="col-span-5 bg-slate-50 rounded-lg border border-slate-300 p-3.5 space-y-2 text-sm tabular-nums">
-                  <div className="flex justify-between">
-                    <span className="text-slate-700 font-medium">
-                      {isReturn ? 'Gross Return Amount:' : 'Gross Amount:'}
-                    </span>
-                    <span className="font-mono font-bold text-slate-900">Rs. {fmtMoney(savedGross)}</span>
-                  </div>
-
-                  {fields.showDiscount && (savedItemDisc > 0 || savedTotalDisc > 0) && (
-                    <>
-                      {savedItemDisc > 0 && (
-                        <div className="flex justify-between text-slate-700">
-                          <span>Item Discounts:</span>
-                          <span className="font-mono font-semibold">- Rs. {fmtMoney(savedItemDisc)}</span>
-                        </div>
-                      )}
-                      {savedInvoiceDisc > 0 && (
-                        <div className="flex justify-between text-slate-700">
-                          <span>
-                            Invoice Discount ({Number(docRecord.invoice_discount_percent || 0)}%):
-                          </span>
-                          <span className="font-mono font-semibold">- Rs. {fmtMoney(savedInvoiceDisc)}</span>
-                        </div>
-                      )}
-                      {savedItemDisc === 0 && savedInvoiceDisc === 0 && savedTotalDisc > 0 && (
-                        <div className="flex justify-between text-slate-700">
-                          <span>Discount Adjustment:</span>
-                          <span className="font-mono font-semibold">- Rs. {fmtMoney(savedTotalDisc)}</span>
-                        </div>
-                      )}
-                    </>
-                  )}
-
-                  <div className="flex justify-between border-t border-slate-200 pt-1.5">
-                    <span className="text-slate-800 font-semibold">Taxable Amount:</span>
-                    <span className="font-mono font-bold text-slate-900">Rs. {fmtMoney(savedTaxable)}</span>
-                  </div>
-
-                  {fields.showTax && (
-                    <>
-                      {savedGst > 0 && (
-                        <div className="flex justify-between text-slate-700">
-                          <span>GST / Sales Tax:</span>
-                          <span className="font-mono font-semibold">+ Rs. {fmtMoney(savedGst)}</span>
-                        </div>
-                      )}
-                      {(Number(docRecord.advance_tax_applicable) === 1 || savedAdvTax > 0) && (
-                        <div className="flex justify-between text-slate-700">
-                          <span>Advance Tax ({savedAdvTaxRate}%):</span>
-                          <span className="font-mono font-semibold">+ Rs. {fmtMoney(savedAdvTax)}</span>
-                        </div>
-                      )}
-                    </>
-                  )}
-
-                  <div className="flex justify-between items-baseline border-t-2 border-slate-900 pt-2 text-lg font-black text-slate-950">
-                    <span>{isReturn ? 'Net Return Amount:' : 'Net Invoice Amount:'}</span>
-                    <span className="font-mono">Rs. {fmtMoney(savedNetTotal)}</span>
-                  </div>
-
-                  {!isReturn && showPrevBalance && (
-                    <>
-                      <div className="flex justify-between text-slate-700 pt-1.5 border-t border-slate-200">
-                        <span>Previous Customer Balance:</span>
-                        <span className="font-mono font-semibold">
-                          Rs. {fmtMoney(savedPrevBalance)} ({savedPrevBalanceType})
-                        </span>
-                      </div>
-                      <div className="flex justify-between font-bold text-slate-900">
-                        <span>Total Receivable:</span>
-                        <span className="font-mono">Rs. {fmtMoney(savedTotalReceivable)}</span>
-                      </div>
-                    </>
-                  )}
-
-                  {showPaid && (
-                    <div className="flex justify-between text-emerald-800 font-bold pt-1.5 border-t border-slate-200">
-                      <span>
-                        {isReturn
-                          ? `Refunded (${paymentMethodLabel}):`
-                          : `Paid Amount (${paymentMethodLabel}):`}
-                      </span>
-                      <span className="font-mono">Rs. {fmtMoney(savedPaidAmount)}</span>
-                    </div>
-                  )}
-
-                  {!isReturn && showRemaining && (
-                    <div className="flex justify-between border-t border-slate-300 pt-1.5 text-[15px] font-black text-slate-950">
-                      <span>Remaining Balance:</span>
-                      <span className="font-mono">Rs. {fmtMoney(savedRemainingBalance)}</span>
-                    </div>
-                  )}
-                </div>
-              </div>
+                  </>
+                );
+              })()}
 
               {/* Optional Double-Entry Accounting Verification Block */}
               {fields.showAccountingVerification &&
@@ -1322,11 +1766,14 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 maxWidth: format === '80mm' ? '80mm' : '58mm',
                 height: 'auto',
                 minHeight: 0,
+                padding: `${activeLayout.page_padding_mm}mm`,
+                lineHeight: lineHeightCss,
+                fontSize: sz(activeLayout.header_meta_font_px),
               }}
-              className={`thermal-receipt bg-white border border-slate-400 shadow-[0_12px_32px_rgba(0,0,0,0.45)] text-black font-sans tabular-nums leading-tight self-start h-auto min-h-0 ${
+              className={`thermal-receipt bg-white border border-slate-400 shadow-[0_12px_32px_rgba(0,0,0,0.45)] text-black font-sans tabular-nums self-start h-auto min-h-0 ${
                 format === '80mm'
-                  ? 'thermal-80mm w-[80mm] max-w-[80mm] px-[2.5mm] py-[2.5mm] text-[12px]'
-                  : 'thermal-58mm w-[58mm] max-w-[58mm] px-[1.5mm] py-[2mm] text-[10px]'
+                  ? 'thermal-80mm w-[80mm] max-w-[80mm]'
+                  : 'thermal-58mm w-[58mm] max-w-[58mm]'
               } relative print:border-0 print:shadow-none print:p-0 print:m-0`}
             >
               {isCancelled && (
@@ -1335,87 +1782,110 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 </div>
               )}
 
-              {/* 1. Centered Store Header */}
-              <div className="text-center pb-2">
-                {fields.showLogo && logoDataUrl && (
+              {/* 1. Store Header */}
+              <div
+                style={{
+                  textAlign: activeLayout.header_alignment,
+                  paddingBottom: `${activeLayout.section_gap_px}px`,
+                }}
+              >
+                {showStoreLogo && logoDataUrl && (
                   <img
                     src={logoDataUrl}
                     alt={storeName}
-                    className={`object-contain mx-auto mb-1 ${
-                      format === '80mm' ? 'w-14 h-12' : 'w-10 h-9'
-                    }`}
+                    className={`object-contain mb-1 ${
+                      activeLayout.header_alignment === 'center'
+                        ? 'mx-auto'
+                        : activeLayout.header_alignment === 'right'
+                        ? 'ml-auto'
+                        : 'mr-auto'
+                    } ${format === '80mm' ? 'w-14 h-12' : 'w-10 h-9'}`}
                   />
                 )}
+                {showCustomHeading && customTopHeading && (
+                  <div
+                    style={{ fontSize: sz(Math.max(8.5, activeLayout.header_meta_font_px - 1.5)) }}
+                    className="font-bold uppercase tracking-wide text-black mb-0.5"
+                  >
+                    {customTopHeading}
+                  </div>
+                )}
                 <div
-                  className={`font-black text-black tracking-tight leading-tight ${
-                    format === '80mm' ? 'text-[18px]' : 'text-[14.5px]'
-                  }`}
+                  style={{ fontSize: sz(activeLayout.store_name_font_px) }}
+                  className="font-black text-black tracking-tight leading-tight"
                 >
                   {storeName}
                 </div>
-                {storeAddress && (
+                {showInvoiceSubtitle && invoiceSubtitle && (
                   <div
-                    className={`font-semibold text-black leading-snug mt-0.5 ${
-                      format === '80mm' ? 'text-[11.5px]' : 'text-[10px]'
-                    }`}
+                    style={{ fontSize: sz(Math.max(8.5, activeLayout.header_meta_font_px - 1)) }}
+                    className="font-semibold text-black leading-snug mt-0.5"
+                  >
+                    {invoiceSubtitle}
+                  </div>
+                )}
+                {showStoreAddress && storeAddress && (
+                  <div
+                    style={{ fontSize: sz(activeLayout.header_meta_font_px) }}
+                    className="font-semibold text-black leading-snug mt-0.5"
                   >
                     {storeAddress}
                   </div>
                 )}
-                {storePhone && (
+                {showStorePhone && storePhone && (
                   <div
-                    className={`font-semibold text-black leading-snug mt-0.5 ${
-                      format === '80mm' ? 'text-[11.5px]' : 'text-[10px]'
-                    }`}
+                    style={{ fontSize: sz(activeLayout.header_meta_font_px) }}
+                    className="font-semibold text-black leading-snug mt-0.5"
                   >
                     {storePhone}
+                    {storeMobile ? ` / ${storeMobile}` : ''}
                   </div>
                 )}
-                {(fields.showDrugLicense || fields.showNtn) && (
+                {((showDrugLicense && drugLicense) || (showNtn && ntnNumber)) && (
                   <div
-                    className={`font-medium text-black mt-0.5 ${
-                      format === '80mm' ? 'text-[10.5px]' : 'text-[9.5px]'
-                    }`}
+                    style={{ fontSize: sz(Math.max(8, activeLayout.header_meta_font_px - 1)) }}
+                    className="font-medium text-black mt-0.5"
                   >
-                    {fields.showDrugLicense && drugLicense ? `DL: ${drugLicense}` : ''}
-                    {fields.showDrugLicense && fields.showNtn ? ' | ' : ''}
-                    {fields.showNtn && ntnNumber ? `NTN: ${ntnNumber}` : ''}
+                    {showDrugLicense && drugLicense ? `DL: ${drugLicense}` : ''}
+                    {showDrugLicense && drugLicense && showNtn && ntnNumber ? ' | ' : ''}
+                    {showNtn && ntnNumber ? `NTN: ${ntnNumber}` : ''}
                   </div>
                 )}
-                {isReturn && (
+                {(isReturn || showInvoiceTitle) && (
                   <div
-                    className={`mt-1 inline-block px-2 py-0.5 border border-black font-black uppercase tracking-wider ${
-                      format === '80mm' ? 'text-[11.5px]' : 'text-[10px]'
-                    }`}
+                    style={{ fontSize: sz(Math.max(8.5, activeLayout.header_meta_font_px - 0.5)) }}
+                    className="mt-1 inline-block px-2 py-0.5 border border-black font-black uppercase tracking-wider"
                   >
-                    SALES RETURN SLIP
+                    {isReturn ? 'SALES RETURN SLIP' : invoiceHeading}
                   </div>
                 )}
               </div>
 
-              {/* 2. Boxed Metadata Table (Bill No, Date, Account, Contact No) */}
+              {/* 2. Boxed Metadata Table */}
               {(() => {
                 const rawDate = isReturn ? docRecord.return_date : docRecord.invoice_date;
-                const timeStr = docRecord.created_at
-                  ? formatPKT24Time(docRecord.created_at)
-                  : '';
+                const timeStr =
+                  showInvoiceTime && docRecord.created_at
+                    ? formatPKT24Time(docRecord.created_at)
+                    : '';
                 const dateTimeDisplay = [formatAppDate(rawDate, ''), timeStr].filter(Boolean).join(' ');
+                const metaCellPad = {
+                  padding: `${Math.max(1, Math.round(activeLayout.row_padding_y_px * 0.6))}px ${activeLayout.row_padding_x_px}px`,
+                };
 
                 return (
                   <table
-                    className={`w-full border-collapse border border-black text-black ${
-                      format === '80mm' ? 'text-[11.5px]' : 'text-[10px]'
-                    }`}
+                    style={{ fontSize: sz(activeLayout.header_meta_font_px) }}
+                    className="w-full border-collapse border border-black text-black"
                   >
                     <tbody>
                       <tr>
-                        <td className="border border-black px-1.5 py-0.5 font-semibold whitespace-nowrap w-[26%]">
+                        <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap w-[26%]">
                           {isReturn ? 'Return No' : 'Bill No'}
                         </td>
                         <td
-                          className={`border border-black px-1.5 py-0.5 font-black font-mono ${
-                            format === '80mm' ? 'text-[12.5px]' : 'text-[11px]'
-                          }`}
+                          style={{ ...metaCellPad, fontSize: sz(activeLayout.header_meta_font_px + 1) }}
+                          className="border border-black font-black font-mono"
                         >
                           {isReturn ? docRecord.return_number : docRecord.invoice_number}
                           {isReturn && docRecord.original_invoice_number
@@ -1424,53 +1894,97 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                         </td>
                       </tr>
                       <tr>
-                        <td className="border border-black px-1.5 py-0.5 font-semibold whitespace-nowrap">
+                        <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
                           Date
                         </td>
-                        <td className="border border-black px-1.5 py-0.5 font-semibold text-left">
+                        <td style={metaCellPad} className="border border-black font-semibold text-left">
                           {dateTimeDisplay}
                         </td>
                       </tr>
                       <tr>
-                        <td className="border border-black px-1.5 py-0.5 font-semibold whitespace-nowrap">
+                        <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
                           Account
                         </td>
                         <td
-                          className={`border border-black px-1.5 py-0.5 font-black break-words ${
-                            format === '80mm' ? 'text-[13px]' : 'text-[11px]'
-                          }`}
+                          style={{ ...metaCellPad, fontSize: sz(activeLayout.header_meta_font_px + 1.5) }}
+                          className="border border-black font-black break-words"
                         >
                           {docRecord.customer_name || 'Walk-in Cash'}
-                          {docRecord.customer_city ? ` ${docRecord.customer_city}` : ''}
+                          {showCustomerCity && docRecord.customer_city ? ` ${docRecord.customer_city}` : ''}
+                          {showCustomerCode && docRecord.customer_code ? ` (${docRecord.customer_code})` : ''}
+                          {showCustomerFilerStatus && docRecord.customer_filer_status
+                            ? ` [${docRecord.customer_filer_status}]`
+                            : ''}
                         </td>
                       </tr>
-                      {!isReturn && docRecord.buyer_name ? (
+                      {!isReturn && showBuyerName && docRecord.buyer_name ? (
                         <tr>
-                          <td className="border border-black px-1.5 py-0.5 font-semibold whitespace-nowrap">
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
                             Buyer
                           </td>
-                          <td className="border border-black px-1.5 py-0.5 font-bold break-words">
+                          <td style={metaCellPad} className="border border-black font-bold break-words">
                             {docRecord.buyer_name}
                           </td>
                         </tr>
                       ) : null}
                       {showCustPhone && docRecord.customer_phone ? (
                         <tr>
-                          <td className="border border-black px-1.5 py-0.5 font-semibold whitespace-nowrap">
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
                             Mobile No
                           </td>
-                          <td className="border border-black px-1.5 py-0.5 font-bold font-mono">
+                          <td style={metaCellPad} className="border border-black font-bold font-mono">
                             {docRecord.customer_phone}
                           </td>
                         </tr>
                       ) : null}
                       {showCustAddress && docRecord.customer_address ? (
                         <tr>
-                          <td className="border border-black px-1.5 py-0.5 font-semibold whitespace-nowrap align-top">
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap align-top">
                             Address
                           </td>
-                          <td className="border border-black px-1.5 py-0.5 font-semibold break-words">
+                          <td style={metaCellPad} className="border border-black font-semibold break-words">
                             {docRecord.customer_address}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {showPaymentMethod ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Payment
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-bold uppercase">
+                            {paymentMethodLabel}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && showSalesman && docRecord.salesman ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Salesman
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-semibold">
+                            {docRecord.salesman}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && showDeliveryman && docRecord.deliveryman_name ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Delivery
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-semibold">
+                            {docRecord.deliveryman_name}
+                            {docRecord.delivery_status ? ` (${docRecord.delivery_status})` : ''}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {showDocumentStatus ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Status
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-bold uppercase">
+                            {docRecord.status || 'completed'}
                           </td>
                         </tr>
                       ) : null}
@@ -1479,33 +1993,85 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 );
               })()}
 
-              {/* 3. Boxed Line Items Table: Item | Qty | Bonus | Rate | Disc | Amount */}
+              {/* 3. Boxed Line Items Table */}
               {(() => {
                 const showBonusCol = !isReturn && showBonus;
                 const showDiscCol = showDiscount;
-                const numCell = `border border-black px-0.5 py-1 text-center font-mono font-bold whitespace-nowrap ${
-                  format === '80mm' ? 'text-[11px]' : 'text-[9.5px]'
-                }`;
-                const headCell = `border border-black px-0.5 py-1 text-center font-black whitespace-nowrap ${
-                  format === '80mm' ? 'text-[10.5px]' : 'text-[9px]'
-                }`;
+                const cellPad = {
+                  padding: `${activeLayout.row_padding_y_px}px ${activeLayout.row_padding_x_px}px`,
+                };
+                const numCellPad = {
+                  padding: `${activeLayout.row_padding_y_px}px ${Math.max(2, Math.round(activeLayout.row_padding_x_px * 0.6))}px`,
+                };
 
                 return (
                   <table
-                    className={`w-full border-collapse border border-black border-t-0 text-black ${
-                      format === '80mm' ? 'text-[11.5px]' : 'text-[10px]'
-                    }`}
+                    style={{ fontSize: sz(activeLayout.table_number_font_px) }}
+                    className="w-full border-collapse border border-black border-t-0 text-black"
                   >
+                    <colgroup>
+                      {showSerialNumber && (
+                        <col style={{ width: `${activeLayout.col_width_serial_pct}%` }} />
+                      )}
+                      <col style={{ width: `${activeLayout.col_width_item_pct}%` }} />
+                      <col style={{ width: `${activeLayout.col_width_qty_pct}%` }} />
+                      {showBonusCol && (
+                        <col style={{ width: `${activeLayout.col_width_bonus_pct}%` }} />
+                      )}
+                      {showUnitRate && (
+                        <col style={{ width: `${activeLayout.col_width_rate_pct}%` }} />
+                      )}
+                      {showDiscCol && (
+                        <col style={{ width: `${activeLayout.col_width_disc_pct}%` }} />
+                      )}
+                      <col style={{ width: `${activeLayout.col_width_amount_pct}%` }} />
+                    </colgroup>
                     <thead>
-                      <tr className="font-black text-black bg-white">
-                        <th colSpan={2} className="border border-black px-1.5 py-1 text-center font-black">
+                      <tr
+                        style={{ fontSize: sz(activeLayout.table_header_font_px) }}
+                        className="font-black text-black bg-white"
+                      >
+                        <th
+                          colSpan={showSerialNumber ? 2 : 1}
+                          style={{ ...cellPad, textAlign: activeLayout.align_item_col }}
+                          className="border border-black font-black"
+                        >
                           Item Details
                         </th>
-                        <th className={headCell}>Qty</th>
-                        {showBonusCol && <th className={headCell}>Bonus</th>}
-                        <th className={headCell}>Rate</th>
-                        {showDiscCol && <th className={headCell}>Disc</th>}
-                        <th className="border border-black px-1 py-1 text-right font-black whitespace-nowrap">
+                        <th
+                          style={{ ...numCellPad, textAlign: activeLayout.align_qty_col }}
+                          className="border border-black font-black whitespace-nowrap"
+                        >
+                          Qty
+                        </th>
+                        {showBonusCol && (
+                          <th
+                            style={{ ...numCellPad, textAlign: activeLayout.align_bonus_col }}
+                            className="border border-black font-black whitespace-nowrap"
+                          >
+                            Bonus
+                          </th>
+                        )}
+                        {showUnitRate && (
+                          <th
+                            style={{ ...numCellPad, textAlign: activeLayout.align_rate_col }}
+                            className="border border-black font-black whitespace-nowrap"
+                          >
+                            Rate
+                          </th>
+                        )}
+                        {showDiscCol && (
+                          <th
+                            style={{ ...numCellPad, textAlign: activeLayout.align_disc_col }}
+                            className="border border-black font-black whitespace-nowrap"
+                          >
+                            Disc
+                          </th>
+                        )}
+                        <th
+                          style={{ ...numCellPad, textAlign: activeLayout.align_amount_col }}
+                          className="border border-black font-black whitespace-nowrap"
+                        >
                           Amount
                         </th>
                       </tr>
@@ -1537,7 +2103,9 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                             ? Math.round((discAmt / lineGross) * 10000) / 100
                             : 0;
                         const seqPctText =
-                          seq.discount_1_percent > 0 && seq.discount_2_percent > 0
+                          showDiscountBreakdown &&
+                          seq.discount_1_percent > 0 &&
+                          seq.discount_2_percent > 0
                             ? `${Number(seq.discount_1_percent.toFixed(2))}%+${Number(
                                 seq.discount_2_percent.toFixed(2)
                               )}%`
@@ -1555,11 +2123,11 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                           : Number(line.tax_amount ?? 0);
 
                         const displayQtyNum =
-                          packQty > 0 && looseQty > 0
+                          showLoose && packQty > 0 && looseQty > 0
                             ? `${packQty}+${looseQty}L`
                             : packQty > 0
                             ? String(packQty)
-                            : looseQty > 0
+                            : showLoose && looseQty > 0
                             ? String(looseQty)
                             : '0';
 
@@ -1570,73 +2138,115 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                         const lineTotalVal = Number(line.line_total || 0);
                         const lineTotalFormatted = lineTotalVal.toFixed(1);
 
+                        const metaParts = [
+                          showItemCompany && line.company_name ? String(line.company_name) : '',
+                          showBarcode && line.barcode ? `BC:${line.barcode}` : '',
+                          showPacking && rawPacking ? rawPacking : '',
+                          showBatch && line.batch_number ? `B:${line.batch_number}` : '',
+                          showExpiry && line.expiry_date ? `Exp:${formatAppDate(line.expiry_date)}` : '',
+                          showDiscount &&
+                          showDiscountBreakdown &&
+                          (seq.discount_1_percent > 0 || seq.discount_2_percent > 0)
+                            ? `Net:${seq.net_rate.toFixed(2)}`
+                            : '',
+                          showTax && taxAmt > 0 ? `Tax:+${taxAmt.toFixed(0)}` : '',
+                        ].filter(Boolean);
+
                         return (
                           <tr key={line.id || idx} className="align-middle">
-                            <td className="border border-black px-1 py-1 text-center font-bold w-[20px]">
-                              {idx + 1}
-                            </td>
-                            <td className="border border-black px-1.5 py-1 break-words">
+                            {showSerialNumber && (
+                              <td
+                                style={numCellPad}
+                                className="border border-black text-center font-bold"
+                              >
+                                {idx + 1}
+                              </td>
+                            )}
+                            <td
+                              style={{ ...cellPad, textAlign: activeLayout.align_item_col }}
+                              className="border border-black break-words"
+                            >
                               <div
-                                className={`font-bold text-black leading-snug break-words ${
-                                  format === '80mm' ? 'text-[12px]' : 'text-[10.5px]'
-                                }`}
+                                style={{ fontSize: sz(activeLayout.item_name_font_px) }}
+                                className="font-bold text-black leading-snug break-words"
                               >
                                 {showItemCode && line.item_code ? `[${line.item_code}] ` : ''}
                                 {formatItemNameWithRemarks(
-                                  line.variant_name && !String(line.item_name || '').includes(line.variant_name)
+                                  line.variant_name &&
+                                    !String(line.item_name || '').includes(line.variant_name)
                                     ? `${line.item_name} - ${line.variant_name}`
                                     : line.item_name,
-                                  line.remarks
+                                  showLineRemarks ? line.remarks : undefined
                                 )}
                               </div>
-                              {((showItemCompany && line.company_name) ||
-                                (showPacking && rawPacking) ||
-                                (showBatch && line.batch_number) ||
-                                (showExpiry && line.expiry_date) ||
-                                (showDiscount &&
-                                  (seq.discount_1_percent > 0 || seq.discount_2_percent > 0)) ||
-                                (showTax && taxAmt > 0)) && (
+                              {metaParts.length > 0 && (
                                 <div
-                                  className={`text-black font-medium leading-tight mt-0.5 ${
-                                    format === '80mm' ? 'text-[10px]' : 'text-[9px]'
-                                  }`}
+                                  style={{ fontSize: sz(activeLayout.item_subtext_font_px) }}
+                                  className="text-black font-medium leading-tight mt-0.5"
                                 >
-                                  {showItemCompany && line.company_name ? `${line.company_name} ` : ''}
-                                  {showPacking && rawPacking ? `${rawPacking} ` : ''}
-                                  {showBatch && line.batch_number ? `B:${line.batch_number} ` : ''}
-                                  {showExpiry && line.expiry_date ? `Exp:${formatAppDate(line.expiry_date)} ` : ''}
-                                  {showDiscount &&
-                                  (seq.discount_1_percent > 0 || seq.discount_2_percent > 0)
-                                    ? `Net:${seq.net_rate.toFixed(2)} `
-                                    : ''}
-                                  {showTax && taxAmt > 0 ? `Tax:+${taxAmt.toFixed(0)}` : ''}
+                                  {activeLayout.compact_item_meta_inline ? (
+                                    metaParts.join(' · ')
+                                  ) : (
+                                    metaParts.map((part, pIdx) => (
+                                      <div key={pIdx}>{part}</div>
+                                    ))
+                                  )}
                                 </div>
                               )}
                             </td>
                             <td
-                              className={`border border-black px-0.5 py-1 text-center font-black whitespace-nowrap ${
-                                format === '80mm' ? 'text-[12px]' : 'text-[10.5px]'
-                              }`}
+                              style={{
+                                ...numCellPad,
+                                textAlign: activeLayout.align_qty_col,
+                                fontSize: sz(activeLayout.table_number_font_px),
+                              }}
+                              className="border border-black font-black whitespace-nowrap"
                             >
                               {displayQtyNum}
                             </td>
                             {showBonusCol && (
-                              <td className={numCell}>{bonusQty > 0 ? bonusQty : '-'}</td>
+                              <td
+                                style={{
+                                  ...numCellPad,
+                                  textAlign: activeLayout.align_bonus_col,
+                                  fontSize: sz(activeLayout.table_number_font_px),
+                                }}
+                                className="border border-black font-mono font-bold whitespace-nowrap"
+                              >
+                                {bonusQty > 0 ? bonusQty : '-'}
+                              </td>
                             )}
-                            <td className={numCell}>{rateFormatted}</td>
+                            {showUnitRate && (
+                              <td
+                                style={{
+                                  ...numCellPad,
+                                  textAlign: activeLayout.align_rate_col,
+                                  fontSize: sz(activeLayout.table_number_font_px),
+                                }}
+                                className="border border-black font-mono font-bold whitespace-nowrap"
+                              >
+                                {rateFormatted}
+                              </td>
+                            )}
                             {showDiscCol && (
                               <td
-                                className={`border border-black px-0.5 py-1 text-center font-mono font-bold whitespace-nowrap ${
-                                  format === '80mm' ? 'text-[10px]' : 'text-[8.5px]'
-                                }`}
+                                style={{
+                                  ...numCellPad,
+                                  textAlign: activeLayout.align_disc_col,
+                                  fontSize: sz(Math.max(8, activeLayout.table_number_font_px - 1)),
+                                }}
+                                className="border border-black font-mono font-bold whitespace-nowrap"
                               >
                                 {discDisplay}
                               </td>
                             )}
                             <td
-                              className={`border border-black px-1 py-1 text-right font-mono font-black whitespace-nowrap ${
-                                format === '80mm' ? 'text-[12px]' : 'text-[10.5px]'
-                              }`}
+                              style={{
+                                ...numCellPad,
+                                textAlign: activeLayout.align_amount_col,
+                                fontSize: sz(activeLayout.table_number_font_px),
+                              }}
+                              className="border border-black font-mono font-black whitespace-nowrap"
                             >
                               {lineTotalFormatted}
                             </td>
@@ -1660,7 +2270,7 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 );
               })()}
 
-              {/* 4. Financial Summary: one outer box, simple label ... value rows (no inner columns) */}
+              {/* 4. Financial Summary */}
               {(() => {
                 const totalQtyCount = items.reduce((sum, line) => {
                   const p = isReturn
@@ -1674,82 +2284,104 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 }, 0);
 
                 const addExpenseVal = Number(docRecord.delivery_charges || 0);
-                const is80 = format === '80mm';
-                const row = 'flex items-baseline justify-between gap-2 px-2 py-[3px]';
+                const rowPad = {
+                  padding: `${Math.max(2, Math.round(activeLayout.row_padding_y_px * 0.75))}px ${Math.max(4, activeLayout.row_padding_x_px * 1.5)}px`,
+                };
+                const row = 'flex items-baseline justify-between gap-2';
                 const lbl = 'font-semibold';
                 const val = 'font-mono font-bold text-right whitespace-nowrap';
-                const strongRow = 'flex items-baseline justify-between gap-2 px-2 py-1 border-t-2 border-black font-black';
+                const strongRow = 'flex items-baseline justify-between gap-2 border-t-2 border-black font-black';
 
                 return (
                   <div
-                    className={`border border-black border-t-0 text-black ${
-                      is80 ? 'text-[12px]' : 'text-[10.5px]'
-                    }`}
+                    style={{ fontSize: sz(activeLayout.totals_font_px) }}
+                    className="border border-black border-t-0 text-black"
                   >
-                    <div className={`${row} border-b border-black font-bold`}>
-                      <span>
-                        Items: <span className="font-mono font-black">{items.length}</span>
-                      </span>
-                      <span>
-                        Total Qty:{' '}
-                        <span className="font-mono font-black">
-                          {Math.round(totalQtyCount * 100) / 100}
+                    {showItemsQtySummary && (
+                      <div style={rowPad} className={`${row} border-b border-black font-bold`}>
+                        <span>
+                          Items: <span className="font-mono font-black">{items.length}</span>
                         </span>
-                      </span>
-                    </div>
+                        <span>
+                          Total Qty:{' '}
+                          <span className="font-mono font-black">
+                            {Math.round(totalQtyCount * 100) / 100}
+                          </span>
+                        </span>
+                      </div>
+                    )}
 
-                    <div className={row}>
-                      <span className={lbl}>Gross Total</span>
-                      <span className={val}>{fmtMoney(savedGross)}</span>
-                    </div>
+                    {showGrossTotal && (
+                      <div style={rowPad} className={row}>
+                        <span className={lbl}>Gross Total</span>
+                        <span className={val}>{fmtMoney(savedGross)}</span>
+                      </div>
+                    )}
                     {showDiscount && Number(savedTotalDisc || 0) > 0 && (
-                      <div className={row}>
+                      <div style={rowPad} className={row}>
                         <span className={lbl}>Discount</span>
                         <span className={val}>- {fmtMoney(savedTotalDisc)}</span>
                       </div>
                     )}
-                    {Number(savedTotalTax || 0) > 0 && (
-                      <div className={row}>
+                    {showTaxableAmount && (
+                      <div style={rowPad} className={row}>
+                        <span className={lbl}>Taxable</span>
+                        <span className={val}>{fmtMoney(savedTaxable)}</span>
+                      </div>
+                    )}
+                    {showTax && Number(savedTotalTax || 0) > 0 && (
+                      <div style={rowPad} className={row}>
                         <span className={lbl}>Tax (GST/Adv)</span>
                         <span className={val}>{fmtMoney(savedTotalTax)}</span>
                       </div>
                     )}
-                    {addExpenseVal > 0 && (
-                      <div className={row}>
+                    {showDeliveryCharges && addExpenseVal > 0 && (
+                      <div style={rowPad} className={row}>
                         <span className={lbl}>Add Expense</span>
                         <span className={val}>{fmtMoney(addExpenseVal)}</span>
                       </div>
                     )}
 
-                    <div className={`${strongRow} ${is80 ? 'text-[15px]' : 'text-[12px]'}`}>
-                      <span className="uppercase tracking-wide">
-                        {isReturn ? 'Return Total' : 'Total Bill'}
-                      </span>
-                      <span className="font-mono whitespace-nowrap">{fmtMoney(savedNetTotal)}</span>
-                    </div>
+                    {showNetTotal && (
+                      <div
+                        style={{ ...rowPad, fontSize: sz(activeLayout.net_total_font_px) }}
+                        className={strongRow}
+                      >
+                        <span className="uppercase tracking-wide">
+                          {isReturn ? 'Return Total' : 'Total Bill'}
+                        </span>
+                        <span className="font-mono whitespace-nowrap">{fmtMoney(savedNetTotal)}</span>
+                      </div>
+                    )}
 
                     {!isReturn && showPrevBalance && (
-                      <>
-                        <div className={row}>
-                          <span className={lbl}>Previous Balance</span>
-                          <span className={val}>{fmtMoney(savedPrevBalance)}</span>
-                        </div>
-                        <div className={`${row} font-black ${is80 ? 'text-[13px]' : 'text-[11px]'}`}>
-                          <span>Net Payable</span>
-                          <span className="font-mono whitespace-nowrap">
-                            {fmtMoney(savedTotalReceivable)}
-                          </span>
-                        </div>
-                      </>
+                      <div style={rowPad} className={row}>
+                        <span className={lbl}>Previous Balance</span>
+                        <span className={val}>{fmtMoney(savedPrevBalance)}</span>
+                      </div>
+                    )}
+                    {!isReturn && showTotalReceivable && (showPrevBalance || savedPrevBalance !== 0) && (
+                      <div
+                        style={{ ...rowPad, fontSize: sz(activeLayout.totals_font_px + 1) }}
+                        className={`${row} font-black`}
+                      >
+                        <span>Net Payable</span>
+                        <span className="font-mono whitespace-nowrap">
+                          {fmtMoney(savedTotalReceivable)}
+                        </span>
+                      </div>
                     )}
                     {showPaid && (
-                      <div className={row}>
+                      <div style={rowPad} className={row}>
                         <span className={lbl}>{isReturn ? 'Refunded' : 'Cash Received'}</span>
                         <span className={val}>{fmtMoney(savedPaidAmount)}</span>
                       </div>
                     )}
                     {!isReturn && showRemaining && (
-                      <div className={`${strongRow} ${is80 ? 'text-[15px]' : 'text-[12px]'}`}>
+                      <div
+                        style={{ ...rowPad, fontSize: sz(activeLayout.net_total_font_px) }}
+                        className={strongRow}
+                      >
                         <span className="uppercase tracking-wide">Balance</span>
                         <span className="font-mono whitespace-nowrap">
                           {fmtMoney(savedRemainingBalance)}
@@ -1762,11 +2394,21 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
 
               {/* 5. Thermal Footer & Policy Box */}
               <div
-                className={`mt-2 text-center text-black space-y-1 ${
-                  format === '80mm' ? 'text-[11.5px]' : 'text-[10px]'
-                }`}
+                style={{
+                  marginTop: `${activeLayout.section_gap_px}px`,
+                  textAlign: activeLayout.footer_alignment,
+                  fontSize: sz(activeLayout.footer_font_px),
+                }}
+                className="text-black space-y-1"
               >
-                {fields.showSignature && (
+                {showRemarks && docRecord.remarks && (
+                  <div className="border border-black p-1 text-left font-semibold leading-snug">
+                    <span className="font-black">Remarks: </span>
+                    {docRecord.remarks}
+                  </div>
+                )}
+
+                {showSignature && (
                   <div className="pt-3 pb-1 text-center text-black">
                     <div className="border-t border-black w-3/4 mx-auto pt-1 font-semibold">
                       Authorized Signature
@@ -1774,22 +2416,35 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                   </div>
                 )}
 
-                <div
-                  className={`font-black text-black ${
-                    format === '80mm' ? 'text-[13px]' : 'text-[11px]'
-                  }`}
-                >
-                  {thankYouMessage || 'Thanks for Shopping'}
-                </div>
-
-                {showFooterNote && (footerMessage || customTerms) && (
+                {showThankYouMessage && (
                   <div
-                    className={`border border-black p-1.5 mt-1 text-center font-semibold leading-snug text-black space-y-0.5 ${
-                      format === '80mm' ? 'text-[11px]' : 'text-[9.5px]'
-                    }`}
+                    style={{ fontSize: sz(activeLayout.footer_font_px + 1.5) }}
+                    className="font-black text-black"
                   >
-                    {footerMessage && <p className="whitespace-pre-line">{footerMessage}</p>}
-                    {customTerms && <p className="whitespace-pre-line">{customTerms}</p>}
+                    {thankYouMessage || 'Thanks for Shopping'}
+                  </div>
+                )}
+
+                {((showFooterNote && footerMessage) || (showCustomTerms && customTerms)) && (
+                  <div
+                    style={{ fontSize: sz(Math.max(8, activeLayout.footer_font_px - 0.5)) }}
+                    className="border border-black p-1.5 mt-1 font-semibold leading-snug text-black space-y-0.5"
+                  >
+                    {showFooterNote && footerMessage && (
+                      <p className="whitespace-pre-line">{footerMessage}</p>
+                    )}
+                    {showCustomTerms && customTerms && (
+                      <p className="whitespace-pre-line">{customTerms}</p>
+                    )}
+                  </div>
+                )}
+
+                {showPrintTimestamp && (
+                  <div
+                    style={{ fontSize: sz(Math.max(7.5, activeLayout.footer_font_px - 2)) }}
+                    className="font-mono text-black pt-0.5"
+                  >
+                    Printed: {formatAppDate(new Date().toISOString())}
                   </div>
                 )}
               </div>

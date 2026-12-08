@@ -94,8 +94,34 @@ export function ItemListSelectionModal<T extends BaseSearchableItem>({
 
   const results = useMemo(() => {
     const trimmed = query.trim();
-    return trimmed ? searchItems(effectiveIndexed, trimmed, 100) : items.slice(0, 100);
+    return trimmed ? searchItems(effectiveIndexed, trimmed, 60) : items.slice(0, 60);
   }, [effectiveIndexed, items, query]);
+
+  const resolvedResults = useMemo(() => {
+    return results.map((it) => {
+      const batchOverride = getItemBatchInfo ? getItemBatchInfo(it) : undefined;
+      const resolved = resolveItemSelectionFields(it, {
+        salePrice: getItemSalePrice
+          ? getItemSalePrice(it)
+          : invoiceLabel.toLowerCase().includes('sale')
+          ? getItemRate(it)
+          : Number(it.retail_price || 0),
+        purchasePrice: getItemPurchasePrice ? getItemPurchasePrice(it) : undefined,
+        stockPacks: getItemStock ? getItemStock(it) : undefined,
+        batchNumber: batchOverride?.batchNumber,
+        expiryDate: batchOverride?.expiryDate,
+      });
+      return { it, resolved };
+    });
+  }, [
+    results,
+    getItemBatchInfo,
+    getItemSalePrice,
+    getItemPurchasePrice,
+    getItemStock,
+    getItemRate,
+    invoiceLabel,
+  ]);
 
   useEffect(() => {
     if (highlightIdx >= results.length && results.length > 0) {
@@ -266,26 +292,14 @@ export function ItemListSelectionModal<T extends BaseSearchableItem>({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {results.length === 0 ? (
+              {resolvedResults.length === 0 ? (
                 <tr>
                   <td colSpan={12} className="px-4 py-8 text-center text-slate-500 font-semibold">
                     No matching items found.
                   </td>
                 </tr>
               ) : (
-                results.map((it, idx) => {
-                  const batchOverride = getItemBatchInfo ? getItemBatchInfo(it) : undefined;
-                  const resolved = resolveItemSelectionFields(it, {
-                    salePrice: getItemSalePrice
-                      ? getItemSalePrice(it)
-                      : invoiceLabel.toLowerCase().includes('sale')
-                      ? getItemRate(it)
-                      : Number(it.retail_price || 0),
-                    purchasePrice: getItemPurchasePrice ? getItemPurchasePrice(it) : undefined,
-                    stockPacks: getItemStock ? getItemStock(it) : undefined,
-                    batchNumber: batchOverride?.batchNumber,
-                    expiryDate: batchOverride?.expiryDate,
-                  });
+                resolvedResults.map(({ it, resolved }, idx) => {
                   const formattedExpiry =
                     resolved.expiryDate !== '—'
                       ? formatAppDate(resolved.expiryDate) || resolved.expiryDate

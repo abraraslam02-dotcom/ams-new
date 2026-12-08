@@ -136,6 +136,31 @@ const TABLE_NATURAL_UNIQUE_COLUMNS: Record<string, string[]> = {
 };
 
 /**
+ * Child line tables whose lifecycle belongs to a parent document row.
+ * Editing a parent document (e.g. a held/pending/completed invoice) deletes and re-inserts
+ * its child rows with new numeric IDs and new record_uuids. During sync/restore, child rows
+ * MUST NEVER be appended onto a parent whose local lines already exist (unless the parent itself
+ * was just updated cleanly from a strictly newer cloud revision, in which case old local child
+ * rows are replaced).
+ */
+const CHILD_LINE_PARENT_FK: Record<string, { parentTable: string; fkCol: string }> = {
+  purchase_items: { parentTable: 'purchases', fkCol: 'purchase_id' },
+  purchase_return_items: { parentTable: 'purchase_returns', fkCol: 'purchase_return_id' },
+  sale_items: { parentTable: 'sales', fkCol: 'sale_id' },
+  sale_return_items: { parentTable: 'sale_returns', fkCol: 'sale_return_id' },
+  journal_entry_lines: { parentTable: 'journal_entries', fkCol: 'journal_entry_id' },
+  accounting_voucher_lines: { parentTable: 'accounting_vouchers', fkCol: 'voucher_id' },
+  stock_adjustment_items: { parentTable: 'stock_adjustments', fkCol: 'adjustment_id' },
+  stock_transfer_items: { parentTable: 'stock_transfers', fkCol: 'transfer_id' },
+  physical_verification_items: { parentTable: 'physical_verifications', fkCol: 'verification_id' },
+  supply_booking_items: { parentTable: 'supply_bookings', fkCol: 'booking_id' },
+  town_supply_items: { parentTable: 'town_supplies', fkCol: 'town_supply_id' },
+  party_supply_items: { parentTable: 'party_supplies', fkCol: 'party_supply_id' },
+  supply_return_items: { parentTable: 'supply_returns', fkCol: 'supply_return_id' },
+  salesman_settlement_expenses: { parentTable: 'salesman_settlements', fkCol: 'settlement_id' },
+};
+
+/**
  * Foreign-key column mappings per table so that whenever a cloud record is assigned a new
  * local auto-increment ID (to avoid numeric ID collision), ALL child references remap accurately.
  */
@@ -1653,6 +1678,11 @@ export function compareBusinessTransactionsWithFirebase(params: {
     cloudUpdatedAt: string | null;
   }> = [];
 
+  const simParentStatusMap = new Map<
+    string,
+    Map<number, 'cloud_newer' | 'kept_local'>
+  >();
+
   for (const tableName of BUSINESS_SYNC_TABLES) {
     if (tableName === 'sync_tombstones') continue;
     if (!tableExists(db, tableName)) continue;
@@ -1677,6 +1707,18 @@ export function compareBusinessTransactionsWithFirebase(params: {
 
     const tblIdMap = new Map<number, number>();
     simIdMap.set(tableName, tblIdMap);
+    const tblParentStatusMap = new Map<number, 'cloud_newer' | 'kept_local'>();
+    simParentStatusMap.set(tableName, tblParentStatusMap);
+
+    const childParentSpec = CHILD_LINE_PARENT_FK[tableName];
+    const localParentHasChildren = new Set<number>();
+    const accountedLocalParentIds = new Set<number>();
+    if (childParentSpec && colSet.has(childParentSpec.fkCol)) {
+      for (const loc of localRows) {
+        const pid = Number(loc[childParentSpec.fkCol] || 0);
+        if (pid > 0) localParentHasChildren.add(pid);
+      }
+    }
 
     const matchedLocalIdentityKeys = new Set<string>();
     let tblNewCloud = 0;
@@ -1688,6 +1730,27 @@ export function compareBusinessTransactionsWithFirebase(params: {
       if (isRowTombstoned(tableName, row, tombMap)) {
         tombstonedCount += 1;
         continue;
+      }
+
+      if (childParentSpec && colSet.has(childParentSpec.fkCol)) {
+        const localParentId = Number(row[childParentSpec.fkCol] || 0);
+        const parentStatus =
+          localParentId > 0
+            ? simParentStatusMap.get(childParentSpec.parentTable)?.get(localParentId)
+            : undefined;
+        if (
+          localParentId > 0 &&
+          (parentStatus === 'kept_local' ||
+            (parentStatus === undefined && localParentHasChildren.has(localParentId)))
+        ) {
+          // Local parent exists with its own child lines; ignore regenerated UUID drift
+          accountedLocalParentIds.add(localParentId);
+          continue;
+        }
+        if (parentStatus === 'cloud_newer' && localParentId > 0) {
+          accountedLocalParentIds.add(localParentId);
+          continue;
+        }
       }
 
       const existingLocal = findMatchingLocalRow(db, tableName, row, colSet);
@@ -1704,10 +1767,14 @@ export function compareBusinessTransactionsWithFirebase(params: {
         if (cid > 0 && lid > 0) tblIdMap.set(cid, lid);
       }
 
+      const matchedLocalId = Number(existingLocal.id || 0);
       matchedLocalIdentityKeys.add(resolveRowIdentityKey(tableName, existingLocal));
 
       const changed = getChangedColumns(tableName, existingLocal, row, colNames, fkCols);
-      if (changed.length === 0) continue;
+      if (changed.length === 0) {
+        if (matchedLocalId > 0) tblParentStatusMap.set(matchedLocalId, 'kept_local');
+        continue;
+      }
 
       const localTimeMs = hasUpdatedAt
         ? parseTimestampMs(existingLocal.updated_at || existingLocal.created_at)
@@ -1724,11 +1791,14 @@ export function compareBusinessTransactionsWithFirebase(params: {
         cloudNewerCount += 1;
         conflictCount += 1;
         tblConflicts += 1;
+        if (matchedLocalId > 0) tblParentStatusMap.set(matchedLocalId, 'cloud_newer');
       } else if (localTimeMs > cloudTimeMs && localTimeMs > 0) {
         localNewerCount += 1;
+        if (matchedLocalId > 0) tblParentStatusMap.set(matchedLocalId, 'kept_local');
       } else {
         conflictCount += 1;
         tblConflicts += 1;
+        if (matchedLocalId > 0) tblParentStatusMap.set(matchedLocalId, 'kept_local');
       }
 
       if (cloudTimeMs >= localTimeMs || localTimeMs === 0 || cloudTimeMs === 0) {
@@ -1768,6 +1838,10 @@ export function compareBusinessTransactionsWithFirebase(params: {
     let tblNewLocal = 0;
     for (const loc of localRows) {
       if (isRowTombstoned(tableName, loc, tombMap)) continue;
+      if (childParentSpec && colSet.has(childParentSpec.fkCol)) {
+        const pid = Number(loc[childParentSpec.fkCol] || 0);
+        if (pid > 0 && accountedLocalParentIds.has(pid)) continue;
+      }
       const idKey = resolveRowIdentityKey(tableName, loc);
       if (!matchedLocalIdentityKeys.has(idKey)) {
         localOnlyCount += 1;
@@ -2087,6 +2161,11 @@ export function restoreBusinessTransactionsFromFirebase(params: {
 
         const tombMap = buildTombstoneLookup(db);
 
+        const parentActionMap = new Map<
+          string,
+          Map<number, 'inserted' | 'updated' | 'kept_local'>
+        >();
+
         // Step B: Merge all tables in topological order with full FK remapping
         for (const tableName of BUSINESS_SYNC_TABLES) {
           if (tableName === 'sync_tombstones') continue;
@@ -2110,6 +2189,25 @@ export function restoreBusinessTransactionsFromFirebase(params: {
 
           const tblIdMap = new Map<number, number>();
           idMap.set(tableName, tblIdMap);
+          const tblActionMap = new Map<number, 'inserted' | 'updated' | 'kept_local'>();
+          parentActionMap.set(tableName, tblActionMap);
+
+          const childParentSpec = CHILD_LINE_PARENT_FK[tableName];
+          const clearedParentsForChildTable = new Set<number>();
+          const parentExistingChildCountCache = new Map<number, number>();
+          const getLocalChildCount = (parentId: number): number => {
+            if (!childParentSpec || !colSet.has(childParentSpec.fkCol) || parentId <= 0) return 0;
+            const cached = parentExistingChildCountCache.get(parentId);
+            if (cached !== undefined) return cached;
+            const r = db
+              .prepare(
+                `SELECT COUNT(*) as cnt FROM "${tableName}" WHERE "${childParentSpec.fkCol}" = ?`
+              )
+              .get(parentId) as { cnt: number } | undefined;
+            const cnt = Number(r?.cnt || 0);
+            parentExistingChildCountCache.set(parentId, cnt);
+            return cnt;
+          };
 
           for (const rawRow of incomingRows) {
             const cloudId =
@@ -2125,10 +2223,40 @@ export function restoreBusinessTransactionsFromFirebase(params: {
 
             // Locate existing local record strictly via record_uuid -> client_tx -> natural keys
             const existingLocal = findMatchingLocalRow(db, tableName, row, colSet);
+
+            // Prevent child line duplication when parent document already exists locally:
+            // - If parent was updated cleanly by strictly newer cloud header: delete old local child lines once, then insert authoritative cloud lines.
+            // - If parent already existed & was kept locally (or matched outside this cloud batch) and already has >= 1 local child line: NEVER append unmatched cloud lines (which would duplicate edited held/pending/completed invoice items).
+            if (childParentSpec && colSet.has(childParentSpec.fkCol)) {
+              const localParentId = Number(row[childParentSpec.fkCol] || 0);
+              if (localParentId > 0) {
+                const parentAction = parentActionMap
+                  .get(childParentSpec.parentTable)
+                  ?.get(localParentId);
+                if (parentAction === 'updated') {
+                  if (!clearedParentsForChildTable.has(localParentId)) {
+                    db.prepare(
+                      `DELETE FROM "${tableName}" WHERE "${childParentSpec.fkCol}" = ?`
+                    ).run(localParentId);
+                    clearedParentsForChildTable.add(localParentId);
+                    parentExistingChildCountCache.set(localParentId, 0);
+                  }
+                } else if (parentAction !== 'inserted') {
+                  if (getLocalChildCount(localParentId) > 0) {
+                    if (existingLocal && cloudId > 0 && Number(existingLocal.id || 0) > 0) {
+                      tblIdMap.set(cloudId, Number(existingLocal.id));
+                    }
+                    skippedDuplicateOrNewerLocalCount += 1;
+                    continue;
+                  }
+                }
+              }
+            }
+
             const presentCols = colNames.filter((c) => row[c] !== undefined);
             if (presentCols.length === 0) continue;
 
-            if (!existingLocal) {
+            if (!existingLocal || (childParentSpec && clearedParentsForChildTable.has(Number(row[childParentSpec.fkCol] || 0)))) {
               // Ensure colliding numeric IDs on different devices NEVER trigger INSERT OR IGNORE failure or overwrite!
               let colsToInsert = [...presentCols];
               let idOccupied = false;
@@ -2170,6 +2298,9 @@ export function restoreBusinessTransactionsFromFirebase(params: {
                     : Number(info.lastInsertRowid || 0);
                 if (cloudId > 0 && newLocalId > 0) {
                   tblIdMap.set(cloudId, newLocalId);
+                }
+                if (newLocalId > 0) {
+                  tblActionMap.set(newLocalId, 'inserted');
                 }
                 if (tableName === 'accounts' && newLocalId > 0) {
                   touchedAccountIds.add(newLocalId);
@@ -2213,6 +2344,7 @@ export function restoreBusinessTransactionsFromFirebase(params: {
                     localId
                   );
                 }
+                if (localId > 0) tblActionMap.set(localId, 'kept_local');
                 skippedDuplicateOrNewerLocalCount += 1;
                 continue;
               }
@@ -2250,17 +2382,21 @@ export function restoreBusinessTransactionsFromFirebase(params: {
                     .run(...values, localId);
                   if (info.changes > 0) {
                     updatedCount += 1;
+                    tblActionMap.set(localId, 'updated');
                     if (tableName === 'accounts') touchedAccountIds.add(localId);
                     if (tableName === 'journal_entry_lines' && Number(row.account_id) > 0) {
                       touchedAccountIds.add(Number(row.account_id));
                     }
                   } else {
+                    tblActionMap.set(localId, 'kept_local');
                     skippedDuplicateOrNewerLocalCount += 1;
                   }
                 } else {
+                  if (localId > 0) tblActionMap.set(localId, 'kept_local');
                   skippedDuplicateOrNewerLocalCount += 1;
                 }
               } else {
+                if (localId > 0) tblActionMap.set(localId, 'kept_local');
                 const recId = String(existingLocal.id ?? row.id ?? '1');
                 const recLabel = String(
                   existingLocal.item_name ||

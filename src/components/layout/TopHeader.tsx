@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   RefreshCw, ChevronRight, Home, Wifi, Clock, ChevronDown,
-  Users2, ShieldCheck, LogOut, CheckCircle2, Database, SlidersHorizontal,
+  Users2, ShieldCheck, LogOut, CheckCircle2, Database, SlidersHorizontal, HardDrive,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { DatabaseDiagnostics } from '../../types/database';
@@ -18,6 +18,7 @@ interface TopHeaderProps {
   onRefresh: () => void;
   onNavigateToUsers?: () => void;
   onNavigateToMoreOptions?: () => void;
+  onNavigateToBackupRestore?: () => void;
   onNavigateToOperatingMode?: () => void;
   onNavigateToAudit: () => void;
   onNavigateToClearDemoData: () => void;
@@ -26,7 +27,7 @@ interface TopHeaderProps {
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
   currentViewTitle, breadcrumbs, loading, onRefresh,
-  onNavigateToUsers, onNavigateToMoreOptions, onNavigateToAudit, onNavigateToClearDemoData, compact = false,
+  onNavigateToUsers, onNavigateToMoreOptions, onNavigateToBackupRestore, onNavigateToAudit, onNavigateToClearDemoData, compact = false,
 }) => {
   const { user, isSuperAdmin, logout } = useAuth();
   const [now, setNow] = useState(new Date());
@@ -142,6 +143,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
               {isSuperAdmin && onNavigateToUsers && item(<Users2 className="w-4 h-4 text-purple-600" />, 'User Management', onNavigateToUsers)}
               {isSuperAdmin && onNavigateToMoreOptions && item(<SlidersHorizontal className="w-4 h-4 text-emerald-600" />, 'Sales Invoice More Options', onNavigateToMoreOptions)}
+              {onNavigateToBackupRestore && item(<HardDrive className="w-4 h-4 text-blue-600" />, 'Backup & Restore', onNavigateToBackupRestore)}
               {item(<ShieldCheck className="w-4 h-4 text-slate-600" />, 'System Logs', onNavigateToAudit)}
               {item(<Database className="w-4 h-4 text-slate-600" />, 'Database Status', onNavigateToClearDemoData)}
 

@@ -354,8 +354,9 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio preview environment to prevent WebSocket connection errors.
-      hmr: false,
+      // HMR and WebSocket server are disabled in AI Studio preview environment to prevent port 24678 conflicts & WebSocket errors.
+      hmr: false as const,
+      ws: false as const,
       watch: null,
     },
   };

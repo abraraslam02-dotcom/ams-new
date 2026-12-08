@@ -208,6 +208,17 @@
     align-self: flex-start !important;
     font-size: 12px !important;
     line-height: 1.28 !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    -webkit-font-smoothing: antialiased !important;
+  }
+  .thermal-receipt *,
+  .thermal-80mm * {
+    color: #000000 !important;
+    font-weight: 400 !important;
+    text-shadow: none !important;
+    -webkit-font-smoothing: antialiased !important;
   }
   .thermal-58mm {
     page: thermal-58-page !important;

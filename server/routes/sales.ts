@@ -461,6 +461,10 @@ function revertCompletedSaleEffects(saleId: number) {
     if (parsedSlices.length > 0) {
       for (const slice of parsedSlices) {
         const sliceInvId = Number(slice.inventory_id || 0);
+        const sliceItemId = Number(slice.item_id || itemId);
+        const sliceVariantKey = sliceItemId !== itemId ? 0 : lineVariantKey;
+        const sliceUnitsPerPack = Math.max(1, Number(slice.units_per_pack || parsed.unitsPerPack));
+        const sliceStripsPerBox = Math.max(1, Number(slice.strips_per_box || parsed.stripsPerBox));
         const sliceBatchNo = String(slice.batch_number || batchNumber);
         const sliceUnits = Number(slice.allocated_units || 0);
         if (sliceUnits === 0) continue;
@@ -475,10 +479,10 @@ function revertCompletedSaleEffects(saleId: number) {
             .prepare(
               'SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND batch_number = ?'
             )
-            .get(itemId, lineVariantKey, sliceBatchNo) as Record<string, unknown> | undefined;
+            .get(sliceItemId, sliceVariantKey, sliceBatchNo) as Record<string, unknown> | undefined;
         }
         if (inv) {
-          const packSoldEquivalent = round2(sliceUnits / parsed.unitsPerPack);
+          const packSoldEquivalent = round2(sliceUnits / sliceUnitsPerPack);
           const soldDelta =
             slice.sold_qty_delta !== undefined ? Number(slice.sold_qty_delta) : packSoldEquivalent;
           const dispDelta =
@@ -490,9 +494,9 @@ function revertCompletedSaleEffects(saleId: number) {
             Math.max(0, Number(inv.dispatched_pack_qty || 0) - dispDelta)
           );
           const newTotalUnits = round2(Number(inv.total_stock_units || 0) + sliceUnits);
-          const newPackQty = round2(newTotalUnits / parsed.unitsPerPack);
-          const newStripQty = round2(newPackQty * parsed.stripsPerBox);
-          const newLooseQty = round2(newTotalUnits % parsed.unitsPerPack);
+          const newPackQty = round2(newTotalUnits / sliceUnitsPerPack);
+          const newStripQty = round2(newPackQty * sliceStripsPerBox);
+          const newLooseQty = round2(newTotalUnits % sliceUnitsPerPack);
           const status = computeBatchStatus(
             newPackQty,
             String(inv.expiry_date || ''),
@@ -2145,11 +2149,19 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       lineTotal: number;
       offerId: number | null;
       offerName: string;
+      appliedSlabLabel: string;
       offerDiscountPercent: number;
+      offerFixedDiscountAmount: number;
       offerDiscountAmount: number;
       partyDiscountId: number | null;
       partyDiscountPercent: number;
       partyDiscountAmount: number;
+      bonusItemId: number | null;
+      bonusItemCode: string;
+      bonusItemName: string;
+      isFreeOtherItem: boolean;
+      otherBonusQtyToDeduct: number;
+      offerRemoved: boolean;
       manualOverrideReason: string;
       fifoBatchesJson: string;
       remarks: string;
@@ -2211,10 +2223,15 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
           ? round2(Math.max(0, Number(rawPriceVal)))
           : defaultBoxPrice;
 
+      const isBonusLine = Boolean(line.is_bonus_line);
+      const offerRemoved = Boolean(line.offer_removed) || isBonusLine;
+      const isExcelImport = body.is_excel_import === true;
+
       // Evaluate Trade Deals & Party Discounts automatically (variant-aware; bonus only applies to positive sales)
       const evalOffer = evaluateLineOfferAndPartyDiscount({
         itemId,
         variantId,
+        categoryName: String(itemRow.category || ''),
         quantity: Math.max(0, quantity),
         tradePrice: unitPrice,
         partyAccountId: customerAccountId,
@@ -2222,28 +2239,58 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         townName: String(customer.town_name || customer.city || ''),
         salesmanId,
         invoiceDate,
+        offerRemoved,
         manualDiscountPercent:
           line.manual_override_reason && line.discount_percent !== undefined
             ? Number(line.discount_percent)
             : null,
         manualBonusQuantity:
-          line.bonus_quantity !== undefined && line.bonus_quantity !== ''
-            ? Number(line.bonus_quantity)
-            : null,
+          offerRemoved
+            ? 0
+            : line.bonus_quantity !== undefined && line.bonus_quantity !== ''
+              ? Number(line.bonus_quantity)
+              : null,
         manualOverrideReason: line.manual_override_reason ? String(line.manual_override_reason) : undefined,
         preferredInventoryId: line.inventory_id ? Number(line.inventory_id) : null,
       });
 
-      const isExcelImport = body.is_excel_import === true;
+      const hasExplicitLinkedBonusRow =
+        !isBonusLine &&
+        !offerRemoved &&
+        evalOffer.is_free_other_item &&
+        Boolean(evalOffer.bonus_item_id) &&
+        rawItems.some(
+          (rl: unknown) =>
+            Boolean((rl as Record<string, unknown>)?.is_bonus_line) &&
+            Number((rl as Record<string, unknown>)?.item_id || 0) === Number(evalOffer.bonus_item_id)
+        );
 
-      const bonusQuantity =
-        quantity < 0 || looseQuantity < 0
-          ? 0
-          : line.bonus_quantity !== undefined && line.bonus_quantity !== ''
-          ? round2(Math.max(0, Number(line.bonus_quantity)))
-          : isExcelImport
-          ? 0
-          : evalOffer.bonus_quantity;
+      const isFreeOtherItem =
+        !isBonusLine &&
+        !offerRemoved &&
+        !isExcelImport &&
+        quantity > 0 &&
+        evalOffer.is_free_other_item &&
+        Boolean(evalOffer.bonus_item_id) &&
+        Number(evalOffer.bonus_item_id) !== itemId &&
+        evalOffer.bonus_quantity > 0;
+
+      const bonusQuantity = isBonusLine
+        ? round2(Math.max(0, Number(line.bonus_quantity || 0)))
+        : quantity < 0 || looseQuantity < 0
+        ? 0
+        : isFreeOtherItem
+        ? 0
+        : offerRemoved
+        ? 0
+        : line.bonus_quantity !== undefined && line.bonus_quantity !== ''
+        ? round2(Math.max(0, Number(line.bonus_quantity)))
+        : isExcelImport
+        ? 0
+        : evalOffer.bonus_quantity;
+
+      const otherBonusQtyToDeduct =
+        isFreeOtherItem && !hasExplicitLinkedBonusRow ? round2(Math.max(0, evalOffer.bonus_quantity)) : 0;
 
       const totalUnits = round2((quantity + bonusQuantity) * parsed.unitsPerPack + looseQuantity);
 
@@ -2269,14 +2316,35 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         line.discount_percent !== '' &&
         Number(line.discount_percent) >= 0;
 
+      const evalAutoPct =
+        evalOffer.offer_fixed_discount > 0 &&
+        evalOffer.offer_discount_percent === 0 &&
+        evalOffer.party_discount_percent === 0
+          ? 0
+          : evalOffer.applied_discount_source === 'COMBINED' && evalOffer.offer_fixed_discount > 0
+            ? clampDiscountPercent(
+                grossAmount > 0
+                  ? ((Math.max(0, evalOffer.total_discount_amount - evalOffer.offer_fixed_discount)) /
+                      grossAmount) *
+                      100
+                  : 0
+              )
+            : evalOffer.offer_discount_percent > 0 || evalOffer.party_discount_percent > 0
+              ? clampDiscountPercent(
+                  evalOffer.applied_discount_source === 'PARTY_DISCOUNT'
+                    ? evalOffer.party_discount_percent
+                    : evalOffer.offer_discount_percent
+                )
+              : clampDiscountPercent(evalOffer.effective_discount_percent);
+
       const d1Input =
         hasExplicitD1 || hasExplicitD2
           ? clampDiscountPercent(line.discount_1_percent ?? 0)
           : hasExplicitLegacyDisc
             ? clampDiscountPercent(line.discount_percent)
-            : isExcelImport
+            : isExcelImport || offerRemoved || isBonusLine
               ? 0
-              : clampDiscountPercent(evalOffer.effective_discount_percent);
+              : evalAutoPct;
       const d2Input =
         hasExplicitD1 || hasExplicitD2 ? clampDiscountPercent(line.discount_2_percent ?? 0) : 0;
 
@@ -2288,12 +2356,31 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         discount2Percent: d2Input,
       });
 
+      const hasExplicitFixedDisc =
+        line.offer_fixed_discount_amount !== undefined &&
+        line.offer_fixed_discount_amount !== null &&
+        line.offer_fixed_discount_amount !== '';
+      const offerFixedDiscountAmount =
+        isBonusLine || offerRemoved || quantity < 0 || looseQuantity < 0
+          ? 0
+          : hasExplicitFixedDisc
+            ? round2(Math.max(0, Number(line.offer_fixed_discount_amount)))
+            : isExcelImport || (line.manual_override_reason && String(line.manual_override_reason).trim() !== '')
+              ? 0
+              : round2(Math.max(0, evalOffer.offer_fixed_discount || 0));
+
       const discount1Percent = seqDisc.discount_1_percent;
       const discount2Percent = seqDisc.discount_2_percent;
       let netRate = seqDisc.net_rate;
       let discountPercent = seqDisc.effective_discount_percent;
       let discountAmount = seqDisc.discount_amount;
       let taxableAmount = seqDisc.taxable_amount;
+
+      if (!isExcelImport && offerFixedDiscountAmount > 0 && grossAmount > 0) {
+        discountAmount = round2(Math.min(grossAmount, discountAmount + offerFixedDiscountAmount));
+        taxableAmount = round2(grossAmount - discountAmount);
+        discountPercent = grossAmount > 0 ? round2((discountAmount / grossAmount) * 100) : discountPercent;
+      }
 
       if (
         isExcelImport &&
@@ -2453,6 +2540,25 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         );
       }
 
+      if (status === 'completed' && !allowNegativeStock && otherBonusQtyToDeduct > 0 && evalOffer.bonus_item_id) {
+        const bEligibleRow = db
+          .prepare(`
+            SELECT COALESCE(SUM(current_pack_qty), 0) AS total_packs
+            FROM inventory
+            WHERE item_id = ?
+              AND COALESCE(variant_key, 0) = 0
+              AND COALESCE(is_blocked, 0) = 0
+              AND (expiry_date IS NULL OR expiry_date = '' OR DATE(expiry_date) >= DATE(?))
+          `)
+          .get(Number(evalOffer.bonus_item_id), todayIso) as { total_packs: number } | undefined;
+        const bAvailPacks = round2(Number(bEligibleRow?.total_packs || 0));
+        if (otherBonusQtyToDeduct > bAvailPacks) {
+          throw new Error(
+            `Insufficient eligible FIFO stock for Free Bonus Item "${evalOffer.bonus_item_name || 'Bonus Item'}". Available: ${bAvailPacks} Packs, Required Free Qty: ${otherBonusQtyToDeduct} Packs.`
+          );
+        }
+      }
+
       const defaultPurchaseCost = useVarCustom
         ? Number(variantRow?.purchase_price || itemRow.purchase_price || 0)
         : Number(itemRow.purchase_price || 0);
@@ -2520,14 +2626,30 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         taxPercent,
         taxAmount,
         lineTotal,
-        offerId: line.offer_id !== undefined ? (line.offer_id ? Number(line.offer_id) : null) : evalOffer.offer_id,
-        offerName: line.offer_name !== undefined ? String(line.offer_name || '') : evalOffer.offer_name,
-        offerDiscountPercent:
-          line.offer_discount_percent !== undefined
+        offerId: offerRemoved
+          ? null
+          : line.offer_id !== undefined
+            ? (line.offer_id ? Number(line.offer_id) : null)
+            : evalOffer.offer_id,
+        offerName: offerRemoved
+          ? ''
+          : line.offer_name !== undefined
+            ? String(line.offer_name || '')
+            : evalOffer.offer_name,
+        appliedSlabLabel: offerRemoved
+          ? ''
+          : line.applied_slab_label !== undefined
+            ? String(line.applied_slab_label || '')
+            : evalOffer.applied_slab_label,
+        offerDiscountPercent: offerRemoved
+          ? 0
+          : line.offer_discount_percent !== undefined
             ? Number(line.offer_discount_percent)
             : evalOffer.offer_discount_percent,
-        offerDiscountAmount:
-          line.offer_discount_amount !== undefined
+        offerFixedDiscountAmount,
+        offerDiscountAmount: offerRemoved
+          ? 0
+          : line.offer_discount_amount !== undefined
             ? Number(line.offer_discount_amount)
             : evalOffer.offer_discount_amount,
         partyDiscountId:
@@ -2544,6 +2666,26 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
           line.party_discount_amount !== undefined
             ? Number(line.party_discount_amount)
             : evalOffer.party_discount_amount,
+        bonusItemId: offerRemoved
+          ? null
+          : isFreeOtherItem
+            ? Number(evalOffer.bonus_item_id)
+            : line.bonus_item_id
+              ? Number(line.bonus_item_id)
+              : evalOffer.bonus_item_id,
+        bonusItemCode: offerRemoved
+          ? ''
+          : isFreeOtherItem
+            ? evalOffer.bonus_item_code
+            : String(line.bonus_item_code || evalOffer.bonus_item_code || ''),
+        bonusItemName: offerRemoved
+          ? ''
+          : isFreeOtherItem
+            ? evalOffer.bonus_item_name
+            : String(line.bonus_item_name || evalOffer.bonus_item_name || ''),
+        isFreeOtherItem,
+        otherBonusQtyToDeduct,
+        offerRemoved: Boolean(line.offer_removed),
         manualOverrideReason: String(line.manual_override_reason || ''),
         fifoBatchesJson: JSON.stringify(evalOffer.fifo_allocation.allocations || []),
         remarks: String(line.remarks || '').trim(),
@@ -2922,10 +3064,11 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         quantity, bonus_quantity, unit_price, discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount,
         loose_quantity, loose_rate, total_units, cost_price_per_unit,
         gross_amount, taxable_amount, tax_type, tax_value, tax_percent, tax_amount, line_total,
-        offer_id, offer_name, offer_discount_percent, offer_discount_amount,
+        offer_id, offer_name, applied_slab_label, offer_discount_percent, offer_fixed_discount_amount, offer_discount_amount,
         party_discount_id, party_discount_percent, party_discount_amount,
+        bonus_item_id, bonus_item_name, offer_removed,
         manual_override_reason, fifo_batches_json, remarks
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const todayIso = getPakistanDateISO();
@@ -3336,6 +3479,128 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
             });
           }
         }
+        // Also deduct Free Other Item (Item B) from FIFO stock if not already represented by a linked bonus line
+        if (pLine.isFreeOtherItem && pLine.bonusItemId && pLine.otherBonusQtyToDeduct > 0) {
+          const bItemRow = db
+            .prepare('SELECT * FROM items WHERE id = ?')
+            .get(pLine.bonusItemId) as Record<string, unknown> | undefined;
+          if (bItemRow) {
+            const bParsed = parsePacking(String(bItemRow.packing || '1x1'), bItemRow);
+            const bMinStock = Number(bItemRow.minimum_stock || 0);
+            const bUnitsToDeduct = round2(pLine.otherBonusQtyToDeduct * bParsed.unitsPerPack);
+            const bBatches = db
+              .prepare(`
+                SELECT * FROM inventory
+                WHERE item_id = ?
+                  AND COALESCE(variant_key, 0) = 0
+                  AND COALESCE(is_blocked, 0) = 0
+                  AND (expiry_date IS NULL OR expiry_date = '' OR DATE(expiry_date) >= DATE(?))
+                ORDER BY
+                  CASE WHEN total_stock_units > 0 THEN 0 ELSE 1 END,
+                  COALESCE(NULLIF(purchase_date, ''), DATE(created_at)) ASC,
+                  CASE WHEN expiry_date IS NULL OR expiry_date = '' THEN '9999-12-31' ELSE expiry_date END ASC,
+                  id ASC
+              `)
+              .all(pLine.bonusItemId, todayIso) as Array<Record<string, unknown>>;
+
+            let remBonusUnits = bUnitsToDeduct;
+            for (let bIdx = 0; bIdx < bBatches.length; bIdx++) {
+              if (remBonusUnits <= 0) break;
+              const bRow = bBatches[bIdx];
+              const bId = Number(bRow.id);
+              const bCurrentUnits = round2(Number(bRow.total_stock_units || 0));
+              const isLastBatch = bIdx === bBatches.length - 1;
+              let unitsFromBatch = 0;
+              if (bCurrentUnits >= remBonusUnits) {
+                unitsFromBatch = remBonusUnits;
+              } else if (bCurrentUnits > 0 && !isLastBatch) {
+                unitsFromBatch = bCurrentUnits;
+              } else if (isLastBatch && allowNegativeStock) {
+                unitsFromBatch = remBonusUnits;
+              }
+              if (unitsFromBatch > 0) {
+                remBonusUnits = round2(remBonusUnits - unitsFromBatch);
+                const packEq = round2(unitsFromBatch / bParsed.unitsPerPack);
+                const newSoldQty = round2(Number(bRow.sold_qty || 0) + packEq);
+                const newDispatchedQty = round2(Number(bRow.dispatched_pack_qty || 0) + packEq);
+                const newTotalUnits = round2(bCurrentUnits - unitsFromBatch);
+                const newPackQty = round2(newTotalUnits / bParsed.unitsPerPack);
+                const newStripQty = round2(newPackQty * bParsed.stripsPerBox);
+                const newLooseQty = round2(newTotalUnits % bParsed.unitsPerPack);
+                const bStatus = computeBatchStatus(newPackQty, String(bRow.expiry_date || ''), bMinStock);
+                db.prepare(`
+                  UPDATE inventory
+                  SET sold_qty = ?,
+                      dispatched_pack_qty = ?,
+                      current_pack_qty = ?,
+                      current_strip_qty = ?,
+                      current_loose_qty = ?,
+                      total_stock_units = ?,
+                      status = ?,
+                      batch_status = ?,
+                      updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ?
+                `).run(
+                  newSoldQty,
+                  newDispatchedQty,
+                  newPackQty,
+                  newStripQty,
+                  newLooseQty,
+                  newTotalUnits,
+                  bStatus,
+                  newPackQty <= 0 ? 'Out of Stock' : 'Active',
+                  bId
+                );
+
+                const bNo = String(bRow.batch_number || 'B-01');
+                const bExp = String(bRow.expiry_date || '2028-12-31');
+                fifoDedicatedSlices.push({
+                  item_id: pLine.bonusItemId,
+                  units_per_pack: bParsed.unitsPerPack,
+                  strips_per_box: bParsed.stripsPerBox,
+                  inventory_id: bId,
+                  batch_number: bNo,
+                  expiry_date: bExp,
+                  allocated_packs: packEq,
+                  allocated_units: unitsFromBatch,
+                  sold_qty_delta: packEq,
+                  dispatched_qty_delta: packEq,
+                  remaining_after_packs: newPackQty,
+                  is_free_other_item_slice: true,
+                });
+
+                recordBatchStockMovement({
+                  movementDate: invoiceDate,
+                  itemId: pLine.bonusItemId,
+                  itemCode: String(bItemRow.item_code || pLine.bonusItemCode || ''),
+                  itemName: String(bItemRow.item_name || pLine.bonusItemName || ''),
+                  companyName: String(bItemRow.company_name || ''),
+                  inventoryId: bId,
+                  batchNumber: bNo,
+                  expiryDate: bExp,
+                  purchaseDate: String(bRow.purchase_date || ''),
+                  movementType: 'BONUS_OUT',
+                  referenceType: 'SALE_INVOICE',
+                  referenceId: finalSaleId,
+                  referenceNumber: invoiceNumber,
+                  partyAccountId: customerAccountId,
+                  partyName: customerName,
+                  salesmanId,
+                  salesmanName: salesman,
+                  townName: String(customer.town_name || customer.city || ''),
+                  quantityPacks: 0,
+                  bonusPacks: packEq,
+                  totalUnits: unitsFromBatch,
+                  purchaseRate: Number(bRow.pack_cost || bRow.cost_price || 0),
+                  tradePrice: 0,
+                  balanceAfterPacks: newPackQty,
+                  remarks: `Free Gift Item Bonus (from ${pLine.itemName}) on Sales Invoice ${invoiceNumber}`,
+                  performedBy: String(body.created_by || 'Super Admin'),
+                });
+              }
+            }
+          }
+        }
       }
 
       insertLineStmt.run(
@@ -3375,11 +3640,16 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         pLine.lineTotal,
         pLine.offerId,
         pLine.offerName,
+        pLine.appliedSlabLabel,
         pLine.offerDiscountPercent,
+        pLine.offerFixedDiscountAmount,
         pLine.offerDiscountAmount,
         pLine.partyDiscountId,
         pLine.partyDiscountPercent,
         pLine.partyDiscountAmount,
+        pLine.bonusItemId,
+        pLine.bonusItemName,
+        pLine.offerRemoved ? 1 : 0,
         pLine.manualOverrideReason,
         fifoDedicatedSlices.length > 0 ? JSON.stringify(fifoDedicatedSlices) : pLine.fifoBatchesJson,
         pLine.remarks || ''

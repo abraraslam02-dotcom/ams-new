@@ -740,6 +740,18 @@ export function hydrateSqliteFromCloudRecords(
         delete normalizedRow.id;
       }
 
+      if (normalizedRow.id !== undefined && colNames.includes('id')) {
+        const candId = Number(normalizedRow.id);
+        if (candId > 0) {
+          const idOcc = db.prepare(`SELECT 1 FROM "${table}" WHERE id = ? LIMIT 1`).get(candId);
+          if (idOcc) {
+            delete normalizedRow.id;
+          }
+        } else {
+          delete normalizedRow.id;
+        }
+      }
+
       const presentCols = colNames.filter(
         (c) => normalizedRow[c] !== undefined && typeof normalizedRow[c] !== 'object'
       );
@@ -767,6 +779,17 @@ export function hydrateSqliteFromCloudRecords(
     return inserted;
   };
 
+  const parentHasZeroChildLines = (childTable: string, fkCol: string, parentId: number): boolean => {
+    try {
+      const cntRow = db
+        .prepare(`SELECT COUNT(*) as cnt FROM "${childTable}" WHERE "${fkCol}" = ?`)
+        .get(parentId) as { cnt: number } | undefined;
+      return Number(cntRow?.cnt || 0) === 0;
+    } catch {
+      return false;
+    }
+  };
+
   db.exec('PRAGMA foreign_keys = OFF;');
   try {
     result.restoredItems = insertMissingRows('items', 'items', rawItems, 'item_code');
@@ -785,7 +808,7 @@ export function hydrateSqliteFromCloudRecords(
           : Array.isArray(saleRow.lines)
           ? (saleRow.lines as Array<Record<string, unknown>>)
           : [];
-        if (lineItems.length > 0) {
+        if (lineItems.length > 0 && parentHasZeroChildLines('sale_items', 'sale_id', saleId)) {
           const normalizedLines = lineItems.map((ln) => ({
             ...ln,
             sale_id: saleId,
@@ -806,7 +829,7 @@ export function hydrateSqliteFromCloudRecords(
           : Array.isArray(purRow.lines)
           ? (purRow.lines as Array<Record<string, unknown>>)
           : [];
-        if (lineItems.length > 0) {
+        if (lineItems.length > 0 && parentHasZeroChildLines('purchase_items', 'purchase_id', purId)) {
           const normalizedLines = lineItems.map((ln) => ({
             ...ln,
             purchase_id: purId,
@@ -832,7 +855,7 @@ export function hydrateSqliteFromCloudRecords(
         const lineItems = Array.isArray(srRow.items)
           ? (srRow.items as Array<Record<string, unknown>>)
           : [];
-        if (lineItems.length > 0) {
+        if (lineItems.length > 0 && parentHasZeroChildLines('sale_return_items', 'sale_return_id', srId)) {
           insertMissingRows(
             'sale_return_items',
             'sale_return_items',
@@ -851,7 +874,10 @@ export function hydrateSqliteFromCloudRecords(
         const lineItems = Array.isArray(prRow.items)
           ? (prRow.items as Array<Record<string, unknown>>)
           : [];
-        if (lineItems.length > 0) {
+        if (
+          lineItems.length > 0 &&
+          parentHasZeroChildLines('purchase_return_items', 'purchase_return_id', prId)
+        ) {
           insertMissingRows(
             'purchase_return_items',
             'purchase_return_items',

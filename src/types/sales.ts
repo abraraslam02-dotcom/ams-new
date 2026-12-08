@@ -141,6 +141,23 @@ export interface DatasheetRow {
   item_pprice?: number | null;
   saved_cost_price_per_unit?: number | null;
   saved_fifo_batches_json?: string | null;
+  // Deals, Slabs, Fixed Discount & Override Tracking
+  offer_id?: number | null;
+  offer_name?: string;
+  applied_slab_label?: string;
+  offer_discount_percent?: number;
+  offer_fixed_discount_amount?: number;
+  offer_discount_amount?: number;
+  party_discount_id?: number | null;
+  party_discount_percent?: number;
+  party_discount_amount?: number;
+  bonus_item_id?: number | null;
+  bonus_item_name?: string;
+  is_free_other_item?: boolean;
+  offer_removed?: boolean;
+  manual_override_reason?: string;
+  is_bonus_line?: boolean;
+  parent_offer_row_id?: string;
 }
 
 export interface SalesInvoiceRecord {

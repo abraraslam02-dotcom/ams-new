@@ -17,6 +17,8 @@ import {
   Upload,
   Download,
   Monitor,
+  PackageCheck,
+  RotateCcw,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { api, getStoredAuthToken } from '../../services/api';
@@ -65,7 +67,11 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
   const [lastOperationResult, setLastOperationResult] = useState<BackupAndSyncNowResponse | null>(null);
   const [resolvingConflictId, setResolvingConflictId] = useState<number | null>(null);
   const [resolvingAll, setResolvingAll] = useState<boolean>(false);
-  const [downloadingInstaller, setDownloadingInstaller] = useState<'full' | 'shortcut' | null>(null);
+  const [downloadingInstaller, setDownloadingInstaller] = useState<'full' | 'shortcut' | 'update' | null>(null);
+  const [updateSummaryInput, setUpdateSummaryInput] = useState<string>('');
+  const [offlineUpdateInfo, setOfflineUpdateInfo] = useState<Awaited<
+    ReturnType<typeof api.getOfflineUpdateInfo>
+  > | null>(null);
   const [pendingSwitchConfirm, setPendingSwitchConfirm] = useState<{
     targetMode: SystemOperatingMode;
     message: string;
@@ -75,19 +81,34 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
     message: string;
   } | null>(null);
 
-  const handleDownloadWindowsInstaller = async (type: 'full' | 'shortcut') => {
+  const handleDownloadWindowsInstaller = async (type: 'full' | 'shortcut' | 'update') => {
     if (downloadingInstaller) return;
     try {
       setDownloadingInstaller(type);
       setFeedback(null);
-      await api.downloadWindowsInstaller(type);
-      setFeedback({
-        type: 'success',
-        message:
-          type === 'full'
-            ? 'Downloaded Abrar-Medical-Store-Windows-Installer.zip. Extract it on your Windows PC and double-click Install-Abrar-Medical-Store.bat to install locally with your permanent D: drive SQLite database.'
-            : 'Downloaded Install-Abrar-Medical-Store-Shortcut.bat. Double-click it on Windows to create your Desktop & Start Menu POS shortcut.',
-      });
+      const res = await api.downloadWindowsInstaller(
+        type,
+        type === 'update' ? { summary: updateSummaryInput } : undefined
+      );
+      if (type === 'update') {
+        setUpdateSummaryInput('');
+        setFeedback({
+          type: 'success',
+          message: `Downloaded ${res.filename}. Extract it on your Windows PC and double-click Install_Update.bat for 1-click offline installation (automatic app backup & rollback enabled; D: drive database is 100% untouched).`,
+        });
+      } else if (type === 'full') {
+        setFeedback({
+          type: 'success',
+          message:
+            'Downloaded Abrar-Medical-Store-Windows-Installer.zip. Extract it on your Windows PC and double-click Install-Abrar-Medical-Store.bat to install locally with your permanent D: drive SQLite database.',
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          message:
+            'Downloaded Install-Abrar-Medical-Store-Shortcut.bat. Double-click it on Windows to create your Desktop & Start Menu POS shortcut.',
+        });
+      }
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
@@ -114,9 +135,15 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
         setLinkedBrowserFolderName(handle.name);
       }
       if (isSuperAdmin) {
-        const confRes = await api.getSyncConflicts('unresolved').catch(() => null);
+        const [confRes, updInfo] = await Promise.all([
+          api.getSyncConflicts('unresolved').catch(() => null),
+          api.getOfflineUpdateInfo().catch(() => null),
+        ]);
         if (confRes?.conflicts) {
           setConflicts(confRes.conflicts);
+        }
+        if (updInfo?.success) {
+          setOfflineUpdateInfo(updInfo);
         }
       }
     } catch (err: unknown) {
@@ -261,6 +288,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
           savedFilePath: saveRes.savedExactPath,
           configuredFolder: cleanFolder,
           error: saveRes.error,
+          downloadedToBrowser: saveRes.method === 'browser_download',
         });
 
         if (confirmRes?.status) {
@@ -272,6 +300,12 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
           setFeedback({
             type: 'success',
             message: `D Drive Backup Successful! Verified backup saved to ${saveRes.savedExactPath} (${formatBytes(saveRes.verifiedSizeBytes)}, Integrity: OK).`,
+          });
+          setBackupNotes('');
+        } else if (saveRes.success && saveRes.method === 'browser_download') {
+          setFeedback({
+            type: 'success',
+            message: `Verified SQLite backup "${res.backup.filename}" created (${formatBytes(saveRes.verifiedSizeBytes)}) and downloaded to your browser. Save or move the downloaded .db file to ${cleanFolder}.`,
           });
           setBackupNotes('');
         } else {
@@ -386,6 +420,7 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
           savedFilePath: saveRes.savedExactPath,
           configuredFolder: cleanFolder,
           error: saveRes.error,
+          downloadedToBrowser: saveRes.method === 'browser_download',
         });
         if (confirmRes?.status) {
           setStatus(confirmRes.status);
@@ -946,14 +981,19 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
                 <button
                   type="button"
                   onClick={() => {
-                    const panel = document.getElementById('restore-from-db-panel');
-                    if (panel) {
-                      panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }
-                    const fileInput = document.getElementById('local-backup-file-input') as HTMLInputElement | null;
-                    if (fileInput) {
-                      fileInput.click();
-                    }
+                    window.dispatchEvent(new CustomEvent('ams-open-local-restore-picker'));
+                    window.setTimeout(() => {
+                      const panel = document.getElementById('restore-from-db-panel');
+                      if (panel) {
+                        panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                      }
+                      const fileInput = document.getElementById(
+                        'local-backup-file-input'
+                      ) as HTMLInputElement | null;
+                      if (fileInput) {
+                        fileInput.click();
+                      }
+                    }, 60);
                   }}
                   className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs flex items-center gap-2 shadow-xs cursor-pointer"
                 >
@@ -989,49 +1029,212 @@ export const SuperAdminOperatingModePanel: React.FC<SuperAdminOperatingModePanel
           </div>
         </div>
 
-        {/* SECTION 2B: WINDOWS DESKTOP & LOCAL OFFLINE INSTALLER */}
+        {/* SECTION 2B: ONE-CLICK OFFLINE UPDATE INSTALLER & WINDOWS DESKTOP PACKAGE */}
         {isSuperAdmin && (
-          <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <div className="p-2 rounded-lg bg-indigo-600 text-white shrink-0">
-                <Monitor className="w-4 h-4" />
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-slate-900 text-white shrink-0">
+                  <PackageCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">
+                    Windows One-Click Offline Update &amp; Installer
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600 mt-0.5 tabular-nums">
+                    <span className="font-mono font-semibold text-slate-900">
+                      Version {offlineUpdateInfo?.version || '2.12.0-ERP'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">
+                      Build {offlineUpdateInfo?.buildId || 'current'}
+                    </span>
+                    {offlineUpdateInfo?.builtAt && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Built {formatAppDateTime(offlineUpdateInfo.builtAt)}</span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-700 font-semibold">
+                      D: Drive Database Protected (Zero DB Files in Updates)
+                    </span>
+                  </div>
+                </div>
               </div>
-              <div>
-                <div className="font-extrabold text-slate-900 text-xs">
-                  Windows Installation Package (Local Desktop App + Database)
-                </div>
-                <div className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                  Install Abrar Medical Store directly on your Windows 10/11 PC (<span className="font-mono">D:\AbrarMedicalStore</span>) with your permanent SQLite database on D: drive, Desktop &amp; Start Menu shortcut, and full Offline Mode with manual Firebase Cloud sync.
-                </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingInstaller !== null}
+                  onClick={() => void handleDownloadWindowsInstaller('update')}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <Download className={`w-3.5 h-3.5 ${downloadingInstaller === 'update' ? 'animate-bounce' : ''}`} />
+                  <span>
+                    {downloadingInstaller === 'update'
+                      ? 'Building Offline Update (.zip)...'
+                      : 'Download One-Click Update (.zip)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={downloadingInstaller !== null}
+                  onClick={() => void handleDownloadWindowsInstaller('full')}
+                  className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <Monitor className={`w-3.5 h-3.5 ${downloadingInstaller === 'full' ? 'animate-bounce' : ''}`} />
+                  <span>
+                    {downloadingInstaller === 'full'
+                      ? 'Preparing Full Setup...'
+                      : 'Full PC Setup (.zip)'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={downloadingInstaller !== null}
+                  onClick={() => void handleDownloadWindowsInstaller('shortcut')}
+                  className="px-3.5 py-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-800 font-semibold text-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <Monitor className="w-3.5 h-3.5 text-slate-600" />
+                  <span>
+                    {downloadingInstaller === 'shortcut'
+                      ? 'Downloading...'
+                      : 'Desktop Shortcut (.bat)'}
+                  </span>
+                </button>
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={downloadingInstaller !== null}
-                onClick={() => void handleDownloadWindowsInstaller('full')}
-                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-extrabold text-xs flex items-center gap-2 shadow-xs cursor-pointer"
-              >
-                <Download className={`w-3.5 h-3.5 ${downloadingInstaller === 'full' ? 'animate-bounce' : ''}`} />
-                <span>
-                  {downloadingInstaller === 'full'
-                    ? 'Preparing Windows Installer...'
-                    : 'Download Full Windows Installer (.zip)'}
-                </span>
-              </button>
-              <button
-                type="button"
-                disabled={downloadingInstaller !== null}
-                onClick={() => void handleDownloadWindowsInstaller('shortcut')}
-                className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-800 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
-              >
-                <Monitor className="w-3.5 h-3.5 text-indigo-600" />
-                <span>
-                  {downloadingInstaller === 'shortcut'
-                    ? 'Downloading...'
-                    : 'Desktop Shortcut (.bat)'}
-                </span>
-              </button>
+
+            <div className="p-4 space-y-4 text-xs">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ams-offline-update-summary"
+                    className="block font-semibold text-slate-700"
+                  >
+                    Update Summary / Release Notes (Embedded in Update Package Manifest)
+                  </label>
+                  <input
+                    id="ams-offline-update-summary"
+                    type="text"
+                    maxLength={240}
+                    value={updateSummaryInput}
+                    onChange={(e) => setUpdateSummaryInput(e.target.value)}
+                    placeholder="Optional notes, e.g. Deals & Offers slab fixes + speed optimization"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <div className="text-[11px] text-slate-600 leading-relaxed">
+                    Workflow: Download Update (.zip) → Extract All → Double-click{' '}
+                    <span className="font-mono font-semibold text-slate-900">Install_Update.bat</span>.
+                    Automatically detects your Windows AMS folder, stops localhost safely, backs up existing code,
+                    installs updated files with pre-built UI, skips redundant{' '}
+                    <span className="font-mono">npm install</span> when dependencies match, restarts localhost,
+                    and rolls back automatically if anything fails.
+                  </div>
+                </div>
+
+                <div className="space-y-2 border border-slate-200 rounded-lg p-3 bg-slate-50/70">
+                  <div className="font-semibold text-slate-800 flex items-center justify-between gap-2">
+                    <span>Absolute Database &amp; Settings Protection</span>
+                    <span className="font-mono text-[11px] text-emerald-700">100% Excluded from Update ZIP</span>
+                  </div>
+                  <div className="text-[11px] text-slate-600 space-y-1">
+                    <div>
+                      <span className="font-semibold text-slate-700">Protected DB Target:</span>{' '}
+                      <span className="font-mono text-slate-900 break-all">
+                        {offlineUpdateInfo?.protectedDatabasePath || status?.storage?.activeDatabasePath || 'D:\\AbrarMedicalStore\\Database\\ams_medical.db'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-700">Preserved on Windows:</span>{' '}
+                      <span className="font-mono text-slate-800">
+                        .env, D:\ drive databases, backups, uploads, node_modules
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-700">Manual Rollback:</span>{' '}
+                      Run <span className="font-mono text-slate-900">Rollback_Update.bat</span> inside your App folder anytime.
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {offlineUpdateInfo?.installState && (
+                <div className="border-t border-slate-200 pt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700 tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+                    <span className="font-semibold text-slate-900">Last Local Update:</span>
+                    <span className="font-mono">
+                      {offlineUpdateInfo.installState.previousVersion || 'Initial'} → {offlineUpdateInfo.installState.currentVersion}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        offlineUpdateInfo.installState.status === 'Success'
+                          ? 'font-semibold text-emerald-700'
+                          : offlineUpdateInfo.installState.status === 'Rolled Back'
+                          ? 'font-semibold text-amber-700'
+                          : 'font-semibold text-red-700'
+                      }
+                    >
+                      Result: {offlineUpdateInfo.installState.status}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{formatAppDateTime(offlineUpdateInfo.installState.installedAt)}</span>
+                  </div>
+                  {offlineUpdateInfo.installState.lastBackupPath && (
+                    <span className="font-mono text-slate-500 break-all">
+                      Backup: {offlineUpdateInfo.installState.lastBackupPath}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {offlineUpdateInfo && offlineUpdateInfo.history && offlineUpdateInfo.history.length > 0 && (
+                <div className="border-t border-slate-200 pt-3">
+                  <div className="font-semibold text-slate-800 mb-2">
+                    Recent Local Update &amp; Rollback History
+                  </div>
+                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                    <table className="w-full text-left border-collapse text-[11px] tabular-nums">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                          <th className="py-1.5 px-2.5 font-semibold">Date / Time</th>
+                          <th className="py-1.5 px-2.5 font-semibold">Action</th>
+                          <th className="py-1.5 px-2.5 font-semibold">Version Change</th>
+                          <th className="py-1.5 px-2.5 font-semibold">Summary</th>
+                          <th className="py-1.5 px-2.5 font-semibold">Result</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {offlineUpdateInfo.history.slice(0, 6).map((h, idx) => (
+                          <tr key={`${h.timestamp}-${idx}`} className="hover:bg-slate-50/60">
+                            <td className="py-1.5 px-2.5 font-mono whitespace-nowrap">
+                              {formatAppDateTime(h.timestamp)}
+                            </td>
+                            <td className="py-1.5 px-2.5 capitalize">{h.action}</td>
+                            <td className="py-1.5 px-2.5 font-mono whitespace-nowrap">
+                              {h.fromVersion} → {h.toVersion}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-slate-600">{h.summary}</td>
+                            <td
+                              className={`py-1.5 px-2.5 font-semibold whitespace-nowrap ${
+                                h.status === 'Success'
+                                  ? 'text-emerald-700'
+                                  : h.status === 'Rolled Back'
+                                  ? 'text-amber-700'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {h.status}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}

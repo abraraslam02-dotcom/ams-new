@@ -755,6 +755,7 @@ export function confirmBrowserDDriveBackupSave(params: {
   savedFilePath: string | null;
   configuredFolder?: string;
   error?: string | null;
+  downloadedToBrowser?: boolean;
   username: string;
 }): OperatingModeFullStatus {
   const nowIso = new Date().toISOString();
@@ -762,6 +763,14 @@ export function confirmBrowserDDriveBackupSave(params: {
     updatePersistedOperatingModeState({
       dDriveBackupStatus: 'Successful',
       dDriveBackupPath: params.savedFilePath,
+      dDriveBackupError: null,
+      lastSuccessfulBackupAt: nowIso,
+      ...(params.configuredFolder ? { dDriveConfiguredFolder: params.configuredFolder } : {}),
+    });
+  } else if (params.success && params.downloadedToBrowser) {
+    updatePersistedOperatingModeState({
+      dDriveBackupStatus: 'Successful',
+      dDriveBackupPath: 'Downloaded via Browser (Move to D:\\AbrarMedicalStore\\Backups)',
       dDriveBackupError: null,
       lastSuccessfulBackupAt: nowIso,
       ...(params.configuredFolder ? { dDriveConfiguredFolder: params.configuredFolder } : {}),

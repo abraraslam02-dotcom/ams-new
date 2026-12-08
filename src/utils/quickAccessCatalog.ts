@@ -185,6 +185,15 @@ export const ERP_MODULE_CATALOG: ErpModuleCatalogEntry[] = [
     defaultColor: 'sky',
   },
   {
+    key: 'item-barcode-generator',
+    defaultLabel: 'Barcode Generator',
+    category: 'Item Management',
+    target: { kind: 'tab', tabId: 'item-barcode-generator' },
+    defaultIcon: 'tag',
+    defaultColor: 'emerald',
+    keywords: 'barcode generate print sticker label roll ean13 code128 thermal',
+  },
+  {
     key: 'item-categories',
     defaultLabel: 'Item Categories',
     category: 'Item Management',

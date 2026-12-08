@@ -1,4 +1,4 @@
-import { HealthResponse, SettingsResponse } from '../types/system';
+import { HealthResponse, SettingsResponse, DatabaseBoostResult } from '../types/system';
 import { getPakistanDateISO, getPakistanDateParts } from '../utils/formatters';
 import { DatabaseStatusResponse, ModulesResponse } from '../types/database';
 import {
@@ -1219,26 +1219,94 @@ export const api = {
   },
 
   /**
-   * Download Windows Desktop / Local Server Installer (.zip) or Shortcut (.bat)
+   * Get Offline Update & Version Management Metadata
    */
-  async downloadWindowsInstaller(type: 'full' | 'shortcut' = 'full'): Promise<void> {
-    const res = await authFetch(`/api/system/windows-installer/download?type=${encodeURIComponent(type)}`);
+  async getOfflineUpdateInfo(): Promise<{
+    success: boolean;
+    version: string;
+    buildId: string;
+    buildHash: string;
+    builtAt: string | null;
+    distReady: boolean;
+    distNeedsRebuild: boolean;
+    packageDepsHash: string;
+    protectedDatabasePath: string;
+    windowsPrimaryDatabaseDir: string;
+    windowsBackupDir: string;
+    installState: {
+      currentVersion: string;
+      previousVersion: string | null;
+      buildId: string;
+      buildHash: string;
+      updateDate: string;
+      installedAt: string;
+      summary: string;
+      status: 'Success' | 'Failed' | 'Rolled Back';
+      lastBackupPath: string | null;
+      protectedDatabasePath: string | null;
+    } | null;
+    history: Array<{
+      timestamp: string;
+      action: 'update' | 'rollback';
+      fromVersion: string;
+      toVersion: string;
+      buildId: string;
+      summary: string;
+      status: 'Success' | 'Failed' | 'Rolled Back';
+      backupPath: string | null;
+      details?: string;
+    }>;
+    excludedItems: string[];
+  }> {
+    const res = await authFetch('/api/system/offline-update/info');
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || 'Failed to load offline update metadata.');
+    }
+    return res.json();
+  },
+
+  /**
+   * Download Windows Desktop / Local Server Installer (.zip), Offline Update Package (.zip), or Shortcut (.bat)
+   */
+  async downloadWindowsInstaller(
+    type: 'full' | 'shortcut' | 'update' = 'full',
+    options?: { summary?: string; rebuild?: boolean }
+  ): Promise<{ filename: string }> {
+    const params = new URLSearchParams({ type });
+    if (type === 'update') {
+      if (options?.summary?.trim()) {
+        params.set('summary', options.summary.trim());
+      }
+      if (options?.rebuild) {
+        params.set('rebuild', '1');
+      }
+    }
+    const res = await authFetch(`/api/system/windows-installer/download?${params.toString()}`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to generate Windows installation file.');
     }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\r\n]+)"?/i);
+    const defaultFilename =
+      type === 'shortcut'
+        ? 'Install-Abrar-Medical-Store-Shortcut.bat'
+        : type === 'update'
+        ? 'Abrar-Medical-Store-Offline-Update.zip'
+        : 'Abrar-Medical-Store-Windows-Installer.zip';
+    const filename = match?.[1]?.trim() || defaultFilename;
+
     const blob = await res.blob();
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download =
-      type === 'shortcut'
-        ? 'Install-Abrar-Medical-Store-Shortcut.bat'
-        : 'Abrar-Medical-Store-Windows-Installer.zip';
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     window.URL.revokeObjectURL(url);
+    return { filename };
   },
 
   /**
@@ -1390,6 +1458,42 @@ export const api = {
       throw new Error(`Integrity check request failed with status: ${res.status}`);
     }
     return res.json();
+  },
+
+  /**
+   * Execute safe offline SQLite Database Boost & clear temporary runtime caches
+   */
+  async boostDatabase(): Promise<DatabaseBoostResult> {
+    const res = await authFetch('/api/system/boost-database', {
+      method: 'POST',
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      throw new Error(
+        data?.error || `Database optimization request failed with status: ${res.status}`
+      );
+    }
+
+    // Clear in-memory frontend read cache so views immediately benefit from fresh queries
+    invalidateApiReadCache();
+    IN_FLIGHT_READS.clear();
+
+    // Safely remove obsolete Service Worker runtime caches without touching active app cache,
+    // auth sessions, invoice drafts, or user settings
+    try {
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        const cacheNames = await window.caches.keys();
+        const runtimeCaches = cacheNames.filter((name) => name.startsWith('ams-runtime-')).sort();
+        if (runtimeCaches.length > 1) {
+          const obsoleteCaches = runtimeCaches.slice(0, runtimeCaches.length - 1);
+          await Promise.all(obsoleteCaches.map((name) => window.caches.delete(name)));
+        }
+      }
+    } catch {
+      // Ignore cache API errors in non-SW environments
+    }
+
+    return data as DatabaseBoostResult;
   },
 
   /**
@@ -5017,17 +5121,38 @@ export const api = {
   },
 
   /**
-   * More Options - Fetch Sales Invoice headings, footer notes & 4-scope visibility
+   * More Options - Fetch Sales Invoice headings, footer notes, visibility & independent A4/Thermal layout
    */
   async getSalesInvoiceMoreOptions(): Promise<{ success: boolean; data: any }> {
+    const CACHE_KEY = 'ams_sales_invoice_more_options_cache';
     try {
       const res = await authFetch('/api/system/sales-invoice-more-options');
       const data = await res.json();
-      if (res.ok && data.success) {
+      if (res.ok && data.success && data.data) {
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(CACHE_KEY, JSON.stringify(data.data));
+          }
+        } catch {
+          // Ignore storage quota errors
+        }
         return data;
       }
     } catch {
-      // Offline fallback from synchronized company_settings
+      // Offline fallback from local cache or synchronized company_settings
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const cached = window.localStorage.getItem(CACHE_KEY);
+        if (cached) {
+          return {
+            success: true,
+            data: JSON.parse(cached),
+          };
+        }
+      }
+    } catch {
+      // Ignore malformed cache
     }
     const allSettings = await offlineStorage.getAll<any>('company_settings');
     return {
@@ -5037,9 +5162,10 @@ export const api = {
   },
 
   /**
-   * More Options - Save Sales Invoice headings, footer notes & 4-scope visibility (Super Admin only)
+   * More Options - Save Sales Invoice headings, footer notes, visibility & layout (Super Admin only)
    */
   async updateSalesInvoiceMoreOptions(options: any): Promise<{ success: boolean; message: string; data: any }> {
+    const CACHE_KEY = 'ams_sales_invoice_more_options_cache';
     const res = await authFetch('/api/system/sales-invoice-more-options', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -5048,6 +5174,13 @@ export const api = {
     const data = await res.json();
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to save Sales Invoice More Options');
+    }
+    try {
+      if (typeof window !== 'undefined' && window.localStorage && data.data) {
+        window.localStorage.setItem(CACHE_KEY, JSON.stringify(data.data));
+      }
+    } catch {
+      // Ignore storage quota errors
     }
     return data;
   },
@@ -7697,6 +7830,7 @@ export const api = {
     savedFilePath: string | null;
     configuredFolder?: string;
     error?: string | null;
+    downloadedToBrowser?: boolean;
   }): Promise<{
     success: boolean;
     status: import('../types/system').OperatingModeStatus;
@@ -7977,6 +8111,15 @@ export const api = {
     const data = await parseJsonSafe(res);
     if (!res.ok || !data?.success) {
       throw new Error(data?.error || 'Failed to load trade offers.');
+    }
+    return data;
+  },
+
+  async getPartyDiscounts(): Promise<any> {
+    const res = await authFetch('/api/enhancements/party-discounts');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || 'Failed to load party discounts.');
     }
     return data;
   },

@@ -35,15 +35,18 @@ import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
 import { SimpleSyncStatusBar, RecordSyncBadge } from '../common/SimpleSyncStatusBar';
 import { ReportZoomWrapper } from '../common/PreviewZoomControls';
 import { ProductThumb } from '../common/ProductThumb';
+import { BarcodeLabelPrintModal } from '../common/BarcodeLabelPrintModal';
 
 interface ItemsMasterViewProps {
   initialOpenImport?: boolean;
   onOpenVariants?: (item: Item) => void;
+  onNavigateToBarcodeGenerator?: () => void;
 }
 
 export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
   initialOpenImport = false,
   onOpenVariants,
+  onNavigateToBarcodeGenerator,
 }) => {
   const [items, setItems] = useState<Item[]>([]);
   const [stats, setStats] = useState<ItemStats>({
@@ -80,6 +83,7 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
   const [deleteBlockedByHistory, setDeleteBlockedByHistory] = useState<boolean>(false);
+  const [barcodePrintItem, setBarcodePrintItem] = useState<Item | null>(null);
 
   // View Switcher: Item Registration vs Item Master Datasheet
   const [viewMode, setViewMode] = useState<'registration' | 'datasheet'>('registration');
@@ -364,6 +368,17 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
             <Upload className="w-3.5 h-3.5 text-emerald-600" />
             <span>Import Excel</span>
           </button>
+
+          {onNavigateToBarcodeGenerator && (
+            <button
+              onClick={onNavigateToBarcodeGenerator}
+              className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-900 hover:bg-indigo-100 transition-colors flex items-center gap-1.5 shadow-2xs cursor-pointer"
+              title="Open Item Barcode Generator & Batch Label Printing Workspace"
+            >
+              <BarcodeIcon className="w-3.5 h-3.5 text-indigo-700" />
+              <span>Barcode Generator</span>
+            </button>
+          )}
 
           <button
             onClick={handleOpenAdd}
@@ -1009,6 +1024,13 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
                             </button>
                           )}
                           <button
+                            onClick={() => setBarcodePrintItem(item)}
+                            className="p-1.5 rounded-md text-slate-400 hover:text-indigo-700 hover:bg-indigo-50 transition-colors cursor-pointer"
+                            title="Print Barcode Label / Sticker"
+                          >
+                            <BarcodeIcon className="w-3.5 h-3.5" />
+                          </button>
+                          <button
                             onClick={() => handleOpenEdit(item)}
                             className="p-1.5 rounded-md text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 transition-colors cursor-pointer"
                             title="Edit Item"
@@ -1143,6 +1165,20 @@ export const ItemsMasterView: React.FC<ItemsMasterViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {barcodePrintItem && (
+        <BarcodeLabelPrintModal
+          isOpen={Boolean(barcodePrintItem)}
+          onClose={() => setBarcodePrintItem(null)}
+          title={barcodePrintItem.item_name}
+          subtitle={barcodePrintItem.generic_name || undefined}
+          itemCode={barcodePrintItem.item_code}
+          barcode={barcodePrintItem.barcode || barcodePrintItem.item_code}
+          price={barcodePrintItem.retail_price}
+          packing={barcodePrintItem.packing}
+          stock={Number(barcodePrintItem.opening_stock || 0)}
+        />
       )}
     </div>
   );

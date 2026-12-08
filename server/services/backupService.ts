@@ -575,6 +575,21 @@ export function ensureDailyAutomaticBackup(): BackupRecord | null {
   return null;
 }
 
+export function resolveBackupFilePath(filePath: string, filename: string): string {
+  const candidate = String(filePath || '').trim();
+  if (candidate && fs.existsSync(candidate)) {
+    return candidate;
+  }
+  const safeName = path.basename(String(filename || candidate || '').trim());
+  if (safeName) {
+    const fallbackPath = path.join(getBackupDirectory(), safeName);
+    if (fs.existsSync(fallbackPath)) {
+      return fallbackPath;
+    }
+  }
+  return candidate;
+}
+
 /**
  * Lists all backups (syncing any physical .db files in the backup folder with backup_history).
  */
@@ -625,10 +640,14 @@ export function listBackups(): BackupRecord[] {
     .prepare('SELECT * FROM backup_history ORDER BY id DESC LIMIT 100')
     .all() as BackupRecord[];
 
-  return rows.map((r) => ({
-    ...r,
-    file_exists: fs.existsSync(r.file_path),
-  }));
+  return rows.map((r) => {
+    const resolved = resolveBackupFilePath(r.file_path, r.filename);
+    return {
+      ...r,
+      file_path: resolved,
+      file_exists: fs.existsSync(resolved),
+    };
+  });
 }
 
 /**
@@ -661,8 +680,8 @@ export function restoreDatabaseFromBackup(options: {
     if (!row) {
       throw new Error(`Backup record #${options.backupId} not found.`);
     }
-    targetFilePath = row.file_path;
     targetFilename = row.filename;
+    targetFilePath = resolveBackupFilePath(row.file_path, row.filename);
   } else if (options.filename) {
     const safeName = path.basename(options.filename);
     targetFilePath = path.join(backupDir, safeName);
