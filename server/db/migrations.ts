@@ -69,7 +69,17 @@ function createVerifiedPreMigrationBackup(db: Database.Database): string {
   let verifyDb: Database.Database | null = null;
   try {
     verifyDb = new Database(backupPath, { readonly: true, fileMustExist: true });
-    const integrity = String(verifyDb.pragma('integrity_check', { simple: true }) || '');
+    let integrity = String(verifyDb.pragma('integrity_check', { simple: true }) || '');
+    if (integrity.toLowerCase() !== 'ok') {
+      try {
+        verifyDb.close();
+        verifyDb = new Database(backupPath);
+        verifyDb.exec('REINDEX;');
+        integrity = String(verifyDb.pragma('integrity_check', { simple: true }) || '');
+      } catch {
+        // ignore reindex error and proceed to validation check
+      }
+    }
     if (integrity.toLowerCase() !== 'ok') {
       throw new Error(`Pre-migration backup failed integrity_check: ${integrity}`);
     }
@@ -5650,6 +5660,204 @@ export function runMigrations(): MigrationResult {
       );
     }
 
+    // =========================================================================
+    // MIGRATION 50: MEDICAL REPRESENTATIVE (MR) MANAGEMENT SYSTEM FOUNDATION
+    // =========================================================================
+    const migrationName50 = '050_medical_representative_management_system';
+    const applied50 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName50);
+
+    ensureOfferCols('item_companies', [
+      { name: 'principal_code', def: "TEXT DEFAULT ''" },
+      { name: 'remarks', def: "TEXT DEFAULT ''" },
+    ]);
+
+    // Backfill principal_code if blank
+    try {
+      db.exec(`
+        UPDATE item_companies
+        SET principal_code = 'PRN-' || substr('000' || id, -4)
+        WHERE principal_code IS NULL OR trim(principal_code) = '';
+      `);
+    } catch {}
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS mr_representatives (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mr_code TEXT UNIQUE NOT NULL,
+        mr_name TEXT NOT NULL,
+        mobile_number TEXT NOT NULL,
+        whatsapp_number TEXT,
+        principal_id INTEGER,
+        joining_date TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Active',
+        remarks TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        created_by TEXT,
+        updated_by TEXT,
+        record_uuid TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_principal_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        principal_id INTEGER NOT NULL,
+        group_code TEXT NOT NULL,
+        group_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Active',
+        remarks TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        record_uuid TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_item_group_mappings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL UNIQUE,
+        principal_id INTEGER NOT NULL,
+        group_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Active',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_assignments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mr_id INTEGER NOT NULL,
+        assignment_level TEXT NOT NULL,
+        principal_id INTEGER NOT NULL,
+        group_id INTEGER,
+        item_id INTEGER,
+        effective_from TEXT NOT NULL,
+        effective_to TEXT,
+        status TEXT NOT NULL DEFAULT 'Active',
+        remarks TEXT,
+        created_at TEXT NOT NULL,
+        created_by TEXT,
+        record_uuid TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        financial_year TEXT NOT NULL,
+        target_month TEXT NOT NULL,
+        mr_id INTEGER NOT NULL,
+        target_level TEXT NOT NULL,
+        principal_id INTEGER NOT NULL,
+        group_id INTEGER,
+        item_id INTEGER,
+        target_value REAL NOT NULL DEFAULT 0.0,
+        target_quantity REAL NOT NULL DEFAULT 0.0,
+        status TEXT NOT NULL DEFAULT 'Active',
+        remarks TEXT,
+        created_at TEXT NOT NULL,
+        created_by TEXT,
+        updated_at TEXT NOT NULL,
+        updated_by TEXT,
+        record_uuid TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_monthly_closings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        financial_year TEXT NOT NULL,
+        closing_month TEXT NOT NULL,
+        mr_id INTEGER,
+        principal_id INTEGER,
+        total_target_value REAL NOT NULL DEFAULT 0.0,
+        actual_sales_value REAL NOT NULL DEFAULT 0.0,
+        pending_value REAL NOT NULL DEFAULT 0.0,
+        total_target_quantity REAL NOT NULL DEFAULT 0.0,
+        actual_quantity REAL NOT NULL DEFAULT 0.0,
+        pending_quantity REAL NOT NULL DEFAULT 0.0,
+        achievement_percentage REAL NOT NULL DEFAULT 0.0,
+        closing_status TEXT NOT NULL DEFAULT 'draft',
+        closed_at TEXT,
+        closed_by TEXT,
+        approved_by TEXT,
+        reopened_at TEXT,
+        reopened_by TEXT,
+        reopen_reason TEXT,
+        remarks TEXT,
+        snapshot_json TEXT,
+        created_at TEXT NOT NULL,
+        record_uuid TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_notification_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mr_id INTEGER NOT NULL,
+        mobile_number TEXT NOT NULL,
+        report_type TEXT NOT NULL,
+        reporting_date TEXT NOT NULL,
+        reporting_month TEXT NOT NULL,
+        message_content TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        provider_message_id TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_notification_settings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        daily_send_time TEXT NOT NULL DEFAULT '21:00',
+        auto_send_enabled INTEGER NOT NULL DEFAULT 0,
+        whatsapp_provider TEXT NOT NULL DEFAULT 'whatsapp_web',
+        api_endpoint TEXT,
+        api_key TEXT,
+        sender_number TEXT,
+        custom_header TEXT DEFAULT 'ABRAR MEDICAL STORE\nDAILY MR PERFORMANCE REPORT',
+        custom_footer TEXT DEFAULT 'Generated by Abrar Medical Store Management System.',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mr_audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT,
+        user_name TEXT,
+        action TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT,
+        details_json TEXT,
+        ip_address TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_mr_reps_code ON mr_representatives(mr_code);
+      CREATE INDEX IF NOT EXISTS idx_mr_reps_status ON mr_representatives(status);
+      CREATE INDEX IF NOT EXISTS idx_mr_groups_prin ON mr_principal_groups(principal_id, status);
+      CREATE INDEX IF NOT EXISTS idx_mr_map_item ON mr_item_group_mappings(item_id);
+      CREATE INDEX IF NOT EXISTS idx_mr_map_grp ON mr_item_group_mappings(group_id);
+      CREATE INDEX IF NOT EXISTS idx_mr_assign_level ON mr_assignments(assignment_level, status);
+      CREATE INDEX IF NOT EXISTS idx_mr_assign_prin ON mr_assignments(principal_id);
+      CREATE INDEX IF NOT EXISTS idx_mr_assign_grp ON mr_assignments(group_id);
+      CREATE INDEX IF NOT EXISTS idx_mr_assign_item ON mr_assignments(item_id);
+      CREATE INDEX IF NOT EXISTS idx_mr_assign_mr ON mr_assignments(mr_id, status);
+      CREATE INDEX IF NOT EXISTS idx_mr_targets_month ON mr_targets(target_month, mr_id);
+      CREATE INDEX IF NOT EXISTS idx_mr_closings_month ON mr_monthly_closings(closing_month);
+      CREATE INDEX IF NOT EXISTS idx_mr_notif_queue ON mr_notification_queue(status, reporting_date);
+      CREATE INDEX IF NOT EXISTS idx_mr_audit ON mr_audit_logs(entity_type, created_at);
+    `);
+
+    // Ensure default notification settings row
+    const existingNotifSettings = db
+      .prepare('SELECT id FROM mr_notification_settings LIMIT 1')
+      .get();
+    if (!existingNotifSettings) {
+      db.prepare(`
+        INSERT INTO mr_notification_settings (daily_send_time, auto_send_enabled, whatsapp_provider, updated_at)
+        VALUES ('21:00', 0, 'whatsapp_web', datetime('now', 'localtime'))
+      `).run();
+    }
+
+    if (!applied50) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName50,
+        50
+      );
+    }
+
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
@@ -5663,7 +5871,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}, ${migrationName48}, ${migrationName49}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}, ${migrationName48}, ${migrationName49}, ${migrationName50}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

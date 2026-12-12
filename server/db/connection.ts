@@ -125,6 +125,23 @@ function openAndConfigureSqlite(dbPath: string, verifyIntegrity: boolean): Datab
     handle.pragma('mmap_size = 268435456');
 
     if (verifyIntegrity && !verifyOpenedDatabaseIntegrity(handle)) {
+      // In SQLite WAL mode, an unexpected shutdown or killed process can leave indexes
+      // slightly out-of-sync with table data without corrupting actual records.
+      // Attempt safe non-destructive REINDEX to rebuild indexes directly from table records.
+      try {
+        console.warn(
+          `[AMS DB] PRAGMA integrity_check failed on ${dbPath}. Attempting non-destructive index rebuild (REINDEX)...`
+        );
+        handle.exec('REINDEX;');
+        if (verifyOpenedDatabaseIntegrity(handle)) {
+          console.log(
+            `[AMS DB] Database integrity successfully healed and verified via REINDEX on ${dbPath}.`
+          );
+          return handle;
+        }
+      } catch (reindexErr) {
+        console.warn('[AMS DB] REINDEX recovery attempt failed:', reindexErr);
+      }
       throw new Error('database disk image is malformed (PRAGMA integrity_check failed)');
     }
     return handle;

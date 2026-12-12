@@ -22,6 +22,7 @@ import { payrollRouter } from './server/routes/payroll.ts';
 import { lookupRouter } from './server/routes/lookup.ts';
 import { crosstabAnalyticsRouter } from './server/routes/crosstabAnalytics.ts';
 import { committeesRouter } from './server/routes/committees.ts';
+import { medicalRepresentativesRouter } from './server/routes/medicalRepresentatives.ts';
 import { authenticateToken, enforceModulePermissions } from './server/middleware/authMiddleware.ts';
 import { runMigrations } from './server/db/migrations.ts';
 import {
@@ -486,6 +487,7 @@ self.addEventListener('fetch', (event) => {
   app.use('/api/lookup', authenticateToken, lookupRouter);
   app.use('/api/crosstab-analytics', authenticateToken, crosstabAnalyticsRouter);
   app.use('/api/committees', authenticateToken, enforceModulePermissions('accounting'), committeesRouter);
+  app.use('/api/mr', authenticateToken, medicalRepresentativesRouter);
 
   // Ensure unmatched /api/* routes always return JSON 404 instead of SPA HTML fallback
   app.use('/api', (_req, res) => {

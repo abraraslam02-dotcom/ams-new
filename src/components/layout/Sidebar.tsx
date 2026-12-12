@@ -217,7 +217,24 @@ export type NavTabId =
   | 'payroll-advances-loans'
   | 'payroll-slips'
   | 'payroll-reports'
-  | 'committee-management';
+  | 'committee-management'
+  // L. MEDICAL REPRESENTATIVE (MR) MANAGEMENT
+  | 'mr-workspace'
+  | 'mr-dashboard'
+  | 'mr-principals'
+  | 'mr-groups'
+  | 'mr-registration'
+  | 'mr-assignments'
+  | 'mr-targets'
+  | 'mr-daily-sales'
+  | 'mr-monthly-performance'
+  | 'mr-item-performance'
+  | 'mr-company-performance'
+  | 'mr-group-performance'
+  | 'mr-rankings'
+  | 'mr-monthly-closing'
+  | 'mr-whatsapp-reports'
+  | 'mr-settings';
 
 interface SidebarProps {
   activeTab: NavTabId;
@@ -280,6 +297,7 @@ const ICONS = {
   barcode: ['M3 5v14M7 5v14M11 5v14M15 5v14M17 5v14M21 5v14'],
   // interface icons
   star: ['M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z'],
+  award: ['M12 15l-2 5l2-1l2 1l-2-5m0 0a6 6 0 1 0 -6 -6a6 6 0 0 0 6 6z'],
   chevron: ['M9 5l7 7-7 7'],
   chevronsLeft: ['M11 19l-7-7 7-7m8 14l-7-7 7-7'],
   chevronsRight: ['M13 5l7 7-7 7M5 5l7 7-7 7'],
@@ -331,6 +349,7 @@ const ACCENTS: Record<string, Accent> = {
   'group-inventory-warehouse': { tile: 'bg-orange-500/10 text-orange-300', tileActive: 'bg-orange-500/25 text-orange-200 ring-1 ring-orange-400/40', text: 'text-orange-300', bar: 'bg-orange-400' },
   'group-closing-management': { tile: 'bg-rose-500/10 text-rose-300', tileActive: 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40', text: 'text-rose-300', bar: 'bg-rose-400' },
   'group-reports-analytics': { tile: 'bg-pink-500/10 text-pink-300', tileActive: 'bg-pink-500/25 text-pink-200 ring-1 ring-pink-400/40', text: 'text-pink-300', bar: 'bg-pink-400' },
+  'group-mr-management': { tile: 'bg-cyan-500/10 text-cyan-300', tileActive: 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40', text: 'text-cyan-300', bar: 'bg-cyan-400' },
   'group-system-settings': { tile: 'bg-slate-500/15 text-slate-300', tileActive: 'bg-slate-400/25 text-slate-100 ring-1 ring-slate-400/40', text: 'text-slate-200', bar: 'bg-slate-300' },
 };
 
@@ -466,6 +485,21 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'closing-stock': 'warehouse',
   'closing-history': 'clock',
   'closing-reopen': 'lock',
+  'mr-dashboard': 'chart',
+  'mr-principals': 'warehouse',
+  'mr-groups': 'layers',
+  'mr-registration': 'users',
+  'mr-assignments': 'shield',
+  'mr-targets': 'trendUp',
+  'mr-daily-sales': 'doc',
+  'mr-monthly-performance': 'chart',
+  'mr-item-performance': 'box',
+  'mr-company-performance': 'warehouse',
+  'mr-group-performance': 'layers',
+  'mr-rankings': 'award',
+  'mr-monthly-closing': 'lock',
+  'mr-whatsapp-reports': 'doc',
+  'mr-settings': 'settings',
 };
 
 interface MenuLeaf {
@@ -719,6 +753,30 @@ const MENU: MenuNode[] = [
       { id: 'payroll-advances-loans', label: 'Employee Advances & Loans' },
       { id: 'payroll-slips', label: 'Salary Slips (Print/PDF)' },
       { id: 'payroll-reports', label: 'Payroll & HR Reports (25)', badge: '25' },
+    ],
+  },
+  {
+    id: 'group-mr-management',
+    code: 'M',
+    label: 'Medical Representative Management',
+    canSee: (_p, _isAdmin) => true,
+    icon: 'award',
+    children: [
+      { id: 'mr-dashboard', label: '1. MR Dashboard', badge: 'KPI' },
+      { id: 'mr-principals', label: '2. Principal / Company' },
+      { id: 'mr-groups', label: '3. Group Management' },
+      { id: 'mr-registration', label: '4. MR Registration', badge: 'MR' },
+      { id: 'mr-assignments', label: '5. MR Assignment' },
+      { id: 'mr-targets', label: '6. Monthly Target Management', badge: 'Target' },
+      { id: 'mr-daily-sales', label: '7. Daily Sales Achievement' },
+      { id: 'mr-monthly-performance', label: '8. Monthly Performance' },
+      { id: 'mr-item-performance', label: '9. Item-wise Performance' },
+      { id: 'mr-company-performance', label: '10. Company-wise Performance' },
+      { id: 'mr-group-performance', label: '11. Group-wise Performance' },
+      { id: 'mr-rankings', label: '12. MR Rankings', badge: 'Rank' },
+      { id: 'mr-monthly-closing', label: '13. Monthly Closing', badge: 'Lock' },
+      { id: 'mr-whatsapp-reports', label: '14. WhatsApp Reports', badge: 'WA' },
+      { id: 'mr-settings', label: '15. MR Settings' },
     ],
   },
   {

@@ -411,6 +411,19 @@ export function formatPKR(amount: number | null | undefined, showSymbol: boolean
 }
 
 /**
+ * Formats a plain number with thousand separators and optional decimal places.
+ */
+export function formatNum(val: number | string | null | undefined, decimals: number = 0): string {
+  if (val === null || val === undefined || val === '') return '0';
+  const num = typeof val === 'string' ? parseFloat(val) : val;
+  if (isNaN(num)) return '0';
+  return new Intl.NumberFormat('en-PK', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(num);
+}
+
+/**
  * Formats a Date, SQLite UTC string, or ISO string into Pakistan Standard Time (Asia/Karachi) hh:mm:ss AM/PM.
  */
 export function formatPKTTime(dateInput: string | Date | number | null | undefined): string {

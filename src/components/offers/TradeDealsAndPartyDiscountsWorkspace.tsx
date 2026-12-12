@@ -1381,7 +1381,9 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                 <>
                   <div>
                     <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                      Purchase / Minimum Quantity *
+                      {offerForm.offer_type === 'bonus_quantity'
+                        ? 'Purchase Quantity (Y) *'
+                        : 'Purchase / Minimum Quantity *'}
                     </label>
                     <input
                       type="number"
@@ -1391,14 +1393,14 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       onChange={(e) =>
                         setOfferForm((p) => ({ ...p, min_quantity: e.target.value }))
                       }
-                      placeholder="Enter Min Qty"
+                      placeholder={offerForm.offer_type === 'bonus_quantity' ? 'e.g. 10 (Buy 10)' : 'Enter Min Qty'}
                       className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
                     />
                   </div>
 
                   <div>
                     <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                      Maximum Quantity (Optional)
+                      Maximum Quantity (Optional Ceiling)
                     </label>
                     <input
                       type="number"
@@ -1408,7 +1410,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       onChange={(e) =>
                         setOfferForm((p) => ({ ...p, max_quantity: e.target.value }))
                       }
-                      placeholder="No upper limit"
+                      placeholder="Leave blank for no upper limit"
                       className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
                     />
                   </div>
@@ -1419,7 +1421,9 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                     <>
                       <div>
                         <label className="block text-[11px] font-bold uppercase text-slate-600 mb-1">
-                          Bonus Quantity *
+                          {offerForm.offer_type === 'bonus_quantity'
+                            ? 'Free Bonus Quantity (X) *'
+                            : 'Bonus Quantity *'}
                         </label>
                         <input
                           type="number"
@@ -1429,7 +1433,7 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                           onChange={(e) =>
                             setOfferForm((p) => ({ ...p, bonus_quantity: e.target.value }))
                           }
-                          placeholder="Enter Bonus Qty"
+                          placeholder={offerForm.offer_type === 'bonus_quantity' ? 'e.g. 1 (Get 1 Free)' : 'Enter Bonus Qty'}
                           className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-amber-700"
                         />
                       </div>
@@ -1527,14 +1531,32 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                   )}
                 </>
               ) : (
-                <div className="sm:col-span-2 bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                <div className="sm:col-span-2 bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <span className="text-[11px] font-bold uppercase text-slate-700">
-                        Multi-Slab Rules (Highest Qualifying Slab Applies Automatically)
+                      <span className="text-[11px] font-bold uppercase text-slate-800 flex items-center gap-1.5">
+                        <span>Multi-Slab Quantity Rules (Purchase Y Get X Free &bull; Min to Max)</span>
                       </span>
+                      <p className="text-[10px] text-slate-500 mt-0.5">
+                        Define quantity tiers. Intermediate tiers require Min &amp; Max Qty. Leave Max Qty blank on highest tier.
+                      </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSlabs([
+                            { min_qty: '10', max_qty: '19', bonus_qty: '1', discount_percent: '', fixed_discount: '', bonus_item_id: 0 },
+                            { min_qty: '20', max_qty: '49', bonus_qty: '3', discount_percent: '2', fixed_discount: '', bonus_item_id: 0 },
+                            { min_qty: '50', max_qty: '99', bonus_qty: '10', discount_percent: '5', fixed_discount: '', bonus_item_id: 0 },
+                            { min_qty: '100', max_qty: '', bonus_qty: '25', discount_percent: '10', fixed_discount: '', bonus_item_id: 0 },
+                          ]);
+                        }}
+                        className="px-2 py-1 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 text-[10.5px] font-bold cursor-pointer transition-colors"
+                        title="Load standard 10+1, 20+3, 50+10, 100+25 multi-slab template"
+                      >
+                        ⚡ Template (10+1, 20+3, 50+10)
+                      </button>
                       <select
                         aria-label="Slab Fixed Discount Mode"
                         value={offerForm.fixed_discount_mode}
@@ -1552,22 +1574,31 @@ export const TradeDealsAndPartyDiscountsWorkspace: React.FC<{
                       <button
                         type="button"
                         onClick={() => setSlabs((prev) => [...prev, createBlankSlabRow()])}
-                        className="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer"
+                        className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer transition-colors shadow-2xs"
                       >
-                        + Add Slab
+                        + Add Slab Row
                       </button>
                     </div>
                   </div>
+
+                  {/* Informational tip strip */}
+                  <div className="bg-amber-50/90 border border-amber-200 rounded-lg p-2 text-[10.5px] text-amber-950 flex items-start gap-1.5">
+                    <span className="font-bold shrink-0">💡 Min to Max Guide:</span>
+                    <span>
+                      For <strong>Purchase Y Get X Free</strong>: enter <strong>Min Qty = Y</strong> and <strong>Bonus Qty = X</strong>. Ensure each slab&apos;s Max Qty is less than the next slab&apos;s Min Qty (e.g. 10–19, 20–49, 50+). Sales Invoices automatically detect and apply only the highest qualifying slab.
+                    </span>
+                  </div>
+
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-[11px]">
                       <thead>
                         <tr className="border-b border-slate-300 text-[10px] font-bold uppercase text-slate-600">
-                          <th className="py-1 pr-1">Min Qty *</th>
-                          <th className="py-1 pr-1">Max Qty</th>
-                          <th className="py-1 pr-1">Bonus Qty</th>
+                          <th className="py-1 pr-1">Purchase Min (Y) *</th>
+                          <th className="py-1 pr-1">Max Qty (To)</th>
+                          <th className="py-1 pr-1">Free Bonus (X)</th>
                           <th className="py-1 pr-1">Discount %</th>
                           <th className="py-1 pr-1">Discount Rs.</th>
-                          <th className="py-1 pr-1">Free Item</th>
+                          <th className="py-1 pr-1">Free Item / Gift</th>
                           <th className="py-1 text-center">Del</th>
                         </tr>
                       </thead>

@@ -8701,5 +8701,370 @@ export const api = {
     }
     return data;
   },
+
+  // =========================================================================
+  // MEDICAL REPRESENTATIVE (MR) MANAGEMENT SYSTEM APIS
+  // =========================================================================
+  async getMRDashboard(params?: { month?: string; date?: string; mrId?: number; principalId?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.date) sp.append('date', params.date);
+    if (params?.mrId) sp.append('mrId', String(params.mrId));
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/dashboard${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load MR dashboard');
+    return data;
+  },
+
+  async getMRList(params?: { search?: string; status?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.search) sp.append('search', params.search);
+    if (params?.status) sp.append('status', params.status);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/representatives${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load representatives');
+    return data;
+  },
+
+  async createMR(payload: any): Promise<any> {
+    const res = await authFetch('/api/mr/representatives', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create representative');
+    return data;
+  },
+
+  async updateMR(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/mr/representatives/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update representative');
+    return data;
+  },
+
+  async getMRPrincipals(params?: { search?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.search) sp.append('search', params.search);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/principals${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load principals');
+    return data;
+  },
+
+  async updateMRPrincipal(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/mr/principals/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update principal');
+    return data;
+  },
+
+  async getMRGroups(params?: { principalId?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/groups${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load groups');
+    return data;
+  },
+
+  async createMRGroup(payload: any): Promise<any> {
+    const res = await authFetch('/api/mr/groups', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create group');
+    return data;
+  },
+
+  async updateMRGroup(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/mr/groups/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update group');
+    return data;
+  },
+
+  async getMRItemMappings(params?: { principalId?: number; groupId?: number; search?: string; limit?: number; offset?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    if (params?.groupId) sp.append('groupId', String(params.groupId));
+    if (params?.search) sp.append('search', params.search);
+    if (params?.limit) sp.append('limit', String(params.limit));
+    if (params?.offset) sp.append('offset', String(params.offset));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/item-mappings${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load item mappings');
+    return data;
+  },
+
+  async saveMRItemMappings(payload: { item_ids: number[]; principal_id: number; group_id: number }): Promise<any> {
+    const res = await authFetch('/api/mr/item-mappings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save item mappings');
+    return data;
+  },
+
+  async getMRAssignments(params?: { mrId?: number; principalId?: number; level?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.mrId) sp.append('mrId', String(params.mrId));
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    if (params?.level) sp.append('level', params.level);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/assignments${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load assignments');
+    return data;
+  },
+
+  async createMRAssignment(payload: any): Promise<any> {
+    const res = await authFetch('/api/mr/assignments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create assignment');
+    return data;
+  },
+
+  async deactivateMRAssignment(id: number): Promise<any> {
+    const res = await authFetch(`/api/mr/assignments/${id}`, { method: 'DELETE' });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to deactivate assignment');
+    return data;
+  },
+
+  async getMRTargets(params?: { month?: string; mrId?: number; level?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.mrId) sp.append('mrId', String(params.mrId));
+    if (params?.level) sp.append('level', params.level);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/targets${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load targets');
+    return data;
+  },
+
+  async saveMRTarget(payload: any): Promise<any> {
+    const res = await authFetch('/api/mr/targets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save target');
+    return data;
+  },
+
+  async copyMRTargets(payload: { sourceMonth: string; targetMonth: string; percentIncrease?: number }): Promise<any> {
+    const res = await authFetch('/api/mr/targets/copy-previous', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to copy targets');
+    return data;
+  },
+
+  async getMRDailyReport(params?: { date?: string; mrId?: number; principalId?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.date) sp.append('date', params.date);
+    if (params?.mrId) sp.append('mrId', String(params.mrId));
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/reports/daily${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load daily report');
+    return data;
+  },
+
+  async getMRMonthlyReport(params?: { month?: string; mrId?: number; principalId?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.mrId) sp.append('mrId', String(params.mrId));
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/reports/monthly${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load monthly report');
+    return data;
+  },
+
+  async getMRItemWiseReport(params?: { month?: string; mrId?: number; principalId?: number; search?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.mrId) sp.append('mrId', String(params.mrId));
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    if (params?.search) sp.append('search', params.search);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/reports/item-wise${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load item-wise report');
+    return data;
+  },
+
+  async getMRItemDrilldown(itemId: number, month?: string): Promise<any> {
+    const sp = new URLSearchParams();
+    if (month) sp.append('month', month);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/reports/item-wise/${itemId}/drilldown${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load item drilldown');
+    return data;
+  },
+
+  async getMRGroupWiseReport(params?: { month?: string; mrId?: number; principalId?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.mrId) sp.append('mrId', String(params.mrId));
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/reports/group-wise${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load group-wise report');
+    return data;
+  },
+
+  async getMRPrincipalWiseReport(params?: { month?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/reports/principal-wise${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load principal-wise report');
+    return data;
+  },
+
+  async getMRRankingsReport(params?: { month?: string; sortBy?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.sortBy) sp.append('sortBy', params.sortBy);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/reports/rankings${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load MR rankings');
+    return data;
+  },
+
+  async getMRClosings(): Promise<any> {
+    const res = await authFetch('/api/mr/closings');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load closings');
+    return data;
+  },
+
+  async calculateMRClosing(month: string): Promise<any> {
+    const res = await authFetch('/api/mr/closings/calculate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ month }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to calculate closing');
+    return data;
+  },
+
+  async lockMRClosing(payload: { month: string; remarks?: string }): Promise<any> {
+    const res = await authFetch('/api/mr/closings/lock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to lock closing');
+    return data;
+  },
+
+  async reopenMRClosing(payload: { month: string; reason: string }): Promise<any> {
+    const res = await authFetch('/api/mr/closings/reopen', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to reopen closing');
+    return data;
+  },
+
+  async getMRWhatsAppQueue(): Promise<any> {
+    const res = await authFetch('/api/mr/whatsapp/queue');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load WhatsApp queue');
+    return data;
+  },
+
+  async generateDailyWhatsAppReports(date?: string): Promise<any> {
+    const res = await authFetch('/api/mr/whatsapp/generate-daily', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to generate WhatsApp reports');
+    return data;
+  },
+
+  async sendMRWhatsAppQueueItem(id: number): Promise<any> {
+    const res = await authFetch(`/api/mr/whatsapp/queue/${id}/send`, { method: 'POST' });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to mark report as sent');
+    return data;
+  },
+
+  async getMRWhatsAppSettings(): Promise<any> {
+    const res = await authFetch('/api/mr/whatsapp/settings');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load WhatsApp settings');
+    return data;
+  },
+
+  async updateMRWhatsAppSettings(payload: any): Promise<any> {
+    const res = await authFetch('/api/mr/whatsapp/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update WhatsApp settings');
+    return data;
+  },
+
+  async getMRAuditLogs(limit?: number): Promise<any> {
+    const sp = new URLSearchParams();
+    if (limit) sp.append('limit', String(limit));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/audit-logs${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load MR audit logs');
+    return data;
+  },
 };
+
 

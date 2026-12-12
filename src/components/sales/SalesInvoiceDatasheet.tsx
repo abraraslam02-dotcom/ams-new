@@ -629,6 +629,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const posSearchInputRef = useRef<HTMLInputElement | null>(null);
   const salesSearchListRef = useRef<HTMLDivElement | null>(null);
+  const salesAccessGridScrollRef = useRef<HTMLDivElement | null>(null);
   const salesSearchPointerRef = useRef<{ x: number; y: number } | null>(null);
   const searchHighlightIdxRef = useRef<number>(0);
   const searchResultsRef = useRef<FastSearchItem[]>([]);
@@ -2503,7 +2504,16 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           if (qtyEl) {
             qtyEl.focus();
             qtyEl.select?.();
-            qtyEl.closest('tr')?.scrollIntoView({ block: 'nearest' });
+            const tr = qtyEl.closest('tr');
+            tr?.scrollIntoView({ block: 'nearest' });
+            if (salesAccessGridScrollRef.current && tr) {
+              const container = salesAccessGridScrollRef.current;
+              const trRect = tr.getBoundingClientRect();
+              const containerRect = container.getBoundingClientRect();
+              if (trRect.bottom > containerRect.bottom || trRect.top < containerRect.top) {
+                container.scrollTop = tr.offsetTop - container.clientHeight / 2 + tr.clientHeight / 2;
+              }
+            }
           }
         }, 35);
       });
@@ -5485,7 +5495,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       if (el) {
         el.focus();
         el.select?.();
-        el.closest('tr')?.scrollIntoView({ block: 'nearest' });
+        const tr = el.closest('tr');
+        tr?.scrollIntoView({ block: 'nearest' });
+        if (salesAccessGridScrollRef.current && tr) {
+          const container = salesAccessGridScrollRef.current;
+          container.scrollTop = tr.offsetTop - container.clientHeight / 2 + tr.clientHeight / 2;
+        }
       }
     }, 25);
   };
@@ -9085,7 +9100,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             className="ams-pos-item-grid-card flex flex-col flex-1 min-h-[356px] bg-white overflow-hidden select-none border-b border-slate-400"
           >
             {/* Vertical & horizontal scrolling inside the item grid, sticky column headers */}
-            <div className="ams-pos-item-grid-scroll flex-1 min-h-[322px] overflow-y-auto overflow-x-auto relative">
+            <div
+              ref={salesAccessGridScrollRef}
+              className="ams-pos-item-grid-scroll flex-1 min-h-[322px] overflow-y-auto overflow-x-auto relative"
+            >
               <table
                 style={{ width: `${accessTotalWidth}px` }}
                 className="ams-compact-10-grid table-fixed border-collapse text-[11px] font-sans leading-none"

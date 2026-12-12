@@ -35,6 +35,7 @@ import { NavTabId } from '../layout/Sidebar';
 import { api } from '../../services/api';
 
 const DashboardCharts = React.lazy(() => import('./DashboardCharts'));
+import Colorful3DDigitalClock from '../dashboard/Colorful3DDigitalClock';
 
 interface DashboardViewProps {
   onSelectTab: (tab: NavTabId) => void;
@@ -680,6 +681,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* 3D COLORFUL DIGITAL CLOCK */}
+        <Colorful3DDigitalClock reducedMotion={reducedMotion} />
 
         {/* QUICK OPERATIONAL SHORTCUTS */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">

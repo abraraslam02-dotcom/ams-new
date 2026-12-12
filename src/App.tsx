@@ -54,6 +54,10 @@ import {
   PayrollHRWorkspace,
   PayrollTabId,
 } from './components/payroll/PayrollHRWorkspace';
+import {
+  MedicalRepresentativeWorkspace,
+  MRTabId,
+} from './components/mr/MedicalRepresentativeWorkspace';
 import { api } from './services/api';
 import { offlineSyncManager } from './services/offlineSyncManager';
 import { getInitialLandingTab, hydrateQuickAccessConfig } from './services/quickAccessStorage';
@@ -323,6 +327,15 @@ function AppContent() {
           hasPermission('payroll_advances_loans') ||
           hasPermission('payroll_reports') ||
           hasPermission('accounts')
+        );
+      }
+      if (tab.startsWith('mr-')) {
+        return (
+          isSuperAdmin ||
+          hasPermission('reports') ||
+          hasPermission('sales') ||
+          hasPermission('settings') ||
+          true
         );
       }
       return true;
@@ -976,6 +989,84 @@ function AppContent() {
         return {
           title: 'Payroll & HR Reports — Complete Suite of 25 Employee, Attendance & Salary Reports',
           crumbs: ['Payroll & HR', '25 Reports'],
+        };
+
+      // L. MEDICAL REPRESENTATIVE (MR) MANAGEMENT
+      case 'mr-workspace':
+      case 'mr-dashboard':
+        return {
+          title: 'MR Dashboard — Executive Sales KPIs, Daily Cadence & Top Principals',
+          crumbs: ['MR Management', 'Dashboard'],
+        };
+      case 'mr-principals':
+        return {
+          title: 'Principal / Company Management — Pharmaceutical Principals, Groups & Catalog Items',
+          crumbs: ['MR Management', 'Principal / Company'],
+        };
+      case 'mr-groups':
+        return {
+          title: 'Group Management — Product Groups Under Principals & Item Catalog Mappings',
+          crumbs: ['MR Management', 'Group Management'],
+        };
+      case 'mr-registration':
+        return {
+          title: 'Medical Representative Registration — MR Profiles, Auto Codes & WhatsApp Contacts',
+          crumbs: ['MR Management', 'MR Registration'],
+        };
+      case 'mr-assignments':
+        return {
+          title: 'MR Assignment Engine — 3-Tier Precedence (Item > Group > Principal)',
+          crumbs: ['MR Management', 'MR Assignment'],
+        };
+      case 'mr-targets':
+        return {
+          title: 'Monthly Target Management — Company, Group & Item Value / Quantity Targets',
+          crumbs: ['MR Management', 'Monthly Targets'],
+        };
+      case 'mr-daily-sales':
+        return {
+          title: 'Daily Sales Achievement — Auto-Extracted from Posted Sales Invoices',
+          crumbs: ['MR Management', 'Daily Sales'],
+        };
+      case 'mr-monthly-performance':
+        return {
+          title: 'Monthly Performance — Actual vs Target Achievement, Pending & Required Daily Run-Rate',
+          crumbs: ['MR Management', 'Monthly Performance'],
+        };
+      case 'mr-item-performance':
+        return {
+          title: 'Item-wise Performance — SKU Level Sales, Bonus Quantities & Invoice Drilldown',
+          crumbs: ['MR Management', 'Item-wise Performance'],
+        };
+      case 'mr-company-performance':
+        return {
+          title: 'Company-wise Performance — Principal Sales Breakdown, Target Progress & Achievement',
+          crumbs: ['MR Management', 'Company-wise Performance'],
+        };
+      case 'mr-group-performance':
+        return {
+          title: 'Group-wise Performance — Product Group Sales & Category Target Attainment',
+          crumbs: ['MR Management', 'Group-wise Performance'],
+        };
+      case 'mr-rankings':
+        return {
+          title: 'MR Rankings & Leaderboard — Top Achievers, Podiums & Performance Benchmarks',
+          crumbs: ['MR Management', 'MR Rankings'],
+        };
+      case 'mr-monthly-closing':
+        return {
+          title: 'Monthly Closing & Lock — 9-Step Reconciliation, Immutable Snapshot & Super Admin Unlock',
+          crumbs: ['MR Management', 'Monthly Closing'],
+        };
+      case 'mr-whatsapp-reports':
+        return {
+          title: 'WhatsApp Reporting — Automated Performance Dispatch & Direct Link Integration',
+          crumbs: ['MR Management', 'WhatsApp Reports'],
+        };
+      case 'mr-settings':
+        return {
+          title: 'MR Settings & Audit Trail — Notification Preferences & System Modification Logs',
+          crumbs: ['MR Management', 'MR Settings'],
         };
 
       default:
@@ -1719,6 +1810,14 @@ function AppContent() {
               {activeTab.startsWith('payroll-') && (
                 <PayrollHRWorkspace
                   initialTab={activeTab as PayrollTabId}
+                  onNavigateTab={handleSelectTab}
+                />
+              )}
+
+              {/* MEDICAL REPRESENTATIVE (MR) MANAGEMENT SYSTEM */}
+              {activeTab.startsWith('mr-') && (
+                <MedicalRepresentativeWorkspace
+                  initialTab={activeTab as MRTabId}
                   onNavigateTab={handleSelectTab}
                 />
               )}
