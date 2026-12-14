@@ -60,6 +60,12 @@ export interface InvoiceFieldVisibility {
   showSignature: boolean;
   showFooter: boolean;
   showAccountingVerification: boolean;
+  showSupplyNumber: boolean;
+  showSupplyDate: boolean;
+  showSupplyTown: boolean;
+  showSupplyVan: boolean;
+  showSupplyDeliveryPerson: boolean;
+  showSupplySequence: boolean;
 }
 
 export const DEFAULT_FIELD_VISIBILITY: InvoiceFieldVisibility = {
@@ -79,6 +85,12 @@ export const DEFAULT_FIELD_VISIBILITY: InvoiceFieldVisibility = {
   showSignature: true,
   showFooter: true,
   showAccountingVerification: false,
+  showSupplyNumber: true,
+  showSupplyDate: true,
+  showSupplyTown: true,
+  showSupplyVan: true,
+  showSupplyDeliveryPerson: true,
+  showSupplySequence: true,
 };
 
 export interface CompanySettings {
@@ -389,6 +401,13 @@ export interface SalesInvoiceVisibilityFields {
   thank_you_message: boolean;
   signature_line: boolean;
   print_timestamp: boolean;
+  // Supply & Distribution Invoice Grouping Fields
+  show_supply_number: boolean;
+  show_supply_date: boolean;
+  show_supply_town: boolean;
+  show_supply_van: boolean;
+  show_supply_delivery_person: boolean;
+  show_supply_sequence: boolean;
 }
 
 export type SalesInvoiceTextAlign = 'left' | 'center' | 'right';
@@ -499,6 +518,12 @@ export const DEFAULT_A4_VISIBILITY_FIELDS: SalesInvoiceVisibilityFields = {
   thank_you_message: true,
   signature_line: true,
   print_timestamp: false,
+  show_supply_number: true,
+  show_supply_date: true,
+  show_supply_town: true,
+  show_supply_van: true,
+  show_supply_delivery_person: true,
+  show_supply_sequence: true,
 };
 
 export const DEFAULT_THERMAL_VISIBILITY_FIELDS: SalesInvoiceVisibilityFields = {
@@ -550,6 +575,12 @@ export const DEFAULT_THERMAL_VISIBILITY_FIELDS: SalesInvoiceVisibilityFields = {
   thank_you_message: true,
   signature_line: true,
   print_timestamp: false,
+  show_supply_number: true,
+  show_supply_date: true,
+  show_supply_town: true,
+  show_supply_van: true,
+  show_supply_delivery_person: true,
+  show_supply_sequence: true,
 };
 
 export const DEFAULT_A4_LAYOUT_CONFIG: SalesInvoiceLayoutConfig = {

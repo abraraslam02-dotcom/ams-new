@@ -193,6 +193,7 @@ export function runMigrations(): MigrationResult {
     '046_high_performance_ledger_indexes',
     '047_renumber_med_10001_to_2493',
     '048_ensure_system_control_accounts',
+    '053_financial_position_growth_system',
   ];
 
   // CRITICAL DB PROTECTION: Before executing any pending migration on an existing database,
@@ -5264,6 +5265,9 @@ export function runMigrations(): MigrationResult {
       { table: 'supply_returns', natKeyExpr: "NULLIF(TRIM(OLD.return_number), '')" },
       { table: 'supply_return_items' },
       { table: 'supply_recoveries', natKeyExpr: "NULLIF(TRIM(OLD.recovery_number), '')" },
+      { table: 'supply_master', natKeyExpr: "NULLIF(TRIM(OLD.supply_no), '')" },
+      { table: 'supply_invoice_links' },
+      { table: 'supply_audit_log' },
       { table: 'salesman_settlements', natKeyExpr: "NULLIF(TRIM(OLD.settlement_number), '')" },
       { table: 'salesman_settlement_expenses' },
       { table: 'salesman_commission_payments' },
@@ -5858,6 +5862,661 @@ export function runMigrations(): MigrationResult {
       );
     }
 
+    // ---------------------------------------------------------
+    // MIGRATION 51: AI Image-to-Purchase Import & Item Alias System
+    // ---------------------------------------------------------
+    const migrationName51 = '051_ai_purchase_import_module';
+    const applied51 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName51);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS purchase_import_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_uuid TEXT NOT NULL UNIQUE,
+        supplier_account_id INTEGER,
+        supplier_invoice_number TEXT,
+        supplier_invoice_date TEXT,
+        source_type TEXT NOT NULL DEFAULT 'image',
+        extraction_engine TEXT NOT NULL DEFAULT 'offline_tesseract',
+        file_names_json TEXT NOT NULL DEFAULT '[]',
+        page_count INTEGER NOT NULL DEFAULT 1,
+        raw_ocr_text TEXT,
+        duplicate_warning TEXT,
+        matched_count INTEGER NOT NULL DEFAULT 0,
+        review_count INTEGER NOT NULL DEFAULT 0,
+        unmatched_count INTEGER NOT NULL DEFAULT 0,
+        imported_purchase_id INTEGER,
+        status TEXT NOT NULL DEFAULT 'extracted',
+        created_by TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (supplier_account_id) REFERENCES accounts(id) ON DELETE SET NULL,
+        FOREIGN KEY (imported_purchase_id) REFERENCES purchases(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS purchase_import_rows (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL,
+        line_no INTEGER NOT NULL DEFAULT 1,
+        page_number INTEGER NOT NULL DEFAULT 1,
+        supplier_item_name TEXT NOT NULL,
+        normalized_supplier_name TEXT NOT NULL,
+        raw_line_text TEXT,
+        extracted_qty REAL NOT NULL DEFAULT 0.0,
+        extracted_bonus REAL NOT NULL DEFAULT 0.0,
+        extracted_discount_value REAL NOT NULL DEFAULT 0.0,
+        extracted_discount_type TEXT NOT NULL DEFAULT 'percent',
+        extracted_rate REAL,
+        matched_item_id INTEGER,
+        matched_item_name TEXT,
+        confidence REAL NOT NULL DEFAULT 0.0,
+        match_tier TEXT NOT NULL DEFAULT 'unmatched',
+        match_reason TEXT,
+        review_status TEXT NOT NULL DEFAULT 'review',
+        is_duplicate_row INTEGER NOT NULL DEFAULT 0,
+        duplicate_reason TEXT,
+        save_alias_approved INTEGER NOT NULL DEFAULT 0,
+        alias_scope TEXT NOT NULL DEFAULT 'global',
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (session_id) REFERENCES purchase_import_sessions(id) ON DELETE CASCADE,
+        FOREIGN KEY (matched_item_id) REFERENCES items(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS item_aliases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL,
+        supplier_id INTEGER,
+        supplier_item_name TEXT NOT NULL,
+        normalized_item_name TEXT NOT NULL,
+        created_date TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        created_by TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        usage_count INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE,
+        FOREIGN KEY (supplier_id) REFERENCES accounts(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS supplier_item_mappings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        supplier_id INTEGER NOT NULL,
+        item_id INTEGER NOT NULL,
+        supplier_item_code TEXT,
+        supplier_item_name TEXT NOT NULL,
+        normalized_name TEXT NOT NULL,
+        last_rate REAL,
+        last_discount_percent REAL,
+        last_used_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        active INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (supplier_id) REFERENCES accounts(id) ON DELETE CASCADE,
+        FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS item_matching_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER,
+        supplier_id INTEGER,
+        supplier_item_name TEXT NOT NULL,
+        normalized_name TEXT NOT NULL,
+        suggested_item_id INTEGER,
+        chosen_item_id INTEGER,
+        confidence REAL NOT NULL DEFAULT 0.0,
+        match_tier TEXT NOT NULL,
+        was_overridden INTEGER NOT NULL DEFAULT 0,
+        alias_saved INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (session_id) REFERENCES purchase_import_sessions(id) ON DELETE SET NULL,
+        FOREIGN KEY (supplier_id) REFERENCES accounts(id) ON DELETE SET NULL,
+        FOREIGN KEY (suggested_item_id) REFERENCES items(id) ON DELETE SET NULL,
+        FOREIGN KEY (chosen_item_id) REFERENCES items(id) ON DELETE SET NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pis_supplier_inv ON purchase_import_sessions(supplier_account_id, supplier_invoice_number);
+      CREATE INDEX IF NOT EXISTS idx_pis_status ON purchase_import_sessions(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_pir_session ON purchase_import_rows(session_id, line_no);
+      CREATE INDEX IF NOT EXISTS idx_pir_matched_item ON purchase_import_rows(matched_item_id);
+      CREATE INDEX IF NOT EXISTS idx_ia_norm_sup ON item_aliases(normalized_item_name, supplier_id, active);
+      CREATE INDEX IF NOT EXISTS idx_ia_item ON item_aliases(item_id, active);
+      CREATE INDEX IF NOT EXISTS idx_sim_sup_norm ON supplier_item_mappings(supplier_id, normalized_name, active);
+      CREATE INDEX IF NOT EXISTS idx_sim_item ON supplier_item_mappings(item_id, active);
+      CREATE INDEX IF NOT EXISTS idx_imh_session ON item_matching_history(session_id);
+      CREATE INDEX IF NOT EXISTS idx_imh_norm ON item_matching_history(normalized_name, supplier_id);
+    `);
+
+    if (!applied51) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName51,
+        51
+      );
+    }
+
+    // ---------------------------------------------------------
+    // MIGRATION 52: Loans, Running Finance (RF) & Investor Management Module
+    // ---------------------------------------------------------
+    const migrationName52 = '052_loans_running_finance_investors';
+    const applied52 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName52);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS running_finance_accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bank_name TEXT NOT NULL,
+        branch_name TEXT,
+        rf_account_number TEXT NOT NULL UNIQUE,
+        approved_limit REAL NOT NULL DEFAULT 0,
+        markup_rate REAL NOT NULL DEFAULT 0,
+        markup_rate_type TEXT DEFAULT 'Annual',
+        effective_date TEXT,
+        bank_account_id INTEGER,
+        markup_frequency TEXT DEFAULT 'Quarterly',
+        processing_fees REAL DEFAULT 0,
+        other_charges REAL DEFAULT 0,
+        current_utilized REAL DEFAULT 0,
+        accrued_markup REAL DEFAULT 0,
+        total_markup_paid REAL DEFAULT 0,
+        total_charges REAL DEFAULT 0,
+        status TEXT DEFAULT 'Active',
+        remarks TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (bank_account_id) REFERENCES accounts(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS running_finance_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        rf_account_id INTEGER NOT NULL,
+        transaction_type TEXT NOT NULL,
+        transaction_date TEXT NOT NULL,
+        reference_number TEXT,
+        amount REAL NOT NULL DEFAULT 0,
+        markup_rate_applied REAL DEFAULT 0,
+        bank_account_id INTEGER,
+        bank_account_name TEXT,
+        voucher_id INTEGER,
+        voucher_number TEXT,
+        remarks TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (rf_account_id) REFERENCES running_finance_accounts(id) ON DELETE CASCADE,
+        FOREIGN KEY (bank_account_id) REFERENCES accounts(id) ON DELETE SET NULL,
+        FOREIGN KEY (voucher_id) REFERENCES accounting_vouchers(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS investors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        investor_name TEXT NOT NULL,
+        contact_number TEXT,
+        address TEXT,
+        cnic TEXT,
+        investor_reference TEXT UNIQUE,
+        remarks TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
+
+      CREATE TABLE IF NOT EXISTS investments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        investor_id INTEGER NOT NULL,
+        investment_reference TEXT NOT NULL UNIQUE,
+        investment_date TEXT NOT NULL,
+        original_amount REAL NOT NULL DEFAULT 0,
+        current_capital REAL NOT NULL DEFAULT 0,
+        profit_calc_type TEXT DEFAULT 'Percentage',
+        profit_rate REAL DEFAULT 0,
+        fixed_profit_amount REAL DEFAULT 0,
+        profit_start_date TEXT NOT NULL,
+        profit_payment_date TEXT,
+        expected_return_date TEXT,
+        receiving_account_id INTEGER,
+        receiving_account_name TEXT,
+        agreement_details TEXT,
+        status TEXT DEFAULT 'Active',
+        total_profit_accrued REAL DEFAULT 0,
+        total_profit_paid REAL DEFAULT 0,
+        unpaid_profit REAL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (investor_id) REFERENCES investors(id) ON DELETE CASCADE,
+        FOREIGN KEY (receiving_account_id) REFERENCES accounts(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS investment_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        investment_id INTEGER NOT NULL,
+        investor_id INTEGER NOT NULL,
+        transaction_type TEXT NOT NULL,
+        transaction_date TEXT NOT NULL,
+        reference_number TEXT,
+        amount REAL NOT NULL DEFAULT 0,
+        bank_account_id INTEGER,
+        bank_account_name TEXT,
+        voucher_id INTEGER,
+        voucher_number TEXT,
+        remarks TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+        FOREIGN KEY (investment_id) REFERENCES investments(id) ON DELETE CASCADE,
+        FOREIGN KEY (investor_id) REFERENCES investors(id) ON DELETE CASCADE,
+        FOREIGN KEY (bank_account_id) REFERENCES accounts(id) ON DELETE SET NULL,
+        FOREIGN KEY (voucher_id) REFERENCES accounting_vouchers(id) ON DELETE SET NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_rf_acc_num ON running_finance_accounts(rf_account_number);
+      CREATE INDEX IF NOT EXISTS idx_rft_acc_date ON running_finance_transactions(rf_account_id, transaction_date);
+      CREATE INDEX IF NOT EXISTS idx_inv_ref ON investments(investment_reference);
+      CREATE INDEX IF NOT EXISTS idx_invt_inv_date ON investment_transactions(investment_id, transaction_date);
+    `);
+
+    // Ensure system accounts for Loans & Investments
+    const loanAccounts = [
+      { code: '2160', name: 'Bank Running Finance Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Bank Running Finance' },
+      { code: '2170', name: 'RF Markup Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Running Finance Markup' },
+      { code: '2180', name: 'Individual Investor Investment Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Investor Capital' },
+      { code: '2190', name: 'Investor Profit Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Investor Profit' },
+      { code: '5250', name: 'Bank RF Markup Expense', group: 'Expenses', type: 'Expense', cat: 'Expenses', desc: 'Expense account for Running Finance Markup' },
+      { code: '5260', name: 'Investor Profit Expense', group: 'Expenses', type: 'Expense', cat: 'Expenses', desc: 'Expense account for Investor Monthly Profit' },
+      { code: '5270', name: 'Bank Processing & Other Charges', group: 'Expenses', type: 'Expense', cat: 'Expenses', desc: 'Expense account for Bank Charges & Fees' },
+    ];
+
+    for (const acc of loanAccounts) {
+      const exists = db.prepare("SELECT id FROM accounts WHERE account_code = ? OR account_name = ? LIMIT 1").get(acc.code, acc.name);
+      if (!exists) {
+        db.prepare(`
+          INSERT OR IGNORE INTO accounts (
+            account_code, account_name, main_group, account_group, account_type, financial_category,
+            opening_balance, opening_balance_type, current_balance, current_balance_type,
+            filer_status, is_system_account, status, notes
+          ) VALUES (?, ?, 'FINANCIAL ACCOUNTS', ?, ?, ?, 0.0, ?, 0.0, ?, 'Filer', 1, 'Active', ?)
+        `).run(
+          acc.code,
+          acc.name,
+          acc.group,
+          acc.type,
+          acc.cat,
+          acc.type === 'Asset' || acc.type === 'Expense' ? 'Debit' : 'Credit',
+          acc.type === 'Asset' || acc.type === 'Expense' ? 'Debit' : 'Credit',
+          acc.desc
+        );
+      }
+    }
+
+    if (!applied52) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName52,
+        52
+      );
+    }
+
+    // ---------------------------------------------------------
+    // MIGRATION 53: Financial Position, Daily Closing & Business Growth System
+    // ---------------------------------------------------------
+    const migrationName53 = '053_financial_position_growth_system';
+    const applied53 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName53);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS financial_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        activation_date TEXT NOT NULL DEFAULT '',
+        default_costing_method TEXT NOT NULL DEFAULT 'WAC',
+        include_local_udhar_in_assets INTEGER NOT NULL DEFAULT 1,
+        include_committees_in_position INTEGER NOT NULL DEFAULT 1,
+        auto_flag_backdated_snapshots INTEGER NOT NULL DEFAULT 1,
+        fiscal_year_start_month INTEGER NOT NULL DEFAULT 7,
+        updated_by TEXT NOT NULL DEFAULT 'Super Admin',
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+
+      INSERT OR IGNORE INTO financial_settings (
+        id, activation_date, default_costing_method, include_local_udhar_in_assets,
+        include_committees_in_position, auto_flag_backdated_snapshots, fiscal_year_start_month, updated_by
+      ) VALUES (
+        1, DATE('now', '+5 hours'), 'WAC', 1, 1, 1, 7, 'System Migration'
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_opening_balances (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        effective_date TEXT NOT NULL,
+        opening_cash REAL NOT NULL DEFAULT 0,
+        opening_bank REAL NOT NULL DEFAULT 0,
+        opening_stock_value REAL NOT NULL DEFAULT 0,
+        opening_customer_receivables REAL NOT NULL DEFAULT 0,
+        opening_supplier_payables REAL NOT NULL DEFAULT 0,
+        opening_fixed_assets REAL NOT NULL DEFAULT 0,
+        opening_other_assets REAL NOT NULL DEFAULT 0,
+        opening_loans_liabilities REAL NOT NULL DEFAULT 0,
+        opening_other_liabilities REAL NOT NULL DEFAULT 0,
+        opening_capital REAL NOT NULL DEFAULT 0,
+        notes TEXT DEFAULT '',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_asset_register (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        asset_code TEXT NOT NULL UNIQUE,
+        asset_name TEXT NOT NULL,
+        category TEXT NOT NULL CHECK(category IN (
+          'Fixed Asset',
+          'Furniture & Equipment',
+          'Other Receivables',
+          'Supplier Advance',
+          'Other Business Asset'
+        )),
+        acquisition_date TEXT NOT NULL,
+        original_cost REAL NOT NULL DEFAULT 0,
+        accumulated_depreciation REAL NOT NULL DEFAULT 0,
+        current_value REAL NOT NULL DEFAULT 0,
+        linked_account_id INTEGER DEFAULT NULL,
+        is_coa_linked INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active', 'Disposed', 'Written Off')),
+        disposal_date TEXT DEFAULT NULL,
+        notes TEXT DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (linked_account_id) REFERENCES accounts(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_liability_register (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        liability_code TEXT NOT NULL UNIQUE,
+        liability_name TEXT NOT NULL,
+        category TEXT NOT NULL CHECK(category IN (
+          'Bank Loan',
+          'Outstanding Expense',
+          'Customer Advance',
+          'Other Payable',
+          'Other Business Liability'
+        )),
+        effective_date TEXT NOT NULL,
+        principal_amount REAL NOT NULL DEFAULT 0,
+        paid_amount REAL NOT NULL DEFAULT 0,
+        current_balance REAL NOT NULL DEFAULT 0,
+        due_date TEXT DEFAULT NULL,
+        linked_account_id INTEGER DEFAULT NULL,
+        is_coa_linked INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'Active' CHECK(status IN ('Active', 'Settled', 'Reversed')),
+        notes TEXT DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (linked_account_id) REFERENCES accounts(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_daily_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        closing_code TEXT NOT NULL UNIQUE,
+        closing_date TEXT NOT NULL,
+        financial_closing_id INTEGER DEFAULT NULL,
+        status TEXT NOT NULL DEFAULT 'FINALIZED' CHECK(status IN ('FINALIZED', 'REOPENED', 'RECONCILIATION_REQUIRED')),
+        total_assets REAL NOT NULL DEFAULT 0,
+        total_liabilities REAL NOT NULL DEFAULT 0,
+        net_worth REAL NOT NULL DEFAULT 0,
+        cash_balance REAL NOT NULL DEFAULT 0,
+        bank_balance REAL NOT NULL DEFAULT 0,
+        stock_qty REAL NOT NULL DEFAULT 0,
+        stock_valuation REAL NOT NULL DEFAULT 0,
+        customer_receivables REAL NOT NULL DEFAULT 0,
+        supplier_payables REAL NOT NULL DEFAULT 0,
+        other_assets REAL NOT NULL DEFAULT 0,
+        other_liabilities REAL NOT NULL DEFAULT 0,
+        daily_net_sales REAL NOT NULL DEFAULT 0,
+        daily_cogs REAL NOT NULL DEFAULT 0,
+        daily_gross_profit REAL NOT NULL DEFAULT 0,
+        daily_operating_expenses REAL NOT NULL DEFAULT 0,
+        daily_finance_costs REAL NOT NULL DEFAULT 0,
+        daily_net_profit REAL NOT NULL DEFAULT 0,
+        monthly_profit REAL NOT NULL DEFAULT 0,
+        ytd_profit REAL NOT NULL DEFAULT 0,
+        opening_capital REAL NOT NULL DEFAULT 0,
+        owner_investments REAL NOT NULL DEFAULT 0,
+        owner_withdrawals REAL NOT NULL DEFAULT 0,
+        retained_earnings REAL NOT NULL DEFAULT 0,
+        is_estimated INTEGER NOT NULL DEFAULT 0,
+        backdated_warning TEXT DEFAULT '',
+        checklist_json TEXT DEFAULT '[]',
+        snapshot_json TEXT DEFAULT '{}',
+        notes TEXT DEFAULT '',
+        closed_by TEXT NOT NULL DEFAULT 'Super Admin',
+        closed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        reopened_by TEXT DEFAULT NULL,
+        reopened_at DATETIME DEFAULT NULL,
+        reopen_reason TEXT DEFAULT '',
+        reconciled_by TEXT DEFAULT NULL,
+        reconciled_at DATETIME DEFAULT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (financial_closing_id) REFERENCES financial_closings(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_snapshot_lines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        snapshot_id INTEGER NOT NULL,
+        line_group TEXT NOT NULL,
+        line_key TEXT NOT NULL,
+        label TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0,
+        source_type TEXT NOT NULL DEFAULT 'SYSTEM',
+        notes TEXT DEFAULT '',
+        FOREIGN KEY (snapshot_id) REFERENCES financial_daily_snapshots(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_reconciliations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        snapshot_id INTEGER NOT NULL,
+        closing_date TEXT NOT NULL,
+        trigger_source TEXT NOT NULL,
+        reference_table TEXT NOT NULL DEFAULT '',
+        reference_id INTEGER DEFAULT NULL,
+        tx_date TEXT NOT NULL,
+        description TEXT NOT NULL,
+        discrepancy_amount REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN', 'RESOLVED')),
+        resolved_by TEXT DEFAULT NULL,
+        resolved_at DATETIME DEFAULT NULL,
+        resolution_notes TEXT DEFAULT '',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (snapshot_id) REFERENCES financial_daily_snapshots(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_adjustments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        adjustment_no TEXT NOT NULL UNIQUE,
+        adjustment_date TEXT NOT NULL,
+        category TEXT NOT NULL,
+        affected_section TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0,
+        debit_account_id INTEGER DEFAULT NULL,
+        credit_account_id INTEGER DEFAULT NULL,
+        journal_entry_id INTEGER DEFAULT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'POSTED' CHECK(status IN ('POSTED', 'REVERSED')),
+        created_by TEXT NOT NULL DEFAULT 'Super Admin',
+        approved_by TEXT DEFAULT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (debit_account_id) REFERENCES accounts(id) ON DELETE SET NULL,
+        FOREIGN KEY (credit_account_id) REFERENCES accounts(id) ON DELETE SET NULL,
+        FOREIGN KEY (journal_entry_id) REFERENCES journal_entries(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS financial_audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id INTEGER DEFAULT NULL,
+        business_date TEXT DEFAULT NULL,
+        reason TEXT DEFAULT '',
+        before_json TEXT DEFAULT '{}',
+        after_json TEXT DEFAULT '{}',
+        performed_by TEXT NOT NULL DEFAULT 'Super Admin',
+        performed_by_role TEXT NOT NULL DEFAULT 'Super Admin',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS inventory_wac_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL,
+        tx_date TEXT NOT NULL,
+        tx_timestamp TEXT NOT NULL,
+        tx_type TEXT NOT NULL,
+        ref_table TEXT NOT NULL DEFAULT '',
+        ref_id INTEGER DEFAULT NULL,
+        ref_no TEXT DEFAULT '',
+        qty_packs REAL NOT NULL DEFAULT 0,
+        bonus_packs REAL NOT NULL DEFAULT 0,
+        unit_cost_pack REAL NOT NULL DEFAULT 0,
+        tx_value REAL NOT NULL DEFAULT 0,
+        running_qty_packs REAL NOT NULL DEFAULT 0,
+        running_avg_cost REAL NOT NULL DEFAULT 0,
+        running_stock_value REAL NOT NULL DEFAULT 0,
+        notes TEXT DEFAULT '',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_fin_asset_reg_cat_status ON financial_asset_register(category, status);
+      CREATE INDEX IF NOT EXISTS idx_fin_liab_reg_cat_status ON financial_liability_register(category, status);
+      CREATE INDEX IF NOT EXISTS idx_fin_snap_date_status ON financial_daily_snapshots(closing_date, status);
+      CREATE INDEX IF NOT EXISTS idx_fin_snap_lines_sid ON financial_snapshot_lines(snapshot_id);
+      CREATE INDEX IF NOT EXISTS idx_fin_recon_sid_status ON financial_reconciliations(snapshot_id, status);
+      CREATE INDEX IF NOT EXISTS idx_fin_adj_date ON financial_adjustments(adjustment_date, status);
+      CREATE INDEX IF NOT EXISTS idx_fin_audit_date_type ON financial_audit_log(business_date, event_type);
+      CREATE INDEX IF NOT EXISTS idx_inv_wac_item_date ON inventory_wac_ledger(item_id, tx_date, id);
+    `);
+
+    // Add optional freight_charges & landed_cost columns on purchases if absent (strictly additive & nullable-safe)
+    const purchaseCols = new Set(
+      (db.prepare('PRAGMA table_info(purchases)').all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    if (!purchaseCols.has('freight_charges')) {
+      db.exec('ALTER TABLE purchases ADD COLUMN freight_charges REAL DEFAULT 0;');
+    }
+    if (!purchaseCols.has('landed_cost')) {
+      db.exec('ALTER TABLE purchases ADD COLUMN landed_cost REAL DEFAULT 0;');
+    }
+
+    if (!applied53) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName53,
+        53
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // MIGRATION 54: Optional Invoice Supply Number & Conversion (supply_master,
+    // supply_invoice_links, supply_audit_log, supply_sequences)
+    // -------------------------------------------------------------------------
+    const migrationName54 = '054_optional_invoice_supply_register';
+    const applied54 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName54);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS supply_sequences (
+        seq_key TEXT PRIMARY KEY,
+        prefix TEXT NOT NULL DEFAULT 'SUP',
+        next_seq INTEGER NOT NULL DEFAULT 1,
+        pad_length INTEGER NOT NULL DEFAULT 3,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS supply_master (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        supply_no TEXT NOT NULL UNIQUE,
+        supply_date TEXT NOT NULL,
+        town_id INTEGER DEFAULT NULL,
+        town_name TEXT NOT NULL DEFAULT '',
+        van_id INTEGER DEFAULT NULL,
+        van_number TEXT NOT NULL DEFAULT '',
+        delivery_person_id INTEGER DEFAULT NULL,
+        delivery_person_name TEXT NOT NULL DEFAULT '',
+        creation_method TEXT NOT NULL DEFAULT 'manual' CHECK(creation_method IN ('manual', 'automatic')),
+        status TEXT NOT NULL DEFAULT 'Draft' CHECK(status IN ('Draft', 'Finalized', 'Dispatched', 'Delivered', 'Cancelled')),
+        dispatch_status TEXT NOT NULL DEFAULT 'Pending' CHECK(dispatch_status IN ('Pending', 'Dispatched', 'Cancelled')),
+        delivery_status TEXT NOT NULL DEFAULT 'Pending' CHECK(delivery_status IN ('Pending', 'In Transit', 'Delivered', 'Partial', 'Cancelled')),
+        dispatched_at TEXT DEFAULT NULL,
+        delivered_at TEXT DEFAULT NULL,
+        cancelled_at TEXT DEFAULT NULL,
+        cancel_reason TEXT NOT NULL DEFAULT '',
+        remarks TEXT NOT NULL DEFAULT '',
+        created_by TEXT DEFAULT 'Super Admin',
+        updated_by TEXT DEFAULT 'Super Admin',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        record_uuid TEXT,
+        FOREIGN KEY (town_id) REFERENCES towns(id) ON DELETE SET NULL,
+        FOREIGN KEY (delivery_person_id) REFERENCES deliverymen(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS supply_invoice_links (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        supply_id INTEGER NOT NULL,
+        invoice_id INTEGER NOT NULL,
+        invoice_sequence INTEGER NOT NULL DEFAULT 1,
+        is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+        linked_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        record_uuid TEXT,
+        FOREIGN KEY (supply_id) REFERENCES supply_master(id) ON DELETE CASCADE,
+        FOREIGN KEY (invoice_id) REFERENCES sales(id) ON DELETE RESTRICT,
+        UNIQUE(supply_id, invoice_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS supply_audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        supply_id INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        previous_value TEXT DEFAULT '',
+        new_value TEXT DEFAULT '',
+        user_id INTEGER DEFAULT NULL,
+        username TEXT DEFAULT 'Super Admin',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        record_uuid TEXT,
+        FOREIGN KEY (supply_id) REFERENCES supply_master(id) ON DELETE CASCADE
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_supply_invoice_active_unique
+        ON supply_invoice_links(invoice_id) WHERE is_active = 1;
+      CREATE INDEX IF NOT EXISTS idx_supply_invoice_links_supply_seq
+        ON supply_invoice_links(supply_id, invoice_sequence);
+      CREATE INDEX IF NOT EXISTS idx_supply_master_date
+        ON supply_master(supply_date, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_supply_master_town
+        ON supply_master(town_id, status);
+      CREATE INDEX IF NOT EXISTS idx_supply_audit_log_supply
+        ON supply_audit_log(supply_id, id DESC);
+    `);
+
+    // Initialize persistent sequence row safely from max existing suffix if not yet set
+    const existingSeq = db
+      .prepare("SELECT seq_key, next_seq FROM supply_sequences WHERE seq_key = 'invoice_supply'")
+      .get() as { seq_key: string; next_seq: number } | undefined;
+    if (!existingSeq) {
+      const existingRows = db
+        .prepare('SELECT supply_no FROM supply_master')
+        .all() as Array<{ supply_no: string }>;
+      let maxNum = 0;
+      for (const r of existingRows) {
+        const m = String(r.supply_no || '').match(/(\d+)$/);
+        if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+      }
+      db.prepare(`
+        INSERT INTO supply_sequences (seq_key, prefix, next_seq, pad_length, updated_at)
+        VALUES ('invoice_supply', 'SUP', ?, 3, CURRENT_TIMESTAMP)
+      `).run(maxNum + 1);
+    }
+
+    if (!applied54) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName54,
+        54
+      );
+    }
+
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
@@ -5871,7 +6530,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}, ${migrationName48}, ${migrationName49}, ${migrationName50}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}, ${migrationName48}, ${migrationName53}, ${migrationName54}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

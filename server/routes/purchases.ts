@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import { getDatabase } from '../db/connection.ts';
 import { recalculateAccountBalance } from './accounts.ts';
 import { triggerPreChangeBackupIfEnabled, logSystemError } from '../services/backupService.ts';
+import { flagAffectedSnapshotsForBackdatedDate } from '../services/financialPositionService.ts';
 import {
   peekNextInvoiceNumber,
   allocateNextInvoiceNumber,
@@ -1373,11 +1374,21 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
         INNER JOIN accounts a ON a.id = pr.supplier_account_id
         WHERE pr.id = ?
       `)
-      .get(createdReturnId);
+      .get(createdReturnId) as Record<string, unknown>;
 
     const createdItems = db
       .prepare('SELECT * FROM purchase_return_items WHERE purchase_return_id = ?')
       .all(createdReturnId);
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(createdReturn?.return_date || ''),
+      'Purchase Return',
+      `Debit Note ${createdReturn?.debit_note_number} (Rs. ${createdReturn?.total_debit_amount})`,
+      'purchase_returns',
+      createdReturnId,
+      Number(createdReturn?.total_debit_amount || 0),
+      req.user?.username || 'System'
+    );
 
     return res.status(201).json({
       success: true,
@@ -3599,6 +3610,18 @@ purchasesRouter.post('/', (req: Request, res: Response) => {
       clientTxId: clientRequestId || String(created.client_request_id || ''),
     });
 
+    if (String(created.status || '').toLowerCase() === 'completed') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(created.bill_date || ''),
+        'Purchase Invoice',
+        `Purchase ${created.bill_number} (Rs. ${created.net_total})`,
+        'purchases',
+        newPurchaseId,
+        Number(created.net_total || 0),
+        username
+      );
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Purchase Invoice confirmed. Batch stock, Advance Tax, and Double-Entry ledgers updated.',
@@ -3730,6 +3753,18 @@ purchasesRouter.put('/:id', (req: Request, res: Response) => {
       clientTxId: reqClientId || String(updated.client_request_id || ''),
     });
 
+    if (String(updated.status || '').toLowerCase() === 'completed') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(updated.bill_date || ''),
+        'Purchase Invoice Edit',
+        `Edited Purchase ${updated.bill_number} (Rs. ${updated.net_total})`,
+        'purchases',
+        id,
+        Number(updated.net_total || 0),
+        username
+      );
+    }
+
     return res.json({
       success: true,
       message: 'Purchase Invoice updated with formal double-entry reversal and re-posting.',
@@ -3833,6 +3868,16 @@ function handleCancelOrDeletePurchase(req: Request, res: Response) {
     });
 
     cancelTx();
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(existing.bill_date || ''),
+      'Purchase Invoice Cancel',
+      `Cancelled Purchase ${existing.bill_number}`,
+      'purchases',
+      id,
+      Number(existing.net_total || 0),
+      username
+    );
 
     return res.json({
       success: true,

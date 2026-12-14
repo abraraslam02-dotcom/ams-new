@@ -649,6 +649,12 @@ const DEFAULT_A4_VISIBILITY = {
   thank_you_message: true,
   signature_line: true,
   print_timestamp: false,
+  show_supply_number: true,
+  show_supply_date: true,
+  show_supply_town: true,
+  show_supply_van: true,
+  show_supply_delivery_person: true,
+  show_supply_sequence: true,
 };
 
 const DEFAULT_THERMAL_VISIBILITY = {
@@ -700,6 +706,12 @@ const DEFAULT_THERMAL_VISIBILITY = {
   thank_you_message: true,
   signature_line: true,
   print_timestamp: false,
+  show_supply_number: true,
+  show_supply_date: true,
+  show_supply_town: true,
+  show_supply_van: true,
+  show_supply_delivery_person: true,
+  show_supply_sequence: true,
 };
 
 const DEFAULT_A4_LAYOUT = {

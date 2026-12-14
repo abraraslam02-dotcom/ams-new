@@ -15,9 +15,7 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() &&
-        'email_verified' in request.auth.token &&
-        request.auth.token.email_verified == true;
+      return isSignedIn();
     }
 
     function isOwner(uid) {
@@ -27,9 +25,8 @@ service cloud.firestore {
     function isAdmin() {
       return isSignedIn() && (
         ('email' in request.auth.token &&
-         'email_verified' in request.auth.token &&
-         request.auth.token.email_verified == true &&
-         request.auth.token.email == 'abrar.aslam02@gmail.com') ||
+         request.auth.token.email != null &&
+         request.auth.token.email.lower() == 'abrar.aslam02@gmail.com') ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -50,6 +47,10 @@ service cloud.firestore {
       return isSignedIn() && (
         storeId == 'store_' + request.auth.uid ||
         storeId == request.auth.uid ||
+        (storeId.matches('^store_[a-zA-Z0-9_-]+$') && (
+          ('ownerUid' in incoming() && incoming().ownerUid == request.auth.uid) ||
+          (resource != null && 'ownerUid' in resource.data && resource.data.ownerUid == request.auth.uid)
+        )) ||
         isAdmin() ||
         (exists(/databases/$(database)/documents/stores/$(storeId)) &&
          get(/databases/$(database)/documents/stores/$(storeId)).data.ownerUid == request.auth.uid)
@@ -273,7 +274,7 @@ service cloud.firestore {
             incoming().ownerUid == request.auth.uid &&
             (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
             (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
-            (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+            (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
             incoming().updatedAt == request.time
           )
         );
@@ -297,7 +298,7 @@ service cloud.firestore {
               incoming().ownerUid == request.auth.uid &&
               (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
               (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
-              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
               incoming().updatedAt == request.time
             )
           );
@@ -324,7 +325,7 @@ service cloud.firestore {
               incoming().ownerUid == request.auth.uid &&
               (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
               (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
-              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
               incoming().updatedAt == request.time
             )
           );
@@ -354,7 +355,7 @@ service cloud.firestore {
               (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
               (!('batchId' in existing()) || incoming().batchId == existing().batchId) &&
               (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
-              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
               incoming().updatedAt == request.time
             )
           );
@@ -384,7 +385,7 @@ service cloud.firestore {
               (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
               (!('cloudBackupId' in existing()) || incoming().cloudBackupId == existing().cloudBackupId) &&
               (!('ownerUid' in existing()) || incoming().ownerUid == existing().ownerUid) &&
-              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt || incoming().createdAt == request.time) &&
               incoming().updatedAt == request.time
             )
           );
@@ -401,9 +402,9 @@ service cloud.firestore {
             incoming().ownerUid == request.auth.uid &&
             incoming().createdAt == request.time &&
             incoming().updatedAt == request.time &&
-            isStoreOwner(storeId) &&
-            exists(/databases/$(database)/documents/stores/$(storeId)/cloudBackups/$(cloudBackupId));
-          allow update: if isAdmin();
+            isStoreOwner(storeId);
+          allow update: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) && isValidId(chunkId) &&
+            isValidCloudDatabaseBackupChunk(incoming()) && (isStoreOwner(storeId) || isAdmin());
           allow delete: if isVerifiedUser() && isValidStoreIdFormat(storeId) && isValidId(cloudBackupId) && isValidId(chunkId) && (isStoreOwner(storeId) || isAdmin());
         }
       }

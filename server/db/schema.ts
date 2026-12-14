@@ -1309,6 +1309,24 @@ export const MODULE_CATALOG = [
     purpose: 'Abrar Medical Store profile, drug license number, PKR currency rules, Asia/Karachi (UTC+5) timezone.',
     status: 'Schema Prepared & Initialized',
   },
+  {
+    moduleKey: 'financial_position_growth',
+    name: 'Financial Position, Daily Closing & Business Growth',
+    tables: [
+      'financial_settings',
+      'financial_opening_balances',
+      'financial_asset_register',
+      'financial_liability_register',
+      'financial_daily_snapshots',
+      'financial_snapshot_lines',
+      'financial_reconciliations',
+      'financial_adjustments',
+      'financial_audit_log',
+      'inventory_wac_ledger',
+    ],
+    purpose: 'Weighted Average Cost (WAC) stock valuation, Balance Sheet Assets & Liabilities Registers, Accrual P&L, Cash Flow, Daily/Monthly/Yearly Growth, Historical Position Reconstruction, Daily Snapshot Closing with Backdated Flagging & Super Admin Reopen, and Accounting Integrity Audits.',
+    status: 'Finalized & Operational',
+  },
 ];
 
 

@@ -558,7 +558,10 @@ syncRouter.get('/pull', authenticateToken, async (req: Request, res: Response) =
       const towns = db.prepare('SELECT * FROM towns ORDER BY town_name ASC').all();
       const areas = db.prepare('SELECT * FROM town_areas ORDER BY area_name ASC').all();
       const bookings = db.prepare('SELECT * FROM supply_bookings ORDER BY id DESC LIMIT 500').all();
-      supplySnapshot = { towns, areas, bookings };
+      const supplyMasters = db.prepare('SELECT * FROM supply_master ORDER BY id DESC LIMIT 500').all();
+      const supplyInvoiceLinks = db.prepare('SELECT * FROM supply_invoice_links ORDER BY id DESC LIMIT 2000').all();
+      const supplySequences = db.prepare('SELECT * FROM supply_sequences').all();
+      supplySnapshot = { towns, areas, bookings, supplyMasters, supplyInvoiceLinks, supplySequences };
     } catch {
       // ignore
     }

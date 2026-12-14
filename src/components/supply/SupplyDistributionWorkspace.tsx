@@ -20,6 +20,7 @@ import {
   CheckCircle2,
   RefreshCw,
   Trash2,
+  Sparkles,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import type {
@@ -35,11 +36,13 @@ import type {
 import { SupplyPrintModal, type SupplyDocumentPrintType } from './SupplyPrintModal';
 import { SupplyReportsAndRecoverySection } from './SupplyReportsAndRecoverySection';
 import { ImportSalesmanBookingsPanel } from './ImportSalesmanBookingsPanel';
+import { SupplyInvoiceRegisterPanel } from './SupplyInvoiceRegisterPanel';
 import { exportSupplyTableToExcel } from '../../utils/supplyExcelExport';
 import { formatAppDate, getPakistanDateISO } from '../../utils/formatters';
 
 export type SupplySubView =
   | 'supply-dashboard'
+  | 'supply-invoice-register'
   | 'supply-salesmen'
   | 'supply-towns'
   | 'supply-order-forms'
@@ -61,6 +64,7 @@ interface SupplyDistributionWorkspaceProps {
 
 const NAV_TABS: Array<{ id: SupplySubView; label: string; icon: React.ComponentType<any> }> = [
   { id: 'supply-dashboard', label: 'Dashboard', icon: Truck },
+  { id: 'supply-invoice-register', label: 'Invoice Supplies (SUP)', icon: Sparkles },
   { id: 'supply-salesmen', label: '1. Salesmen', icon: Users },
   { id: 'supply-towns', label: '2. Towns / Areas', icon: MapPin },
   { id: 'supply-order-forms', label: '3. Order Form', icon: ClipboardList },
@@ -82,6 +86,7 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
 }) => {
   const today = getPakistanDateISO();
   const [activeTab, setActiveTab] = useState<SupplySubView>(initialView);
+  const [registerIntent, setRegisterIntent] = useState<'register' | 'manual' | 'auto' | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -852,6 +857,52 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
          ==================================================================== */}
       {activeTab === 'supply-dashboard' && (
         <div className="space-y-4">
+          <div className="bg-white p-4 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Optional Sales Invoice Supply Grouping (SUP-001+)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Group completed regular sales invoices manually or automatically by Town & Date without altering stock or ledger balances.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setRegisterIntent('manual');
+                  switchTab('supply-invoice-register');
+                }}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                CREATE MANUAL SUPPLY
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegisterIntent('auto');
+                  switchTab('supply-invoice-register');
+                }}
+                className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                AUTO GENERATE SUPPLY
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegisterIntent('register');
+                  switchTab('supply-invoice-register');
+                }}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                Open Supply Register
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
             {[
               {
@@ -3389,6 +3440,17 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
             )}
           </div>
         </div>
+      )}
+
+      {activeTab === 'supply-invoice-register' && (
+        <SupplyInvoiceRegisterPanel
+          towns={towns}
+          salesmen={salesmen}
+          allParties={allParties}
+          initialIntent={registerIntent}
+          onIntentHandled={() => setRegisterIntent(null)}
+          onRefreshCore={loadCoreData}
+        />
       )}
 
       {activeTab === 'supply-import-bookings' && (

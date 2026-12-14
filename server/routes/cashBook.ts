@@ -5,6 +5,7 @@ import { getDatabase } from '../db/connection.ts';
 import { recalculateAccountBalance, POSTED_INVOICE_JE_FILTER_SQL } from './accounts.ts';
 import { authenticateToken } from '../middleware/authMiddleware.ts';
 import { assertPeriodOpen } from '../utils/periodLock.ts';
+import { flagAffectedSnapshotsForBackdatedDate } from '../services/financialPositionService.ts';
 
 export const cashBookRouter = Router();
 
@@ -1141,6 +1142,16 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       performed_by_role: (req as any).user?.role || 'Staff',
     });
 
+    flagAffectedSnapshotsForBackdatedDate(
+      String(createdRecord?.voucher_date || ''),
+      'Cash Book Voucher',
+      `Voucher #${result.voucher_number} (${cleanType} Rs. ${netAmt})`,
+      'cash_book_vouchers',
+      result.id,
+      netAmt,
+      created_by
+    );
+
     return res.json({
       success: true,
       message: `Voucher #${result.voucher_number} posted successfully. Double-entry balances updated.`,
@@ -1350,6 +1361,16 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
       performed_by_role: (req as any).user?.role || 'Staff',
     });
 
+    flagAffectedSnapshotsForBackdatedDate(
+      String(updated?.voucher_date || existing.voucher_date || ''),
+      'Cash Book Voucher Edit',
+      `Edited Voucher #${existing.voucher_number} (Rs. ${netAmt})`,
+      'cash_book_vouchers',
+      id,
+      netAmt,
+      (req as any).user?.username || 'Super Admin'
+    );
+
     return res.json({
       success: true,
       message: `Voucher #${existing.voucher_number} successfully updated and reconciled.`,
@@ -1433,6 +1454,16 @@ cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Re
         performed_by_role: userRole,
       });
     })();
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(existing.voucher_date || ''),
+      'Cash Book Voucher Delete',
+      `Deleted Voucher #${existing.voucher_number} (Rs. ${existing.net_amount})`,
+      'cash_book_vouchers',
+      id,
+      Number(existing.net_amount || 0),
+      user.username
+    );
 
     return res.json({
       success: true,

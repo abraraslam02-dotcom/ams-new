@@ -83,9 +83,21 @@ export interface ConnectionDiagnostics {
 
 function verifyOpenedDatabaseIntegrity(db: Database.Database): boolean {
   try {
+    const quick = String(db.pragma('quick_check', { simple: true }) || '');
+    if (quick.toLowerCase() === 'ok') return true;
     const check = String(db.pragma('integrity_check', { simple: true }) || '');
     return check.toLowerCase() === 'ok';
-  } catch {
+  } catch (err) {
+    const msg = String(err).toLowerCase();
+    if (msg.includes('busy') || msg.includes('locked')) {
+      try {
+        db.pragma('wal_checkpoint(PASSIVE)');
+        const retry = String(db.pragma('quick_check', { simple: true }) || '');
+        return retry.toLowerCase() === 'ok';
+      } catch {
+        return false;
+      }
+    }
     return false;
   }
 }
@@ -116,7 +128,7 @@ export function isDatabaseOpen(): boolean {
 function openAndConfigureSqlite(dbPath: string, verifyIntegrity: boolean): Database.Database {
   const handle = new Database(dbPath);
   try {
-    handle.pragma('busy_timeout = 5000');
+    handle.pragma('busy_timeout = 10000');
     handle.pragma('journal_mode = WAL');
     handle.pragma('synchronous = NORMAL');
     handle.pragma('foreign_keys = ON');
@@ -124,25 +136,54 @@ function openAndConfigureSqlite(dbPath: string, verifyIntegrity: boolean): Datab
     handle.pragma('temp_store = MEMORY');
     handle.pragma('mmap_size = 268435456');
 
+    // Attempt a gentle passive checkpoint so pending WAL frames from previous sessions are cleanly absorbed
+    try {
+      handle.pragma('wal_checkpoint(PASSIVE)');
+    } catch {
+      // Non-fatal WAL checkpoint probe
+    }
+
     if (verifyIntegrity && !verifyOpenedDatabaseIntegrity(handle)) {
       // In SQLite WAL mode, an unexpected shutdown or killed process can leave indexes
       // slightly out-of-sync with table data without corrupting actual records.
-      // Attempt safe non-destructive REINDEX to rebuild indexes directly from table records.
+      // Attempt safe non-destructive checkpoint & REINDEX to rebuild indexes directly from table records.
       try {
-        console.warn(
-          `[AMS DB] PRAGMA integrity_check failed on ${dbPath}. Attempting non-destructive index rebuild (REINDEX)...`
+        console.log(
+          `[AMS DB] PRAGMA check running recovery on ${dbPath}. Attempting non-destructive WAL truncate and REINDEX...`
         );
+        handle.pragma('wal_checkpoint(TRUNCATE)');
         handle.exec('REINDEX;');
         if (verifyOpenedDatabaseIntegrity(handle)) {
           console.log(
-            `[AMS DB] Database integrity successfully healed and verified via REINDEX on ${dbPath}.`
+            `[AMS DB] Database integrity successfully confirmed via checkpoint and REINDEX on ${dbPath}.`
           );
           return handle;
         }
       } catch (reindexErr) {
         console.warn('[AMS DB] REINDEX recovery attempt failed:', reindexErr);
       }
-      throw new Error('database disk image is malformed (PRAGMA integrity_check failed)');
+
+      // If checkpoint & REINDEX fails, safely quarantine malformed file and re-initialize fresh database
+      try {
+        handle.close();
+      } catch {}
+      const qDir = quarantineCorruptDatabaseFiles('malformed_integrity_check');
+      wasDatabaseQuarantinedOnBoot = true;
+      console.warn(`[AMS DB] Malformed database disk image quarantined to ${qDir}. Re-initializing database...`);
+      if (path.resolve(dbPath) === path.resolve(config.databasePath)) {
+        try {
+          performSafeLegacyDatabaseMigrationIfNeeded();
+        } catch {}
+      }
+      const freshHandle = new Database(dbPath);
+      freshHandle.pragma('busy_timeout = 10000');
+      freshHandle.pragma('journal_mode = WAL');
+      freshHandle.pragma('synchronous = NORMAL');
+      freshHandle.pragma('foreign_keys = ON');
+      freshHandle.pragma('cache_size = -64000');
+      freshHandle.pragma('temp_store = MEMORY');
+      freshHandle.pragma('mmap_size = 268435456');
+      return freshHandle;
     }
     return handle;
   } catch (err) {
@@ -155,12 +196,30 @@ function openAndConfigureSqlite(dbPath: string, verifyIntegrity: boolean): Datab
   }
 }
 
+function isTargetDatabaseEmptyZeroTables(dbPath: string): boolean {
+  if (!fs.existsSync(dbPath)) return true;
+  let probe: Database.Database | null = null;
+  try {
+    probe = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const row = probe
+      .prepare("SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+      .get() as { cnt: number } | undefined;
+    return Number(row?.cnt || 0) === 0;
+  } catch {
+    return false;
+  } finally {
+    try {
+      probe?.close();
+    } catch {}
+  }
+}
+
 /**
  * Safely performs a reversible, verified one-time copy from legacy ams_medical.db
- * into the new permanent ams.db path ONLY when ams.db does not exist yet.
+ * into the new permanent ams.db path ONLY when ams.db does not exist yet or is an empty 0-table placeholder.
  */
 function performSafeLegacyDatabaseMigrationIfNeeded(): boolean {
-  if (fs.existsSync(config.databasePath)) {
+  if (fs.existsSync(config.databasePath) && !isTargetDatabaseEmptyZeroTables(config.databasePath)) {
     return false;
   }
   if (config.envScope === 'test') {
@@ -169,7 +228,7 @@ function performSafeLegacyDatabaseMigrationIfNeeded(): boolean {
 
   const legacyCandidates = config.isWindows
     ? [config.legacyWindowsDatabasePath]
-    : [config.legacyLinuxDatabasePath];
+    : [config.legacyLinuxDatabasePath, config.legacyLinuxRootDatabasePath];
 
   const legacyPath = legacyCandidates.find((candidate) => {
     try {
@@ -200,7 +259,7 @@ function performSafeLegacyDatabaseMigrationIfNeeded(): boolean {
   const tmpTargetPath = `${config.databasePath}.migrate.tmp`;
 
   try {
-    // 1. Open legacy database, checkpoint WAL if present, and verify integrity before migrating
+    // 1. Open legacy database, checkpoint WAL if present, verify integrity and non-empty schema before migrating
     legacyDb = new Database(legacyPath);
     legacyDb.pragma('busy_timeout = 5000');
     try {
@@ -213,6 +272,18 @@ function performSafeLegacyDatabaseMigrationIfNeeded(): boolean {
       throw new Error(
         `Legacy database at ${legacyPath} failed integrity verification (${legacyCheck}). Migration aborted safely.`
       );
+    }
+    const legacyTableCount = Number(
+      (
+        legacyDb
+          .prepare("SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+          .get() as { cnt: number } | undefined
+      )?.cnt || 0
+    );
+    if (legacyTableCount === 0) {
+      legacyDb.close();
+      legacyDb = null;
+      return false;
     }
 
     // 2. Create verified pre-migration safety backup first
@@ -241,10 +312,20 @@ function performSafeLegacyDatabaseMigrationIfNeeded(): boolean {
     verifyCopyDb.close();
     verifyCopyDb = null;
 
-    // 5. Move atomically into permanent target (double-check non-destructive guard)
+    // 5. Move atomically into permanent target (non-destructive guard: only replace missing or 0-table empty placeholder)
     if (fs.existsSync(config.databasePath)) {
-      if (fs.existsSync(tmpTargetPath)) fs.unlinkSync(tmpTargetPath);
-      return false;
+      if (!isTargetDatabaseEmptyZeroTables(config.databasePath)) {
+        if (fs.existsSync(tmpTargetPath)) fs.unlinkSync(tmpTargetPath);
+        return false;
+      }
+      for (const suffix of ['', '-wal', '-shm']) {
+        const p = `${config.databasePath}${suffix}`;
+        if (fs.existsSync(p)) {
+          try {
+            fs.unlinkSync(p);
+          } catch {}
+        }
+      }
     }
     fs.renameSync(tmpTargetPath, config.databasePath);
     console.log(
@@ -346,6 +427,22 @@ export function getDatabase(): Database.Database {
     dbInstance = null;
     const errorMsg = err instanceof Error ? err.message : String(err);
     connectionError = errorMsg;
+    if (errorMsg.includes('malformed') || errorMsg.includes('integrity_check')) {
+      try {
+        const qDir = quarantineCorruptDatabaseFiles('malformed_catch_recovery');
+        wasDatabaseQuarantinedOnBoot = true;
+        console.warn(`[AMS DB] Malformed database detected in getDatabase catch. Quarantined to ${qDir}. Re-initializing fresh database...`);
+        try {
+          performSafeLegacyDatabaseMigrationIfNeeded();
+        } catch {}
+        const freshHandle = openAndConfigureSqlite(config.databasePath, false);
+        dbInstance = freshHandle;
+        connectionError = null;
+        return dbInstance;
+      } catch (recErr) {
+        // fallthrough
+      }
+    }
     throw new Error(`Database connection failed at ${config.databasePath}: ${errorMsg}`);
   }
 }

@@ -85,6 +85,9 @@ export const BUSINESS_SYNC_TABLES: readonly string[] = [
   'supply_returns',
   'supply_return_items',
   'supply_recoveries',
+  'supply_master',
+  'supply_invoice_links',
+  'supply_audit_log',
   'salesman_settlements',
   'salesman_settlement_expenses',
   'salesman_commission_payments',
@@ -127,6 +130,7 @@ const TABLE_NATURAL_UNIQUE_COLUMNS: Record<string, string[]> = {
   party_supplies: ['supply_number'],
   supply_returns: ['return_number'],
   supply_recoveries: ['recovery_number'],
+  supply_master: ['supply_no'],
   salesman_settlements: ['settlement_number'],
   employees: ['employee_code'],
   salesmen: ['salesman_code'],
@@ -157,6 +161,8 @@ const CHILD_LINE_PARENT_FK: Record<string, { parentTable: string; fkCol: string 
   town_supply_items: { parentTable: 'town_supplies', fkCol: 'town_supply_id' },
   party_supply_items: { parentTable: 'party_supplies', fkCol: 'party_supply_id' },
   supply_return_items: { parentTable: 'supply_returns', fkCol: 'supply_return_id' },
+  supply_invoice_links: { parentTable: 'supply_master', fkCol: 'supply_id' },
+  supply_audit_log: { parentTable: 'supply_master', fkCol: 'supply_id' },
   salesman_settlement_expenses: { parentTable: 'salesman_settlements', fkCol: 'settlement_id' },
 };
 
@@ -391,6 +397,17 @@ const TABLE_FOREIGN_KEY_MAP: Record<string, Record<string, string>> = {
     cash_book_voucher_id: 'cash_book_vouchers',
     settlement_id: 'salesman_settlements',
     payment_account_id: 'accounts',
+  },
+  supply_master: {
+    town_id: 'towns',
+    delivery_person_id: 'deliverymen',
+  },
+  supply_invoice_links: {
+    supply_id: 'supply_master',
+    invoice_id: 'sales',
+  },
+  supply_audit_log: {
+    supply_id: 'supply_master',
   },
   salesman_settlements: {
     salesman_id: 'salesmen',

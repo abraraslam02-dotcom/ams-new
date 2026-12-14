@@ -39,6 +39,7 @@ export const WINDOWS_PERMANENT_DB_DIR = 'D:\\AbrarMedical\\Data';
 export const WINDOWS_PERMANENT_BACKUP_DIR = 'D:\\AbrarMedical\\Backups';
 export const LEGACY_WINDOWS_DB_PATH = 'D:\\AbrarMedicalStore\\Database\\ams_medical.db';
 export const LEGACY_LINUX_DB_PATH = path.resolve(workspaceRoot, 'data', 'ams_medical.db');
+export const LEGACY_LINUX_ROOT_DB_PATH = path.resolve(workspaceRoot, 'ams_medical.db');
 
 export function isTemporaryStoragePath(candidatePath: string): boolean {
   const rawForward = String(candidatePath || '').replace(/\\/g, '/').toLowerCase();
@@ -183,6 +184,7 @@ export const config = {
   seedDatabasePath: LEGACY_LINUX_DB_PATH,
   legacyWindowsDatabasePath: LEGACY_WINDOWS_DB_PATH,
   legacyLinuxDatabasePath: LEGACY_LINUX_DB_PATH,
+  legacyLinuxRootDatabasePath: LEGACY_LINUX_ROOT_DB_PATH,
   databasePath: permanentDatabasePath,
   primaryDatabaseDir: path.dirname(permanentDatabasePath),
   primaryBackupDir: permanentBackupDirectory,

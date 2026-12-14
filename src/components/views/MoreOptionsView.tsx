@@ -83,6 +83,12 @@ const FIELD_DEFINITIONS: FieldDefinition[] = [
   { key: 'salesman_name', label: 'Salesman Name', desc: 'Assigned counter pharmacist or salesman', category: 'customer' },
   { key: 'deliveryman_name', label: 'Deliveryman & Status', desc: 'Assigned delivery staff and dispatch status', category: 'customer' },
   { key: 'document_status', label: 'Document Status', desc: 'Completed / Cancelled status indicator', category: 'customer' },
+  { key: 'show_supply_number', label: 'Show Supply Number', desc: 'Display assigned Supply Number (e.g. SUP-001) on invoice', category: 'customer' },
+  { key: 'show_supply_date', label: 'Show Supply Date', desc: 'Display Supply Date on grouped invoices', category: 'customer' },
+  { key: 'show_supply_town', label: 'Show Supply Town', desc: 'Display Town assigned on the Supply Sheet', category: 'customer' },
+  { key: 'show_supply_van', label: 'Show Van Number', desc: 'Display Van / Vehicle number allocated to the Supply', category: 'customer' },
+  { key: 'show_supply_delivery_person', label: 'Show Delivery Person', desc: 'Display Delivery Person assigned to the Supply', category: 'customer' },
+  { key: 'show_supply_sequence', label: 'Show Supply Invoice Sequence', desc: 'Display sequence position (e.g. Supply Invoice: 1 of 10)', category: 'customer' },
 
   // 3. Item Table & Line Details
   { key: 'serial_number', label: 'Serial # Column', desc: 'Row sequence number column (1, 2, 3...)', category: 'item_table' },

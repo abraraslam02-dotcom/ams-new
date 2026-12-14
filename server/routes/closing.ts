@@ -5,6 +5,10 @@ import { getDatabase } from '../db/connection.ts';
 import { recalculateAccountBalance } from './accounts.ts';
 import { parsePacking, round2 } from './purchases.ts';
 import { triggerPreChangeBackupIfEnabled } from '../services/backupService.ts';
+import {
+  finalizeFinancialSnapshotInternal,
+  recordFinancialAuditEvent,
+} from '../services/financialPositionService.ts';
 
 export const closingRouter = Router();
 
@@ -1505,12 +1509,36 @@ closingRouter.post('/daily/execute', (req: Request, res: Response) => {
 
     const created = db.prepare('SELECT * FROM financial_closings WHERE id = ?').get(createdClosingId);
 
+    // Non-blocking sync to Financial Position Daily Snapshot
+    let financialSnapshot: Record<string, unknown> | null = null;
+    try {
+      const existingSnap = db
+        .prepare("SELECT * FROM financial_daily_snapshots WHERE DATE(closing_date) = DATE(?) AND status = 'FINALIZED' LIMIT 1")
+        .get(targetDate) as Record<string, unknown> | undefined;
+      if (!existingSnap) {
+        db.transaction(() => {
+          financialSnapshot = finalizeFinancialSnapshotInternal(db, {
+            closingDate: targetDate,
+            financialClosingId: createdClosingId,
+            notes: notes || `Auto-captured from Daily Closing ${closingCode}`,
+            username,
+            userRole,
+          });
+        })();
+      } else {
+        financialSnapshot = existingSnap;
+      }
+    } catch (snapErr) {
+      console.warn('[Closing->FinancialSnapshot] Non-fatal snapshot capture error:', snapErr);
+    }
+
     return res.status(201).json({
       success: true,
       message: `Daily Closing ${closingCode} for ${targetDate} completed successfully.`,
       closing_id: createdClosingId,
       closing_code: closingCode,
       closing: created,
+      financialSnapshot,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -2666,6 +2694,32 @@ closingRouter.post('/:id/reopen', (req: Request, res: Response) => {
     });
 
     tx();
+
+    // Also reopen any linked financial_daily_snapshots row cleanly
+    try {
+      const linkedSnaps = db
+        .prepare(
+          `SELECT id, closing_date FROM financial_daily_snapshots
+           WHERE status != 'REOPENED' AND (financial_closing_id = ? OR DATE(closing_date) BETWEEN DATE(?) AND DATE(?))`
+        )
+        .all(id, String(existing.period_start_date), String(existing.period_end_date)) as Array<{ id: number; closing_date: string }>;
+      for (const ls of linkedSnaps) {
+        db.prepare(
+          `UPDATE financial_daily_snapshots SET status = 'REOPENED', reopened_by = ?, reopened_at = datetime('now','localtime'), reopen_reason = ?, updated_at = datetime('now','localtime') WHERE id = ?`
+        ).run(username, `Reopened via Closing ${existing.closing_code}: ${reason}`, ls.id);
+        recordFinancialAuditEvent(db, {
+          eventType: 'SNAPSHOT_REOPENED',
+          entityType: 'financial_daily_snapshots',
+          entityId: ls.id,
+          businessDate: ls.closing_date,
+          reason: `Reopened via Closing ${existing.closing_code}: ${reason}`,
+          performedBy: username,
+          performedByRole: userRole,
+        });
+      }
+    } catch (reopenSnapErr) {
+      console.warn('[Closing Reopen->FinancialSnapshot] Non-fatal error:', reopenSnapErr);
+    }
 
     const updated = db.prepare('SELECT * FROM financial_closings WHERE id = ?').get(id);
 

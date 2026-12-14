@@ -60,8 +60,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     'OPTION_A_TRANSACTIONS_ONLY'
   );
   const [resetPreview, setResetPreview] = useState<Record<string, any> | null>(null);
-  const [resetOtpRequested, setResetOtpRequested] = useState(false);
-  const [resetOtpCode, setResetOtpCode] = useState('');
+  const [superAdminPassword, setSuperAdminPassword] = useState('');
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [executingReset, setExecutingReset] = useState(false);
 
@@ -521,28 +520,16 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     }
   };
 
-  // Part 11 & 12: Master Reset (Option A & Option B)
-  const handleRequestResetOtp = async () => {
-    try {
-      const res = await fetch('/api/enhancements/master-reset/request-code', {
-        method: 'POST',
-        headers: getAuthHeaders(true),
-        body: JSON.stringify({ reset_mode: resetMode }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to send reset OTP');
-      setResetOtpRequested(true);
-      setBanner({
-        type: 'info',
-        message: data.message || `6-digit Master Reset Code sent to Super Admin (${superAdminEmail}).`,
-      });
-    } catch (err: unknown) {
-      setBanner({ type: 'error', message: err instanceof Error ? err.message : 'Failed to request code' });
-    }
-  };
-
+  // Part 11 & 12: Master Reset (Option A & Option B) — Protected by Super Admin Password
   const handleExecuteMasterReset = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!superAdminPassword.trim()) {
+      setBanner({
+        type: 'error',
+        message: 'Please enter the Super Admin password to authorize Master Reset.',
+      });
+      return;
+    }
     if (resetConfirmText.trim() !== 'RESET ALL DATA') {
       setBanner({
         type: 'error',
@@ -557,7 +544,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
         headers: getAuthHeaders(true),
         body: JSON.stringify({
           reset_mode: resetMode,
-          verification_code: resetOtpCode.trim(),
+          super_admin_password: superAdminPassword,
           confirmation_text: resetConfirmText.trim(),
         }),
       });
@@ -571,8 +558,7 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
         type: 'success',
         message: `${data.message} Pre-reset backup saved as: ${data.pre_reset_backup?.file_name || 'Verified .db'}`,
       });
-      setResetOtpRequested(false);
-      setResetOtpCode('');
+      setSuperAdminPassword('');
       setResetConfirmText('');
       await loadBackupSettingsAndLogs();
       onDataChanged?.();
@@ -1022,75 +1008,64 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
             </div>
           </div>
 
-          {/* Step 1 & Step 2 Verification */}
+          {/* Super Admin Password Verification & Confirmation */}
           <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h4 className="text-xs font-extrabold uppercase text-slate-800">
-                  Super Admin Email Verification & Confirmation
+                <h4 className="text-xs font-extrabold uppercase text-slate-800 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-rose-600" />
+                  <span>Super Admin Password Confirmation</span>
                 </h4>
-                <p className="text-[11px] text-slate-500">
-                  Verification code is sent to <strong>{superAdminEmail}</strong> (valid for 5 minutes, single-use, max 5 attempts).
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Enter the active Super Admin account password and type <code className="text-rose-600 font-semibold">RESET ALL DATA</code> to execute Master Reset offline (no email code required).
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleRequestResetOtp}
-                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-              >
-                <Mail className="w-3.5 h-3.5 text-emerald-400" />
-                {resetOtpRequested
-                  ? 'Resend 6-Digit Verification Code'
-                  : 'Send 6-Digit Verification Code to Super Admin'}
-              </button>
             </div>
 
-            {resetOtpRequested && (
-              <form onSubmit={handleExecuteMasterReset} className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
-                <div>
-                  <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
-                    6-Digit Email Verification Code *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={6}
-                    value={resetOtpCode}
-                    onChange={(e) => setResetOtpCode(e.target.value)}
-                    placeholder="Enter 6-digit code"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono font-bold tracking-widest"
-                  />
-                </div>
+            <form onSubmit={handleExecuteMasterReset} className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-slate-200">
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                  Super Admin Password *
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={superAdminPassword}
+                  onChange={(e) => setSuperAdminPassword(e.target.value)}
+                  placeholder="Enter Super Admin password"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-medium"
+                />
+              </div>
 
-                <div>
-                  <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
-                    Type <code className="text-rose-600">RESET ALL DATA</code> *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={resetConfirmText}
-                    onChange={(e) => setResetConfirmText(e.target.value)}
-                    placeholder="RESET ALL DATA"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono font-bold"
-                  />
-                </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-700 mb-1">
+                  Type <code className="text-rose-600">RESET ALL DATA</code> *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={resetConfirmText}
+                  onChange={(e) => setResetConfirmText(e.target.value)}
+                  placeholder="RESET ALL DATA"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono font-bold"
+                />
+              </div>
 
-                <div className="flex items-end">
-                  <button
-                    type="submit"
-                    disabled={executingReset}
-                    className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs shadow-md cursor-pointer"
-                  >
-                    {executingReset
-                      ? 'Backing Up & Resetting...'
-                      : `Execute ${
-                          resetMode === 'OPTION_B_COMPLETE_RESET' ? 'Option B Complete Reset' : 'Option A Transaction Reset'
-                        }`}
-                  </button>
-                </div>
-              </form>
-            )}
+              <div className="flex items-end">
+                <button
+                  type="submit"
+                  disabled={executingReset}
+                  className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs shadow-md cursor-pointer disabled:opacity-50"
+                >
+                  {executingReset
+                    ? 'Backing Up & Resetting...'
+                    : `Execute ${
+                        resetMode === 'OPTION_B_COMPLETE_RESET' ? 'Option B Complete Reset' : 'Option A Transaction Reset'
+                      }`}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

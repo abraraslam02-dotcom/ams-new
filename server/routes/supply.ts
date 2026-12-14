@@ -23,8 +23,10 @@ import {
   getSalesmanLinkedRecordCount,
 } from '../utils/salesmanCodeGenerator.ts';
 import { assertPeriodOpen } from '../utils/periodLock.ts';
+import { supplyInvoicesRouter } from './supplyInvoices.ts';
 
 export const supplyRouter = Router();
+supplyRouter.use('/invoice-supplies', supplyInvoicesRouter);
 
 function getSystemAccountId(accountCode: string): number {
   const db = getDatabase();

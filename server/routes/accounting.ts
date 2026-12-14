@@ -11,6 +11,7 @@ import {
   findDuplicateLedgerEntriesInCloudBatches,
   resolveDuplicateLedgerEntries,
 } from '../services/ledgerIntegrityService.ts';
+import { flagAffectedSnapshotsForBackdatedDate } from '../services/financialPositionService.ts';
 
 export const accountingRouter = Router();
 
@@ -847,6 +848,18 @@ accountingRouter.post('/vouchers', (req: Request, res: Response) => {
       .prepare('SELECT * FROM accounting_voucher_lines WHERE voucher_id = ? ORDER BY line_order ASC')
       .all(voucherId);
 
+    if (created?.status === 'posted') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(created.voucher_date || ''),
+        `Accounting Voucher (${created.voucher_type})`,
+        `Voucher ${created.voucher_number} (Rs. ${created.total_debit})`,
+        'accounting_vouchers',
+        voucherId,
+        Number(created.total_debit || 0),
+        req.user?.username || 'System'
+      );
+    }
+
     return res.status(201).json({
       success: true,
       message:
@@ -978,6 +991,18 @@ accountingRouter.put('/vouchers/:id', (req: Request, res: Response) => {
       .prepare('SELECT * FROM accounting_voucher_lines WHERE voucher_id = ? ORDER BY line_order ASC')
       .all(voucherId);
 
+    if (updated?.status === 'posted') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(updated.voucher_date || ''),
+        `Accounting Voucher (${updated.voucher_type})`,
+        `Updated Voucher ${updated.voucher_number} (Rs. ${updated.total_debit})`,
+        'accounting_vouchers',
+        voucherId,
+        Number(updated.total_debit || 0),
+        req.user?.username || 'System'
+      );
+    }
+
     return res.json({
       success: true,
       message:
@@ -1012,6 +1037,16 @@ accountingRouter.post('/vouchers/:id/post', (req: Request, res: Response) => {
     const lines = db
       .prepare('SELECT * FROM accounting_voucher_lines WHERE voucher_id = ? ORDER BY line_order ASC')
       .all(voucherId);
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(updated?.voucher_date || ''),
+      `Accounting Voucher (${updated?.voucher_type || 'JV'})`,
+      `Posted Voucher ${updated?.voucher_number} (Rs. ${updated?.total_debit})`,
+      'accounting_vouchers',
+      voucherId,
+      Number(updated?.total_debit || 0),
+      req.user?.username || 'System'
+    );
 
     return res.json({
       success: true,

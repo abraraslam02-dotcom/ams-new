@@ -80,7 +80,7 @@ export const PERMISSION_MODULES: Array<{ key: string; label: string; description
   { key: 'payroll_reports', label: 'Payroll: HR & Payroll Reports', description: 'View, print, and export all 25 Employee, Attendance, and Payroll reports' },
 ];
 
-let tablesInitialized = false;
+const initializedDbHandles = new WeakSet<Database.Database>();
 
 /**
  * Ensures all user, session, permission, and password recovery tables exist.
@@ -88,7 +88,7 @@ let tablesInitialized = false;
  */
 export function ensureAuthTables(db: Database.Database): void {
   try {
-    if (!tablesInitialized) {
+    if (!initializedDbHandles.has(db)) {
       // 1. Users Table
       db.exec(`
         CREATE TABLE IF NOT EXISTS users (
@@ -179,21 +179,30 @@ export function ensureAuthTables(db: Database.Database): void {
       `);
 
       // 6. Ensure Company Settings has recovery email & More Options columns, and users has offline PBKDF2 verifier columns
-      const ensureCol = (table: string, colName: string, colDef: string) => {
+      const ensureCol = (table: string, colName: string, colDef: string): boolean => {
+        const tableExists = db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1")
+          .get(table);
+        if (!tableExists) {
+          return false;
+        }
         const cols = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
         if (!cols.some((c) => c.name === colName)) {
           db.exec(`ALTER TABLE "${table}" ADD COLUMN ${colName} ${colDef};`);
         }
+        return true;
       };
 
-      ensureCol('company_settings', 'super_admin_recovery_email', "TEXT DEFAULT 'abrar.aslam02@gmail.com'");
-      ensureCol('company_settings', 'sales_invoice_more_options_json', "TEXT DEFAULT '{}'");
-      ensureCol('company_settings', 'invoice_subtitle', "TEXT DEFAULT ''");
-      ensureCol('company_settings', 'custom_invoice_heading', "TEXT DEFAULT ''");
-      ensureCol('users', 'offline_verifier_salt', 'TEXT');
-      ensureCol('users', 'offline_verifier_hash', 'TEXT');
+      const cs1 = ensureCol('company_settings', 'super_admin_recovery_email', "TEXT DEFAULT 'abrar.aslam02@gmail.com'");
+      const cs2 = ensureCol('company_settings', 'sales_invoice_more_options_json', "TEXT DEFAULT '{}'");
+      const cs3 = ensureCol('company_settings', 'invoice_subtitle', "TEXT DEFAULT ''");
+      const cs4 = ensureCol('company_settings', 'custom_invoice_heading', "TEXT DEFAULT ''");
+      const u1 = ensureCol('users', 'offline_verifier_salt', 'TEXT');
+      const u2 = ensureCol('users', 'offline_verifier_hash', 'TEXT');
 
-      tablesInitialized = true;
+      if (cs1 && cs2 && cs3 && cs4 && u1 && u2) {
+        initializedDbHandles.add(db);
+      }
     }
 
     // 7. Always verify Default Super Admin Account exists (even if cloud snapshot restore wiped users)

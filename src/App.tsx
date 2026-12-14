@@ -26,6 +26,8 @@ import { LedgersWorkspaceView } from './components/accounting/LedgersWorkspaceVi
 import { AdvanceTaxAccountingView } from './components/accounting/AdvanceTaxAccountingView';
 import { FinancialReportsView } from './components/accounting/FinancialReportsView';
 import { CommitteeManagementView } from './components/accounting/CommitteeManagementView';
+import { LoansInvestmentsManagementView } from './components/accounting/LoansInvestmentsManagementView';
+import { ChequeManagementView } from './components/accounting/ChequeManagementView';
 import {
   QuickAccountShortcutsModal,
   QuickShortcutAction,
@@ -50,6 +52,10 @@ import {
   ClosingManagementWorkspace,
   ClosingTabId,
 } from './components/closing/ClosingManagementWorkspace';
+import {
+  FinancialPositionWorkspace,
+  NAV_TAB_TO_FIN_POS_TAB,
+} from './components/financial/FinancialPositionWorkspace';
 import {
   PayrollHRWorkspace,
   PayrollTabId,
@@ -243,6 +249,13 @@ function AppContent() {
       ) {
         return hasPermission('items');
       }
+      if (tab.startsWith('fin-pos-')) {
+        return (
+          hasPermission('closing') ||
+          hasPermission('accounts') ||
+          hasPermission('reports')
+        );
+      }
       if (
         tab.startsWith('party-') ||
         tab.startsWith('accounts') ||
@@ -254,6 +267,7 @@ function AppContent() {
         tab === 'recovery-sheet' ||
         tab === 'supplier-payments' ||
         tab === 'local-udhar-register' ||
+        tab === 'cheque-management' ||
         tab === 'staff-salesmen'
       ) {
         return (
@@ -787,6 +801,10 @@ function AppContent() {
         return { title: 'Invoice Tax History — Advance Tax Audit Trail', crumbs: ['Financial Management', 'Invoice Tax History'] };
       case 'committee-management':
         return { title: 'Committee (BC) Management — Daily Installments & Ledger', crumbs: ['Financial Management', 'Committee Management'] };
+      case 'loans-investments-management':
+        return { title: 'Loans & Investments Management — Running Finance & Investor Ledger', crumbs: ['Financial Management', 'Loans & Investments'] };
+      case 'cheque-management':
+        return { title: 'Cheque & PDC Register — Post-Dated Cheques, Clearing & Bounce Management', crumbs: ['Financial Management', 'Cheque & PDC Register'] };
 
       // F. INVENTORY & WAREHOUSE
       case 'inventory-overview':
@@ -939,6 +957,68 @@ function AppContent() {
           crumbs: ['Closing Management', 'Reopen Closed Period'],
         };
 
+      // J2. FINANCIAL POSITION & BUSINESS GROWTH
+      case 'fin-pos-dashboard':
+        return {
+          title: 'Financial Dashboard — Assets, Liabilities, Net Worth & Profit Overview',
+          crumbs: ['Financial Position & Growth', 'Financial Dashboard'],
+        };
+      case 'fin-pos-assets':
+        return {
+          title: 'Assets Register — Fixed Assets, Equipment, Advances & Cash/Stock Summary',
+          crumbs: ['Financial Position & Growth', 'Assets Register'],
+        };
+      case 'fin-pos-liabilities':
+        return {
+          title: 'Liabilities Register — Payables, Running Finance, Investor & Other Obligations',
+          crumbs: ['Financial Position & Growth', 'Liabilities Register'],
+        };
+      case 'fin-pos-daily':
+        return {
+          title: 'Daily Financial Position — Balance Sheet & Weighted Average Cost Stock Valuation',
+          crumbs: ['Financial Position & Growth', 'Daily Financial Position'],
+        };
+      case 'fin-pos-pnl':
+        return {
+          title: 'Profit & Loss Statement — Accrual Gross Profit, Operating Expenses & Net Profit',
+          crumbs: ['Financial Position & Growth', 'Profit & Loss'],
+        };
+      case 'fin-pos-cash-flow':
+        return {
+          title: 'Cash Flow Statement — Inflows, Outflows, Internal Transfers & GL Reconciliation',
+          crumbs: ['Financial Position & Growth', 'Cash Flow'],
+        };
+      case 'fin-pos-daily-comparison':
+        return {
+          title: 'Daily Comparison — Side-by-Side Financial Position & Variance Analysis',
+          crumbs: ['Financial Position & Growth', 'Daily Comparison'],
+        };
+      case 'fin-pos-monthly-growth':
+        return {
+          title: 'Monthly Growth — Revenue, Net Profit & Net Worth Trajectory',
+          crumbs: ['Financial Position & Growth', 'Monthly Growth'],
+        };
+      case 'fin-pos-yearly-growth':
+        return {
+          title: 'Yearly Growth — Annual Net Worth Progression & Retained Earnings',
+          crumbs: ['Financial Position & Growth', 'Yearly Growth'],
+        };
+      case 'fin-pos-historical':
+        return {
+          title: 'Historical Financial Position — As-Of Date Ledger & Inventory Reconstruction',
+          crumbs: ['Financial Position & Growth', 'Historical Position'],
+        };
+      case 'fin-pos-closing':
+        return {
+          title: 'Financial Closing — Snapshot Verification, Backdated Reconciliation & Locks',
+          crumbs: ['Financial Position & Growth', 'Financial Closing'],
+        };
+      case 'fin-pos-audit':
+        return {
+          title: 'Financial Audit & Adjustments — Integrity Checks, Opening Capital & GL Entries',
+          crumbs: ['Financial Position & Growth', 'Audit & Adjustments'],
+        };
+
       // K. PAYROLL & EMPLOYEE MANAGEMENT
       case 'payroll-dashboard':
         return {
@@ -989,6 +1069,12 @@ function AppContent() {
         return {
           title: 'Payroll & HR Reports — Complete Suite of 25 Employee, Attendance & Salary Reports',
           crumbs: ['Payroll & HR', '25 Reports'],
+        };
+
+      case 'supply-invoice-register':
+        return {
+          title: 'Invoice Supply Numbering & Grouping Register (Manual & Auto SUP-###)',
+          crumbs: ['Supply & Distribution', 'Invoice Supplies (SUP)'],
         };
 
       // L. MEDICAL REPRESENTATIVE (MR) MANAGEMENT
@@ -1452,6 +1538,8 @@ function AppContent() {
                 />
               )}
               {activeTab === 'committee-management' && <CommitteeManagementView />}
+              {activeTab === 'loans-investments-management' && <LoansInvestmentsManagementView />}
+              {activeTab === 'cheque-management' && <ChequeManagementView />}
               {(activeTab === 'ledger-customer' || activeTab === 'party-ledger') && (
                 <LedgersWorkspaceView
                   initialTab="customer"
@@ -1802,6 +1890,14 @@ function AppContent() {
               {activeTab.startsWith('closing-') && (
                 <ClosingManagementWorkspace
                   initialTab={activeTab as ClosingTabId}
+                  onNavigateTab={handleSelectTab}
+                />
+              )}
+
+              {/* FINANCIAL POSITION & BUSINESS GROWTH */}
+              {activeTab.startsWith('fin-pos-') && (
+                <FinancialPositionWorkspace
+                  initialTab={NAV_TAB_TO_FIN_POS_TAB[activeTab] || 'dashboard'}
                   onNavigateTab={handleSelectTab}
                 />
               )}

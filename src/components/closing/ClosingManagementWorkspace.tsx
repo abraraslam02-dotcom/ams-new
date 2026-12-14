@@ -36,6 +36,7 @@ import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
 import { NavTabId } from '../layout/Sidebar';
 import { ReportZoomWrapper } from '../common/PreviewZoomControls';
 import { formatAppDate, formatAppDateTime, getPakistanDateISO } from '../../utils/formatters';
+import type { FinancialClosingPreviewResponse } from '../../types/financialPosition';
 
 export type ClosingTabId =
   | 'closing-daily'
@@ -84,6 +85,8 @@ export const ClosingManagementWorkspace: React.FC<ClosingManagementWorkspaceProp
   const [discrepancyReason, setDiscrepancyReason] = useState<string>('');
   const [dailyNotes, setDailyNotes] = useState<string>('');
   const [postDiscrepancyEntry, setPostDiscrepancyEntry] = useState<boolean>(false);
+  const [finPosPreview, setFinPosPreview] = useState<FinancialClosingPreviewResponse | null>(null);
+  const [finPosFinalizing, setFinPosFinalizing] = useState<boolean>(false);
 
   // 2. Monthly Closing state
   const currentMonthStr = todayStr.slice(0, 7);
@@ -187,8 +190,12 @@ export const ClosingManagementWorkspace: React.FC<ClosingManagementWorkspaceProp
     setLoading(true);
     setMessage(null);
     try {
-      const res = await api.previewDailyClosing(dateToLoad);
+      const [res, fpRes] = await Promise.all([
+        api.previewDailyClosing(dateToLoad),
+        api.getFinancialClosingPreview(dateToLoad).catch(() => null),
+      ]);
       setDailyData(res);
+      setFinPosPreview(fpRes);
       if (res?.existing_closing) {
         setActualPhysicalCash(String(res.existing_closing.actual_physical_cash ?? res.expected_cash ?? 0));
         setDiscrepancyReason(res.existing_closing.cash_discrepancy_reason || '');
@@ -201,6 +208,32 @@ export const ClosingManagementWorkspace: React.FC<ClosingManagementWorkspaceProp
       setMessage({ type: 'error', text: err.message || 'Failed to calculate daily closing preview.' });
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleFinalizeFinancialPositionFromDaily = async () => {
+    if (!canPerformClosing) {
+      setMessage({ type: 'error', text: 'You do not have permission to finalize financial position closing.' });
+      return;
+    }
+    setFinPosFinalizing(true);
+    setMessage(null);
+    try {
+      const res = await api.finalizeFinancialSnapshot({
+        date: dailyDate,
+        notes: dailyNotes.trim() || `Finalized from Daily Closing (${dailyDate})`,
+        financial_closing_id: dailyData?.existing_closing?.id || null,
+      });
+      setMessage({
+        type: 'success',
+        text: res.message || `Financial Position Snapshot finalized for ${formatAppDate(dailyDate)}.`,
+      });
+      const fpRes = await api.getFinancialClosingPreview(dailyDate).catch(() => null);
+      setFinPosPreview(fpRes);
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err.message || 'Failed to finalize financial position snapshot.' });
+    } finally {
+      setFinPosFinalizing(false);
     }
   };
 
@@ -1097,6 +1130,126 @@ export const ClosingManagementWorkspace: React.FC<ClosingManagementWorkspaceProp
                 </table>
               </div>
             </div>
+
+            {/* Embedded FINANCIAL POSITION CLOSING Section */}
+            {finPosPreview && (
+              <div className="bg-white rounded-xl border border-emerald-200 shadow-sm p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-5 h-5 text-emerald-700" />
+                      <h4 className="text-sm font-bold uppercase tracking-wide text-slate-900">
+                        Financial Position Closing
+                      </h4>
+                      <span
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded border ${
+                          finPosPreview.existingSnapshot?.status === 'FINALIZED'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : finPosPreview.existingSnapshot?.status === 'RECONCILIATION_REQUIRED'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-slate-50 text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        {finPosPreview.existingSnapshot?.status || 'NOT FINALIZED'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Daily Balance Sheet, Weighted Average Cost (WAC) Stock Valuation & Net Worth snapshot for {formatAppDate(dailyDate)}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 no-print">
+                    {onNavigateTab && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateTab('fin-pos-closing')}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <span>Open Financial Closing</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {!finPosPreview.existingSnapshot && canPerformClosing && (
+                      <button
+                        type="button"
+                        onClick={handleFinalizeFinancialPositionFromDaily}
+                        disabled={finPosFinalizing}
+                        className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>{finPosFinalizing ? 'Finalizing...' : 'Finalize Financial Position'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {finPosPreview.existingSnapshot?.status === 'RECONCILIATION_REQUIRED' && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-2">
+                    <span>
+                      <strong>Backdated change detected:</strong>{' '}
+                      {finPosPreview.existingSnapshot.backdated_warning || 'Transactions after closing require snapshot reconciliation.'}
+                    </span>
+                    {onNavigateTab && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateTab('fin-pos-closing')}
+                        className="px-2.5 py-1 rounded bg-amber-700 text-white font-semibold whitespace-nowrap shrink-0"
+                      >
+                        Resolve in Financial Closing
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Assets</div>
+                    <div className="text-base font-bold text-slate-900 mt-1 tabular-nums">
+                      {fmtCurrency(finPosPreview.previewPosition.assets.totalAssets)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Stock Value (WAC)</div>
+                    <div className="text-base font-bold text-slate-900 mt-1 tabular-nums">
+                      {fmtCurrency(finPosPreview.previewPosition.assets.inventoryStockValue)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Liabilities</div>
+                    <div className="text-base font-bold text-rose-700 mt-1 tabular-nums">
+                      {fmtCurrency(finPosPreview.previewPosition.liabilities.totalLiabilities)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">Net Worth</div>
+                    <div className="text-base font-bold text-emerald-900 mt-1 tabular-nums">
+                      {fmtCurrency(finPosPreview.previewPosition.netWorth.netWorth)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Daily Net Profit</div>
+                    <div
+                      className={`text-base font-bold mt-1 tabular-nums ${
+                        finPosPreview.dailyPnl.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    >
+                      {fmtCurrency(finPosPreview.dailyPnl.netProfit)}
+                    </div>
+                  </div>
+                </div>
+
+                {finPosPreview.warnings.length > 0 && (
+                  <div className="text-xs text-amber-800 bg-amber-50/70 border border-amber-200 rounded-lg px-3 py-2 space-y-1">
+                    {finPosPreview.warnings.map((w, idx) => (
+                      <div key={idx} className="flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
         </ReportZoomWrapper>

@@ -328,6 +328,12 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
   const showSalesman = activeVisibility.salesman_name !== false;
   const showDeliveryman = activeVisibility.deliveryman_name !== false;
   const showDocumentStatus = activeVisibility.document_status !== false;
+  const showSupplyNumber = activeVisibility.show_supply_number !== false;
+  const showSupplyDate = activeVisibility.show_supply_date !== false;
+  const showSupplyTown = activeVisibility.show_supply_town !== false;
+  const showSupplyVan = activeVisibility.show_supply_van !== false;
+  const showSupplyDeliveryPerson = activeVisibility.show_supply_delivery_person !== false;
+  const showSupplySequence = activeVisibility.show_supply_sequence !== false;
 
   const showSerialNumber = activeVisibility.serial_number !== false;
   const showItemCompany = activeVisibility.item_company !== false;
@@ -401,6 +407,20 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
         font_size_scale: fontSizeScale,
         field_visibility_json: JSON.stringify(fields),
       });
+      if (Object.keys(sessionOverrides).length > 0) {
+        try {
+          await api.updateSalesInvoiceMoreOptions({
+            visibility: {
+              [isThermal ? 'thermal' : 'a4']: {
+                ...baseVisibility,
+                ...sessionOverrides,
+              },
+            },
+          });
+        } catch {
+          // Non-Super-Admin users still save local company defaults cleanly
+        }
+      }
       setSaveFeedback('Saved as Store Default');
       setTimeout(() => setSaveFeedback(null), 3000);
     } catch (err: any) {
@@ -428,6 +448,12 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
       showDeliveryman: ['deliveryman_name'],
       showSignature: ['signature_line'],
       showFooter: ['footer_note'],
+      showSupplyNumber: ['show_supply_number'],
+      showSupplyDate: ['show_supply_date'],
+      showSupplyTown: ['show_supply_town'],
+      showSupplyVan: ['show_supply_van'],
+      showSupplyDeliveryPerson: ['show_supply_delivery_person'],
+      showSupplySequence: ['show_supply_sequence'],
     };
     const mappedKeys = mapping[key];
     if (mappedKeys && mappedKeys.length > 0) {
@@ -819,6 +845,12 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                 { key: 'showPreviousBalance', label: 'Previous Balance', checked: showPrevBalance },
                 { key: 'showSalesman', label: 'Salesman Name', checked: showSalesman },
                 { key: 'showDeliveryman', label: 'Deliveryman Name', checked: showDeliveryman },
+                { key: 'showSupplyNumber', label: 'Supply Number', checked: showSupplyNumber },
+                { key: 'showSupplyDate', label: 'Supply Date', checked: showSupplyDate },
+                { key: 'showSupplyTown', label: 'Supply Town', checked: showSupplyTown },
+                { key: 'showSupplyVan', label: 'Van Number', checked: showSupplyVan },
+                { key: 'showSupplyDeliveryPerson', label: 'Delivery Person', checked: showSupplyDeliveryPerson },
+                { key: 'showSupplySequence', label: 'Supply Sequence', checked: showSupplySequence },
                 { key: 'showSignature', label: 'Authorized Signature', checked: showSignature },
                 { key: 'showFooter', label: 'Footer Note', checked: showFooterNote },
                 { key: 'showAccountingVerification', label: 'GL Journal Proof', checked: Boolean(fields.showAccountingVerification) },
@@ -1018,7 +1050,6 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                         {showStorePhone && storePhone ? (
                           <>
                             Phone: <span className="font-semibold text-slate-900">{storePhone}</span>
-                            {storeMobile ? ` · Mobile: ${storeMobile}` : ''}
                           </>
                         ) : null}
                         {showDrugLicense && drugLicense
@@ -1070,6 +1101,53 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                       Orig. Invoice: <strong>{docRecord.original_invoice_number}</strong>
                     </div>
                   )}
+                  {!isReturn &&
+                    docRecord.supply_no &&
+                    (showSupplyNumber ||
+                      showSupplyDate ||
+                      showSupplyTown ||
+                      showSupplyVan ||
+                      showSupplyDeliveryPerson ||
+                      showSupplySequence) && (
+                      <div
+                        style={{ fontSize: sz(Math.max(10.5, activeLayout.header_meta_font_px - 1)) }}
+                        className="mt-1.5 pt-1.5 border-t border-slate-300 text-slate-800 space-y-0.5 leading-snug"
+                      >
+                        {showSupplyNumber && docRecord.supply_no && (
+                          <div className="font-mono">
+                            Supply No: <span className="font-black text-slate-950">{docRecord.supply_no}</span>
+                          </div>
+                        )}
+                        {showSupplyDate && docRecord.supply_date && (
+                          <div>
+                            Supply Date: <span className="font-semibold text-slate-950">{formatAppDate(docRecord.supply_date)}</span>
+                          </div>
+                        )}
+                        {showSupplyTown && docRecord.supply_town_name && (
+                          <div>
+                            Town: <span className="font-semibold text-slate-950">{docRecord.supply_town_name}</span>
+                          </div>
+                        )}
+                        {showSupplyVan && docRecord.supply_van_number && (
+                          <div>
+                            Van: <span className="font-mono font-semibold text-slate-950">{docRecord.supply_van_number}</span>
+                          </div>
+                        )}
+                        {showSupplyDeliveryPerson && docRecord.supply_delivery_person && (
+                          <div>
+                            Delivery Person: <span className="font-semibold text-slate-950">{docRecord.supply_delivery_person}</span>
+                          </div>
+                        )}
+                        {showSupplySequence && Number(docRecord.supply_sequence || 0) > 0 && (
+                          <div className="font-mono">
+                            Supply Invoice:{' '}
+                            <span className="font-bold text-slate-950">
+                              {docRecord.supply_sequence} of {docRecord.supply_total_invoices || docRecord.supply_sequence}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                 </div>
               </div>
 
@@ -1838,7 +1916,6 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                     className="font-semibold text-black leading-snug mt-0.5"
                   >
                     {storePhone}
-                    {storeMobile ? ` / ${storeMobile}` : ''}
                   </div>
                 )}
                 {((showDrugLicense && drugLicense) || (showNtn && ntnNumber)) && (
@@ -1985,6 +2062,66 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                           </td>
                           <td style={metaCellPad} className="border border-black font-bold uppercase">
                             {docRecord.status || 'completed'}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && docRecord.supply_no && showSupplyNumber ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Supply No
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-black font-mono">
+                            {docRecord.supply_no}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && docRecord.supply_no && showSupplyDate && docRecord.supply_date ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Supply Date
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-semibold">
+                            {formatAppDate(docRecord.supply_date)}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && docRecord.supply_no && showSupplyTown && docRecord.supply_town_name ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Town
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-bold">
+                            {docRecord.supply_town_name}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && docRecord.supply_no && showSupplyVan && docRecord.supply_van_number ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Van No
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-mono font-bold">
+                            {docRecord.supply_van_number}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && docRecord.supply_no && showSupplyDeliveryPerson && docRecord.supply_delivery_person ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Del. Person
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-semibold">
+                            {docRecord.supply_delivery_person}
+                          </td>
+                        </tr>
+                      ) : null}
+                      {!isReturn && docRecord.supply_no && showSupplySequence && Number(docRecord.supply_sequence || 0) > 0 ? (
+                        <tr>
+                          <td style={metaCellPad} className="border border-black font-semibold whitespace-nowrap">
+                            Supply Inv
+                          </td>
+                          <td style={metaCellPad} className="border border-black font-mono font-bold">
+                            {docRecord.supply_sequence} of {docRecord.supply_total_invoices || docRecord.supply_sequence}
                           </td>
                         </tr>
                       ) : null}

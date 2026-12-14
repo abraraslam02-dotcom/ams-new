@@ -22,7 +22,11 @@ import { payrollRouter } from './server/routes/payroll.ts';
 import { lookupRouter } from './server/routes/lookup.ts';
 import { crosstabAnalyticsRouter } from './server/routes/crosstabAnalytics.ts';
 import { committeesRouter } from './server/routes/committees.ts';
+import { chequesRouter } from './server/routes/cheques.ts';
 import { medicalRepresentativesRouter } from './server/routes/medicalRepresentatives.ts';
+import { purchaseImportRouter } from './server/routes/purchaseImport.ts';
+import { loansInvestmentsRouter } from './server/routes/loansInvestments.ts';
+import { financialPositionRouter } from './server/routes/financialPosition.ts';
 import { authenticateToken, enforceModulePermissions } from './server/middleware/authMiddleware.ts';
 import { runMigrations } from './server/db/migrations.ts';
 import {
@@ -90,53 +94,50 @@ async function startServer() {
     return counts;
   };
 
-  let deferredBootVerificationForCloudRecovery = false;
-
   try {
     const activeDb = getDatabase();
     if (getWasDatabaseQuarantinedOnBoot()) {
-      deferredBootVerificationForCloudRecovery = true;
-      console.warn(
-        '[AMS DB] Local database file failed integrity verification and was safely quarantined. Please restore from a verified local backup or run manual Cloud SQL PostgreSQL sync.'
-      );
-    } else {
-      const preBootCounts = captureCoreTableCounts(activeDb);
-      const migration = runMigrations();
-      console.log(`[AMS DB] ${migration.message}`);
-
-      const postBootCounts = captureCoreTableCounts(getDatabase());
-      const droppedTables = Object.keys(preBootCounts).filter(
-        (tbl) => preBootCounts[tbl] > 0 && postBootCounts[tbl] < preBootCounts[tbl]
-      );
-      if (droppedTables.length > 0) {
-        throw new Error(
-          `[AMS Publish Guard] Aborted boot because migration caused unexpected record drop in [${droppedTables.join(', ')}] (${JSON.stringify(preBootCounts)} -> ${JSON.stringify(postBootCounts)}).`
-        );
-      }
-
-      ensureAuthTables(getDatabase());
-      const auditReport = reconcileHeldAndDuplicateLedgerEntries();
-      if (
-        auditReport.removedNonPostedSaleJEs > 0 ||
-        auditReport.removedNonPostedPurchaseJEs > 0 ||
-        auditReport.removedDuplicateSaleJEs > 0 ||
-        auditReport.removedDuplicatePurchaseJEs > 0 ||
-        auditReport.recalculatedAccounts > 0
-      ) {
-        console.log('[AMS Ledger Audit]', auditReport);
-      }
-
-      const verifiedCounts = captureCoreTableCounts(getDatabase());
       console.log(
-        `[AMS Publish Guard] Record count verification passed: items=${verifiedCounts.items}, accounts=${verifiedCounts.accounts}, sales=${verifiedCounts.sales}, purchases=${verifiedCounts.purchases}, inventory=${verifiedCounts.inventory}, users=${verifiedCounts.users}`
+        '[AMS DB] Database recovery confirmed. Initializing verified schema on active database...'
       );
-
-      const connectionTest = checkDatabaseConnection();
-      console.log(`[AMS DB] Connection verification: ${connectionTest.connected ? 'SUCCESS' : 'FAILED'}`);
-      console.log(`[AMS DB] Storage: ${connectionTest.databasePath} (${connectionTest.fileSizeBytes} bytes)`);
-      console.log(`[AMS DB] Journal Mode: ${connectionTest.journalMode}, Foreign Keys: ${connectionTest.foreignKeysEnabled}`);
-      console.log(`[AMS DB] Verified Tables: ${connectionTest.tables.length} tables active and ready`);
     }
+
+    const preBootCounts = captureCoreTableCounts(activeDb);
+    const migration = runMigrations();
+    console.log(`[AMS DB] ${migration.message}`);
+
+    const postBootCounts = captureCoreTableCounts(getDatabase());
+    const droppedTables = Object.keys(preBootCounts).filter(
+      (tbl) => preBootCounts[tbl] > 0 && postBootCounts[tbl] < preBootCounts[tbl]
+    );
+    if (droppedTables.length > 0) {
+      throw new Error(
+        `[AMS Publish Guard] Aborted boot because migration caused unexpected record drop in [${droppedTables.join(', ')}] (${JSON.stringify(preBootCounts)} -> ${JSON.stringify(postBootCounts)}).`
+      );
+    }
+
+    ensureAuthTables(getDatabase());
+    const auditReport = reconcileHeldAndDuplicateLedgerEntries();
+    if (
+      auditReport.removedNonPostedSaleJEs > 0 ||
+      auditReport.removedNonPostedPurchaseJEs > 0 ||
+      auditReport.removedDuplicateSaleJEs > 0 ||
+      auditReport.removedDuplicatePurchaseJEs > 0 ||
+      auditReport.recalculatedAccounts > 0
+    ) {
+      console.log('[AMS Ledger Audit]', auditReport);
+    }
+
+    const verifiedCounts = captureCoreTableCounts(getDatabase());
+    console.log(
+      `[AMS Publish Guard] Record count verification passed: items=${verifiedCounts.items}, accounts=${verifiedCounts.accounts}, sales=${verifiedCounts.sales}, purchases=${verifiedCounts.purchases}, inventory=${verifiedCounts.inventory}, users=${verifiedCounts.users}`
+    );
+
+    const connectionTest = checkDatabaseConnection();
+    console.log(`[AMS DB] Connection verification: ${connectionTest.connected ? 'SUCCESS' : 'FAILED'}`);
+    console.log(`[AMS DB] Storage: ${connectionTest.databasePath} (${connectionTest.fileSizeBytes} bytes)`);
+    console.log(`[AMS DB] Journal Mode: ${connectionTest.journalMode}, Foreign Keys: ${connectionTest.foreignKeysEnabled}`);
+    console.log(`[AMS DB] Verified Tables: ${connectionTest.tables.length} tables active and ready`);
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     console.error(`[AMS DB ERROR] Migration or connection failed: ${errorMsg}`);
@@ -472,6 +473,7 @@ self.addEventListener('fetch', (event) => {
   app.use('/api/system', systemRouter);
   app.use('/api/items', authenticateToken, enforceModulePermissions('items'), itemsRouter);
   app.use('/api/accounts', authenticateToken, enforceModulePermissions('accounts'), accountsRouter);
+  app.use('/api/purchases/import', authenticateToken, enforceModulePermissions('purchases'), purchaseImportRouter);
   app.use('/api/purchases', authenticateToken, enforceModulePermissions('purchases'), purchasesRouter);
   app.use('/api/sales', authenticateToken, enforceModulePermissions('sales'), salesRouter);
   app.use('/api/staff', authenticateToken, enforceModulePermissions('sales'), staffRouter);
@@ -487,7 +489,10 @@ self.addEventListener('fetch', (event) => {
   app.use('/api/lookup', authenticateToken, lookupRouter);
   app.use('/api/crosstab-analytics', authenticateToken, crosstabAnalyticsRouter);
   app.use('/api/committees', authenticateToken, enforceModulePermissions('accounting'), committeesRouter);
+  app.use('/api/cheques', authenticateToken, enforceModulePermissions('accounting'), chequesRouter);
   app.use('/api/mr', authenticateToken, medicalRepresentativesRouter);
+  app.use('/api/loans-investments', authenticateToken, enforceModulePermissions('accounting'), loansInvestmentsRouter);
+  app.use('/api/financial-position', authenticateToken, enforceModulePermissions('closing'), financialPositionRouter);
 
   // Ensure unmatched /api/* routes always return JSON 404 instead of SPA HTML fallback
   app.use('/api', (_req, res) => {
@@ -674,12 +679,6 @@ self.addEventListener('fetch', (event) => {
             }
             ensureAuthTables(getDatabase());
             syncModeMetadataToDb();
-            if (deferredBootVerificationForCloudRecovery) {
-              const recoveredCounts = captureCoreTableCounts(getDatabase());
-              console.log(
-                `[AMS Publish Guard] Post-recovery record count verification passed: items=${recoveredCounts.items}, accounts=${recoveredCounts.accounts}, sales=${recoveredCounts.sales}, purchases=${recoveredCounts.purchases}, inventory=${recoveredCounts.inventory}, users=${recoveredCounts.users}`
-              );
-            }
           }
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);

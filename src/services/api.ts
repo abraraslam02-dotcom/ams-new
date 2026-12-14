@@ -33,6 +33,28 @@ import type {
   SalesPriceHistoryResponse,
 } from '../types/sales';
 import { resolveLineSequentialDiscounts } from '../utils/taxCalculation';
+import type {
+  FinancialDashboardResponse,
+  FinancialPositionReport,
+  StockValuationResult,
+  ProfitAndLossStatement,
+  CashFlowStatement,
+  DailyComparisonResponse,
+  MonthlyGrowthResponse,
+  YearlyGrowthResponse,
+  AssetRegisterEntry,
+  LiabilityRegisterEntry,
+  OpeningBalanceRecord,
+  FinancialSettings,
+  FinancialClosingPreviewResponse,
+  FinancialSnapshotRecord,
+  FinancialSnapshotLineRecord,
+  FinancialReconciliationRecord,
+  FinancialAuditResponse,
+  FinancialAdjustmentRecord,
+  AssetsBreakdown,
+  LiabilitiesBreakdown,
+} from '../types/financialPosition';
 
 const LEGACY_TOKEN_KEY = 'ams_session_token';
 const LEGACY_CACHED_SESSION_KEY = 'ams_cached_auth_session';
@@ -7105,6 +7127,229 @@ export const api = {
     return data;
   },
 
+  // --- Optional Invoice Supply Number & Conversion APIs ---
+  async getInvoiceSupplySettings() {
+    const res = await authFetch('/api/supply/invoice-supplies/settings');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load Supply Settings');
+    return data;
+  },
+
+  async updateInvoiceSupplySettings(payload: { prefix: string; next_seq?: number; pad_length?: number }) {
+    const res = await authFetch('/api/supply/invoice-supplies/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update Supply Settings');
+    return data;
+  },
+
+  async getEligibleSupplyInvoices(params?: {
+    from_date?: string;
+    to_date?: string;
+    town_id?: number | string;
+    town_name?: string;
+    customer_id?: number | string;
+    invoice_number?: string;
+    supply_status?: 'ALL' | 'UNASSIGNED' | 'ASSIGNED';
+  }) {
+    const q = new URLSearchParams();
+    if (params) {
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== '') q.set(k, String(v));
+      });
+    }
+    const res = await authFetch(`/api/supply/invoice-supplies/eligible-invoices?${q.toString()}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load eligible invoices');
+    return data;
+  },
+
+  async createManualInvoiceSupply(payload: {
+    supply_date: string;
+    town_id?: number | null;
+    town_name?: string;
+    van_number?: string;
+    delivery_person_id?: number | null;
+    delivery_person_name?: string;
+    remarks?: string;
+    invoice_ids: number[];
+  }) {
+    const res = await authFetch('/api/supply/invoice-supplies/manual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create Manual Supply');
+    return data;
+  },
+
+  async previewAutoInvoiceSupply(payload: {
+    from_date?: string;
+    to_date?: string;
+    town_id?: number | string;
+    town_name?: string;
+    van_number?: string;
+    delivery_person_id?: number | null;
+    delivery_person_name?: string;
+  }) {
+    const res = await authFetch('/api/supply/invoice-supplies/auto-preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to generate Auto Supply Preview');
+    return data;
+  },
+
+  async confirmAutoInvoiceSupply(payload: {
+    supply_date: string;
+    van_number?: string;
+    delivery_person_id?: number | null;
+    delivery_person_name?: string;
+    remarks?: string;
+    groups: Array<{
+      town_id?: number | null;
+      town_name: string;
+      van_number?: string;
+      delivery_person_id?: number | null;
+      delivery_person_name?: string;
+      invoice_ids: number[];
+    }>;
+  }) {
+    const res = await authFetch('/api/supply/invoice-supplies/auto-confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create Automatic Supplies');
+    return data;
+  },
+
+  async getInvoiceSupplies(params?: {
+    from_date?: string;
+    to_date?: string;
+    town_id?: number | string;
+    status?: string;
+    q?: string;
+  }) {
+    const q = new URLSearchParams();
+    if (params) {
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== '') q.set(k, String(v));
+      });
+    }
+    const res = await authFetch(`/api/supply/invoice-supplies?${q.toString()}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load Supply Register');
+    return data;
+  },
+
+  async getInvoiceSupplyDetail(id: number) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load Supply details');
+    return data;
+  },
+
+  async getInvoiceSupplyPrintBundle(
+    id: number,
+    params?: { from_seq?: number; to_seq?: number; invoice_ids?: number[] }
+  ) {
+    const q = new URLSearchParams();
+    if (params?.from_seq) q.set('from_seq', String(params.from_seq));
+    if (params?.to_seq) q.set('to_seq', String(params.to_seq));
+    if (params?.invoice_ids && params.invoice_ids.length > 0) {
+      q.set('invoice_ids', params.invoice_ids.join(','));
+    }
+    const qs = q.toString();
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/print-bundle${qs ? `?${qs}` : ''}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load Supply print bundle');
+    return data;
+  },
+
+  async updateInvoiceSupplyDraft(
+    id: number,
+    payload: {
+      supply_date?: string;
+      town_id?: number | null;
+      town_name?: string;
+      van_number?: string;
+      delivery_person_id?: number | null;
+      delivery_person_name?: string;
+      remarks?: string;
+    }
+  ) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update Supply draft');
+    return data;
+  },
+
+  async addInvoicesToSupply(id: number, invoiceIds: number[]) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/add-invoices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ invoice_ids: invoiceIds }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to add invoices to Supply');
+    return data;
+  },
+
+  async removeInvoiceFromSupply(id: number, invoiceId: number) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/invoices/${invoiceId}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to remove invoice from Supply');
+    return data;
+  },
+
+  async dispatchInvoiceSupply(
+    id: number,
+    payload?: { van_number?: string; delivery_person_id?: number | null; delivery_person_name?: string }
+  ) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to dispatch Supply');
+    return data;
+  },
+
+  async markInvoiceSupplyDelivered(id: number) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/deliver`, {
+      method: 'POST',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to mark Supply delivered');
+    return data;
+  },
+
+  async cancelInvoiceSupply(id: number, reason?: string) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason || '' }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to cancel Supply');
+    return data;
+  },
+
   async previewSalesmanSettlement(params: { salesman_id: number; from_date?: string; to_date?: string }) {
     const q = new URLSearchParams();
     q.set('salesman_id', String(params.salesman_id));
@@ -8606,6 +8851,240 @@ export const api = {
     const res = await authFetch(`/api/committees/${committeeId}/ledger`);
     return await parseJsonSafe(res);
   },
+  async updateCommittee(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/committees/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteCommittee(id: number): Promise<any> {
+    const res = await authFetch(`/api/committees/${id}`, {
+      method: 'DELETE',
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteCommitteeTransaction(txId: number): Promise<any> {
+    const res = await authFetch(`/api/committees/transaction/${txId}`, {
+      method: 'DELETE',
+    });
+    return await parseJsonSafe(res);
+  },
+
+  // CHEQUE & PDC REGISTER MANAGEMENT
+  async getCheques(filters?: {
+    direction?: string;
+    status?: string;
+    search?: string;
+    fromDate?: string;
+    toDate?: string;
+    bankAccountId?: string;
+    dueFilter?: string;
+  }): Promise<any> {
+    const qs = new URLSearchParams();
+    if (filters?.direction && filters.direction !== 'all') qs.set('direction', filters.direction);
+    if (filters?.status && filters.status !== 'all') qs.set('status', filters.status);
+    if (filters?.search) qs.set('search', filters.search);
+    if (filters?.fromDate) qs.set('fromDate', filters.fromDate);
+    if (filters?.toDate) qs.set('toDate', filters.toDate);
+    if (filters?.bankAccountId && filters.bankAccountId !== 'all') qs.set('bankAccountId', filters.bankAccountId);
+    if (filters?.dueFilter && filters.dueFilter !== 'all') qs.set('dueFilter', filters.dueFilter);
+    const queryStr = qs.toString();
+    const res = await authFetch(`/api/cheques${queryStr ? `?${queryStr}` : ''}`);
+    return await parseJsonSafe(res);
+  },
+  async getChequeHistory(id: number): Promise<any> {
+    const res = await authFetch(`/api/cheques/${id}/history`);
+    return await parseJsonSafe(res);
+  },
+  async createCheque(payload: any): Promise<any> {
+    const res = await authFetch('/api/cheques', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async updateCheque(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/cheques/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async updateChequeStatus(
+    id: number,
+    payload: {
+      status: 'Pending' | 'Deposited' | 'Cleared' | 'Bounced' | 'Cancelled';
+      actionDate?: string;
+      bankAccountId?: number | string | null;
+      bounceReason?: string;
+      bounceCharges?: number;
+      notes?: string;
+    }
+  ): Promise<any> {
+    const res = await authFetch(`/api/cheques/${id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteCheque(id: number): Promise<any> {
+    const res = await authFetch(`/api/cheques/${id}`, {
+      method: 'DELETE',
+    });
+    return await parseJsonSafe(res);
+  },
+
+  // LOANS, RUNNING FINANCE & INVESTOR MANAGEMENT
+  async getLoansInvestmentsDashboard(): Promise<any> {
+    const res = await authFetch('/api/loans-investments/dashboard');
+    return await parseJsonSafe(res);
+  },
+  async getRfAccounts(): Promise<any> {
+    const res = await authFetch('/api/loans-investments/rf');
+    return await parseJsonSafe(res);
+  },
+  async addRfAccount(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/rf', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async updateRfAccount(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/rf/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteRfAccount(id: number): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/rf/${id}`, { method: 'DELETE' });
+    return await parseJsonSafe(res);
+  },
+  async getRfLedger(id: number): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/rf/${id}/ledger`);
+    return await parseJsonSafe(res);
+  },
+  async calculateRfMarkup(id: number, params: { fromDate: string; toDate: string; dayCountBasis?: number }): Promise<any> {
+    const qs = new URLSearchParams({
+      fromDate: params.fromDate,
+      toDate: params.toDate,
+      dayCountBasis: String(params.dayCountBasis || 365),
+    });
+    const res = await authFetch(`/api/loans-investments/rf/${id}/calculate-markup?${qs.toString()}`);
+    return await parseJsonSafe(res);
+  },
+  async recordRfTransaction(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/rf/transaction', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteRfTransaction(txId: number): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/rf/transaction/${txId}`, { method: 'DELETE' });
+    return await parseJsonSafe(res);
+  },
+  async accrueRfMarkup(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/rf/accrue-markup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async getInvestors(): Promise<any> {
+    const res = await authFetch('/api/loans-investments/investors');
+    return await parseJsonSafe(res);
+  },
+  async addInvestor(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/investors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async updateInvestor(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/investors/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteInvestor(id: number): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/investors/${id}`, { method: 'DELETE' });
+    return await parseJsonSafe(res);
+  },
+  async getInvestments(): Promise<any> {
+    const res = await authFetch('/api/loans-investments/investments');
+    return await parseJsonSafe(res);
+  },
+  async addInvestment(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/investments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async updateInvestment(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/investments/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteInvestment(id: number): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/investments/${id}`, { method: 'DELETE' });
+    return await parseJsonSafe(res);
+  },
+  async accrueInvestmentProfit(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/investments/profit-accrual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async payInvestmentProfit(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/investments/profit-payment', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async returnInvestmentCapital(payload: any): Promise<any> {
+    const res = await authFetch('/api/loans-investments/investments/capital-return', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return await parseJsonSafe(res);
+  },
+  async deleteInvestmentTransaction(txId: number): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/investments/transaction/${txId}`, { method: 'DELETE' });
+    return await parseJsonSafe(res);
+  },
+  async getInvestmentLedger(id: number): Promise<any> {
+    const res = await authFetch(`/api/loans-investments/investments/${id}/ledger`);
+    return await parseJsonSafe(res);
+  },
+  async getLoansInvestmentsReports(): Promise<any> {
+    const res = await authFetch('/api/loans-investments/reports');
+    return await parseJsonSafe(res);
+  },
 
   // CLOUD BACKUP TRANSFER & DIRECT LOCAL RESTORE
   async prepareCloudBackup(payload: { backupId?: number; filename?: string }): Promise<{
@@ -9065,6 +9544,506 @@ export const api = {
     if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load MR audit logs');
     return data;
   },
+
+  // --- PURCHASE IMAGE / PDF IMPORT & ITEM ALIAS APIs ---
+  async getPurchaseImportCapabilities(): Promise<{
+    success: boolean;
+    aiAvailable: boolean;
+    offlineOcrAvailable: boolean;
+    aliasCount: number;
+    sessionCount: number;
+  }> {
+    const res = await authFetch('/api/purchases/import/capabilities');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load import capabilities');
+    return data;
+  },
+
+  async checkDuplicatePurchaseInvoice(payload: {
+    supplierAccountId?: number | null;
+    supplierInvoiceNumber?: string;
+    billDate?: string;
+  }): Promise<{ success: boolean; duplicateWarning: string | null }> {
+    const res = await authFetch('/api/purchases/import/check-duplicate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed duplicate check');
+    return data;
+  },
+
+  async extractPurchaseImport(payload: {
+    supplierAccountId?: number | null;
+    supplierInvoiceNumber?: string;
+    supplierInvoiceDate?: string;
+    mode: 'auto' | 'offline_ocr' | 'ai_vision' | 'manual_text';
+    sourceType?: string;
+    fileNames?: string[];
+    files?: Array<{ fileName: string; mimeType: string; base64Data: string; pageNumber?: number }>;
+    ocrPages?: Array<{ pageNumber: number; text: string }>;
+  }): Promise<any> {
+    const res = await authFetch('/api/purchases/import/extract', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to extract invoice data');
+    return data;
+  },
+
+  async rematchPurchaseImportRows(payload: {
+    supplierAccountId?: number | null;
+    rows: any[];
+  }): Promise<{ success: boolean; rows: any[] }> {
+    const res = await authFetch('/api/purchases/import/rematch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to re-match items');
+    return data;
+  },
+
+  async savePurchaseItemAlias(payload: {
+    itemId: number;
+    supplierId?: number | null;
+    supplierItemName: string;
+    confirmOverwrite?: boolean;
+  }): Promise<any> {
+    const res = await authFetch('/api/purchases/import/aliases/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save item alias');
+    return data;
+  },
+
+  async getPurchaseItemAliases(params?: { q?: string; supplierId?: number | null }): Promise<{
+    success: boolean;
+    aliases: any[];
+  }> {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.append('q', params.q);
+    if (params?.supplierId) sp.append('supplierId', String(params.supplierId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/purchases/import/aliases${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to fetch item aliases');
+    return data;
+  },
+
+  async deletePurchaseItemAlias(aliasId: number): Promise<{ success: boolean }> {
+    const res = await authFetch(`/api/purchases/import/aliases/${aliasId}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to remove alias');
+    return data;
+  },
+
+  async completePurchaseImportSession(
+    sessionId: number,
+    payload: {
+      supplierAccountId?: number | null;
+      supplierInvoiceNumber?: string;
+      supplierInvoiceDate?: string;
+      rows: any[];
+      confirmOverwriteAliases?: boolean;
+    }
+  ): Promise<any> {
+    const res = await authFetch(`/api/purchases/import/sessions/${sessionId}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok) throw new Error(data.error || 'Failed to finalize import session');
+    return data;
+  },
+
+  async getPurchaseImportSessions(): Promise<{ success: boolean; sessions: any[] }> {
+    const res = await authFetch('/api/purchases/import/sessions');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to fetch import history');
+    return data;
+  },
+
+  // --- FINANCIAL POSITION, DAILY CLOSING & BUSINESS GROWTH SYSTEM ---
+  async getFinancialDashboard(date?: string): Promise<FinancialDashboardResponse> {
+    const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+    const res = await authFetch(`/api/financial-position/dashboard${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load financial dashboard');
+    return data;
+  },
+
+  async getFinancialPosition(date?: string): Promise<FinancialPositionReport & { success: boolean }> {
+    const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+    const res = await authFetch(`/api/financial-position/position${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load financial position');
+    return data;
+  },
+
+  async getStockValuationWac(params?: {
+    date?: string;
+    search?: string;
+    company?: string;
+  }): Promise<StockValuationResult & { success: boolean }> {
+    const sp = new URLSearchParams();
+    if (params?.date) sp.append('date', params.date);
+    if (params?.search) sp.append('search', params.search);
+    if (params?.company) sp.append('company', params.company);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/financial-position/stock-valuation${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to calculate WAC stock valuation');
+    return data;
+  },
+
+  async rebuildWacCache(date?: string): Promise<{
+    success: boolean;
+    message: string;
+    totalItems: number;
+    totalStockValue: number;
+  }> {
+    const res = await authFetch('/api/financial-position/wac/rebuild-cache', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to rebuild WAC cache');
+    return data;
+  },
+
+  async getFinancialProfitLoss(params: {
+    period?: 'daily' | 'monthly' | 'yearly' | 'custom';
+    date?: string;
+    month?: string;
+    year?: string;
+    startDate?: string;
+    endDate?: string;
+  }): Promise<ProfitAndLossStatement & { success: boolean; period: string }> {
+    const sp = new URLSearchParams();
+    if (params.period) sp.append('period', params.period);
+    if (params.date) sp.append('date', params.date);
+    if (params.month) sp.append('month', params.month);
+    if (params.year) sp.append('year', params.year);
+    if (params.startDate) sp.append('startDate', params.startDate);
+    if (params.endDate) sp.append('endDate', params.endDate);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/financial-position/profit-loss${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to compute Profit & Loss');
+    return data;
+  },
+
+  async getFinancialCashFlow(params?: {
+    startDate?: string;
+    endDate?: string;
+  }): Promise<CashFlowStatement & { success: boolean }> {
+    const sp = new URLSearchParams();
+    if (params?.startDate) sp.append('startDate', params.startDate);
+    if (params?.endDate) sp.append('endDate', params.endDate);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/financial-position/cash-flow${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to compute Cash Flow');
+    return data;
+  },
+
+  async getDailyFinancialComparison(params?: {
+    dateA?: string;
+    dateB?: string;
+  }): Promise<DailyComparisonResponse> {
+    const sp = new URLSearchParams();
+    if (params?.dateA) sp.append('dateA', params.dateA);
+    if (params?.dateB) sp.append('dateB', params.dateB);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/financial-position/comparison/daily${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load daily comparison');
+    return data;
+  },
+
+  async getMonthlyFinancialGrowth(params?: {
+    year?: string;
+    months?: number;
+  }): Promise<MonthlyGrowthResponse> {
+    const sp = new URLSearchParams();
+    if (params?.year) sp.append('year', params.year);
+    if (params?.months) sp.append('months', String(params.months));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/financial-position/growth/monthly${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load monthly growth');
+    return data;
+  },
+
+  async getYearlyFinancialGrowth(): Promise<YearlyGrowthResponse> {
+    const res = await authFetch('/api/financial-position/growth/yearly');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load yearly growth');
+    return data;
+  },
+
+  async getFinancialAssetsRegister(date?: string): Promise<{
+    success: boolean;
+    asOfDate: string;
+    entries: AssetRegisterEntry[];
+    assets: AssetsBreakdown;
+  }> {
+    const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+    const res = await authFetch(`/api/financial-position/assets-register${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load assets register');
+    return data;
+  },
+
+  async createFinancialAssetEntry(payload: Partial<AssetRegisterEntry>): Promise<{
+    success: boolean;
+    entry: AssetRegisterEntry;
+  }> {
+    const res = await authFetch('/api/financial-position/assets-register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to register asset');
+    return data;
+  },
+
+  async updateFinancialAssetEntry(
+    id: number,
+    payload: Partial<AssetRegisterEntry>
+  ): Promise<{ success: boolean; entry: AssetRegisterEntry }> {
+    const res = await authFetch(`/api/financial-position/assets-register/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update asset');
+    return data;
+  },
+
+  async disposeFinancialAssetEntry(id: number): Promise<{ success: boolean; message: string }> {
+    const res = await authFetch(`/api/financial-position/assets-register/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to dispose asset');
+    return data;
+  },
+
+  async getFinancialLiabilitiesRegister(date?: string): Promise<{
+    success: boolean;
+    asOfDate: string;
+    entries: LiabilityRegisterEntry[];
+    liabilities: LiabilitiesBreakdown;
+  }> {
+    const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+    const res = await authFetch(`/api/financial-position/liabilities-register${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load liabilities register');
+    return data;
+  },
+
+  async createFinancialLiabilityEntry(payload: Partial<LiabilityRegisterEntry>): Promise<{
+    success: boolean;
+    entry: LiabilityRegisterEntry;
+  }> {
+    const res = await authFetch('/api/financial-position/liabilities-register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to register liability');
+    return data;
+  },
+
+  async updateFinancialLiabilityEntry(
+    id: number,
+    payload: Partial<LiabilityRegisterEntry>
+  ): Promise<{ success: boolean; entry: LiabilityRegisterEntry }> {
+    const res = await authFetch(`/api/financial-position/liabilities-register/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update liability');
+    return data;
+  },
+
+  async settleFinancialLiabilityEntry(id: number): Promise<{ success: boolean; message: string }> {
+    const res = await authFetch(`/api/financial-position/liabilities-register/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to settle liability');
+    return data;
+  },
+
+  async getFinancialOpeningBalances(): Promise<{
+    success: boolean;
+    openingBalances: OpeningBalanceRecord[];
+    settings: FinancialSettings;
+  }> {
+    const res = await authFetch('/api/financial-position/opening-balances');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load opening balances');
+    return data;
+  },
+
+  async saveFinancialOpeningBalances(
+    payload: Partial<OpeningBalanceRecord>
+  ): Promise<{ success: boolean; openingBalance: OpeningBalanceRecord }> {
+    const res = await authFetch('/api/financial-position/opening-balances', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save opening balances');
+    return data;
+  },
+
+  async updateFinancialSettings(
+    payload: Partial<FinancialSettings>
+  ): Promise<{ success: boolean; settings: FinancialSettings }> {
+    const res = await authFetch('/api/financial-position/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update financial settings');
+    return data;
+  },
+
+  async getFinancialClosingPreview(date?: string): Promise<FinancialClosingPreviewResponse> {
+    const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+    const res = await authFetch(`/api/financial-position/closing/preview${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load closing preview');
+    return data;
+  },
+
+  async getFinancialSnapshots(): Promise<{
+    success: boolean;
+    snapshots: FinancialSnapshotRecord[];
+  }> {
+    const res = await authFetch('/api/financial-position/closing/snapshots');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load snapshots');
+    return data;
+  },
+
+  async getFinancialSnapshotDetail(id: number): Promise<{
+    success: boolean;
+    snapshot: FinancialSnapshotRecord;
+    lines: FinancialSnapshotLineRecord[];
+    reconciliations: FinancialReconciliationRecord[];
+  }> {
+    const res = await authFetch(`/api/financial-position/closing/snapshots/${id}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load snapshot details');
+    return data;
+  },
+
+  async finalizeFinancialSnapshot(payload: {
+    date: string;
+    notes?: string;
+    financial_closing_id?: number | null;
+  }): Promise<{
+    success: boolean;
+    message: string;
+    snapshot: FinancialSnapshotRecord;
+  }> {
+    const res = await authFetch('/api/financial-position/closing/finalize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to finalize financial snapshot');
+    return data;
+  },
+
+  async reopenFinancialSnapshot(
+    id: number,
+    reason: string
+  ): Promise<{ success: boolean; message: string; snapshot: FinancialSnapshotRecord }> {
+    const res = await authFetch(`/api/financial-position/closing/${id}/reopen`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to reopen financial snapshot');
+    return data;
+  },
+
+  async reconcileFinancialSnapshot(
+    id: number,
+    resolution_notes: string
+  ): Promise<{
+    success: boolean;
+    message: string;
+    oldSnapshot: FinancialSnapshotRecord;
+    updatedSnapshot: FinancialSnapshotRecord;
+  }> {
+    const res = await authFetch(`/api/financial-position/closing/${id}/reconcile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resolution_notes }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to reconcile snapshot');
+    return data;
+  },
+
+  async getFinancialAudit(date?: string): Promise<FinancialAuditResponse> {
+    const qs = date ? `?date=${encodeURIComponent(date)}` : '';
+    const res = await authFetch(`/api/financial-position/audit${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load financial audit');
+    return data;
+  },
+
+  async postFinancialAdjustment(payload: {
+    adjustment_date: string;
+    category: string;
+    affected_section: string;
+    amount: number;
+    debit_account_id: number;
+    credit_account_id: number;
+    reason: string;
+  }): Promise<{
+    success: boolean;
+    message: string;
+    adjustment: FinancialAdjustmentRecord;
+  }> {
+    const res = await authFetch('/api/financial-position/adjustments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to post financial adjustment');
+    return data;
+  },
 };
+
 
 

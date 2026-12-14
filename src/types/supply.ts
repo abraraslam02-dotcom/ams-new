@@ -434,3 +434,118 @@ export interface TownSupplyRecord {
   invoices: Array<Record<string, unknown>>;
   recoveries: SupplyRecoveryRecord[];
 }
+
+// ============================================================================
+// OPTIONAL INVOICE SUPPLY NUMBER & CONVERSION REGISTER TYPES
+// ============================================================================
+
+export interface InvoiceSupplySettings {
+  prefix: string;
+  next_seq: number;
+  pad_length: number;
+  max_issued_seq: number;
+  preview_next_no: string;
+  updated_at?: string | null;
+}
+
+export interface EligibleSupplyInvoice {
+  invoice_id: number;
+  invoice_number: string;
+  invoice_date: string;
+  customer_account_id: number | null;
+  customer_name: string;
+  customer_code?: string;
+  town_id: number | null;
+  town_name: string;
+  gross_total: number;
+  net_total: number;
+  paid_amount: number;
+  balance_amount: number;
+  payment_status: 'Paid' | 'Partial' | 'Unpaid';
+  payment_mode: string;
+  invoice_status: string;
+  total_items_qty: number;
+  supply_id: number | null;
+  supply_no: string | null;
+  supply_date?: string | null;
+  supply_status: 'Assigned' | 'Unassigned';
+  supply_dispatch_status?: string | null;
+  invoice_sequence?: number | null;
+}
+
+export interface AutoSupplyGroupPreview {
+  group_key: string;
+  town_id: number | null;
+  town_name: string;
+  van_number: string;
+  delivery_person_id: number | null;
+  delivery_person_name: string;
+  total_invoices: number;
+  total_customers: number;
+  total_amount: number;
+  invoice_from: string;
+  invoice_to: string;
+  invoices: Array<{
+    invoice_id: number;
+    invoice_number: string;
+    invoice_date: string;
+    customer_account_id: number | null;
+    customer_name: string;
+    town_id: number | null;
+    town_name: string;
+    net_total: number;
+    paid_amount: number;
+    balance_amount: number;
+    payment_status: 'Paid' | 'Partial' | 'Unpaid';
+    total_items_qty: number;
+  }>;
+}
+
+export type InvoiceSupplyStatus = 'Draft' | 'Finalized' | 'Dispatched' | 'Delivered' | 'Cancelled';
+
+export interface InvoiceSupplyRegisterRow {
+  id: number;
+  supply_no: string;
+  supply_date: string;
+  town_id: number | null;
+  town_name: string;
+  van_id: number | null;
+  van_number: string;
+  delivery_person_id: number | null;
+  delivery_person_name: string;
+  creation_method: 'manual' | 'automatic';
+  status: InvoiceSupplyStatus;
+  dispatch_status: 'Pending' | 'Dispatched' | 'Cancelled';
+  delivery_status: 'Pending' | 'In Transit' | 'Delivered' | 'Partial' | 'Cancelled';
+  dispatched_at: string | null;
+  delivered_at: string | null;
+  cancelled_at: string | null;
+  cancel_reason: string;
+  remarks: string;
+  invoice_from: string;
+  invoice_to: string;
+  total_invoices: number;
+  total_customers: number;
+  total_amount: number;
+  total_paid: number;
+  total_outstanding: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InvoiceSupplyDetail extends InvoiceSupplyRegisterRow {
+  total_sales: number;
+  total_items_qty: number;
+  invoices: Array<Record<string, any>>;
+  audit_logs: Array<{
+    id: number;
+    supply_id: number;
+    action: string;
+    previous_value: string;
+    new_value: string;
+    username: string;
+    created_at: string;
+  }>;
+}
+

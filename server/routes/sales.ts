@@ -10,6 +10,7 @@ import {
   normalizeInvoiceStatus,
 } from '../services/ledgerIntegrityService.ts';
 import { triggerPreChangeBackupIfEnabled, logSystemError } from '../services/backupService.ts';
+import { flagAffectedSnapshotsForBackdatedDate } from '../services/financialPositionService.ts';
 import {
   peekNextInvoiceNumber,
   allocateNextInvoiceNumber,
@@ -1035,10 +1036,23 @@ salesRouter.get('/', (req: Request, res: Response) => {
           a.city as customer_city,
           a.ntn as customer_ntn,
           payAcc.account_name as payment_account_name,
-          (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) as item_count
+          (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) as item_count,
+          sm.id as supply_id,
+          sm.supply_no as supply_no,
+          sm.supply_date as supply_date,
+          sm.town_name as supply_town_name,
+          sm.van_number as supply_van_number,
+          sm.delivery_person_name as supply_delivery_person,
+          sil.invoice_sequence as supply_sequence,
+          CASE
+            WHEN sm.id IS NOT NULL THEN (SELECT COUNT(*) FROM supply_invoice_links sil2 WHERE sil2.supply_id = sm.id AND sil2.is_active = 1)
+            ELSE 0
+          END as supply_total_invoices
         FROM sales s
         LEFT JOIN accounts a ON s.customer_account_id = a.id
         LEFT JOIN accounts payAcc ON s.payment_account_id = payAcc.id
+        LEFT JOIN supply_invoice_links sil ON sil.invoice_id = s.id AND sil.is_active = 1
+        LEFT JOIN supply_master sm ON sm.id = sil.supply_id AND sm.status != 'Cancelled'
         ${whereSql}
         ORDER BY s.invoice_date DESC, s.id DESC
         LIMIT ? OFFSET ?
@@ -1842,10 +1856,23 @@ salesRouter.get('/:id', (req: Request, res: Response, next) => {
           a.ntn as customer_ntn,
           a.strn as customer_strn,
           payAcc.account_name as payment_account_name,
-          payAcc.account_code as payment_account_code
+          payAcc.account_code as payment_account_code,
+          sm.id as supply_id,
+          sm.supply_no as supply_no,
+          sm.supply_date as supply_date,
+          sm.town_name as supply_town_name,
+          sm.van_number as supply_van_number,
+          sm.delivery_person_name as supply_delivery_person,
+          sil.invoice_sequence as supply_sequence,
+          CASE
+            WHEN sm.id IS NOT NULL THEN (SELECT COUNT(*) FROM supply_invoice_links sil2 WHERE sil2.supply_id = sm.id AND sil2.is_active = 1)
+            ELSE 0
+          END as supply_total_invoices
         FROM sales s
         LEFT JOIN accounts a ON s.customer_account_id = a.id
         LEFT JOIN accounts payAcc ON s.payment_account_id = payAcc.id
+        LEFT JOIN supply_invoice_links sil ON sil.invoice_id = s.id AND sil.is_active = 1
+        LEFT JOIN supply_master sm ON sm.id = sil.supply_id AND sm.status != 'Cancelled'
         WHERE s.id = ?
       `)
       .get(saleId) as Record<string, unknown> | undefined;
@@ -3979,6 +4006,18 @@ salesRouter.post('/', (req: Request, res: Response) => {
       clientTxId: clientRequestId || String(created.client_request_id || ''),
     });
 
+    if (String(created.status || '').toLowerCase() === 'completed') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(created.invoice_date || ''),
+        'Sales Invoice',
+        `Sale ${created.invoice_number} (Rs. ${created.net_total})`,
+        'sales',
+        saleId,
+        Number(created.net_total || 0),
+        username
+      );
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Sales invoice saved successfully.',
@@ -4101,6 +4140,18 @@ salesRouter.put('/:id', (req: Request, res: Response) => {
       clientTxId: reqClientId || String(updated.client_request_id || ''),
     });
 
+    if (String(updated.status || '').toLowerCase() === 'completed') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(updated.invoice_date || ''),
+        'Sales Invoice Edit',
+        `Edited Sale ${updated.invoice_number} (Rs. ${updated.net_total})`,
+        'sales',
+        saleId,
+        Number(updated.net_total || 0),
+        username
+      );
+    }
+
     return res.json({
       success: true,
       message: 'Sales invoice updated successfully.',
@@ -4196,6 +4247,17 @@ function handleCancelOrDeleteSale(req: Request, res: Response) {
     });
 
     tx();
+    if (String(existing.status || '').toLowerCase() === 'completed') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(existing.invoice_date || ''),
+        'Sales Invoice Cancel',
+        `Cancelled Sale ${existing.invoice_number}`,
+        'sales',
+        saleId,
+        Number(existing.net_total || 0),
+        username
+      );
+    }
     return res.json({
       success: true,
       message:
@@ -4847,10 +4909,20 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
     });
 
     const newReturnId = tx();
-    const created = db.prepare('SELECT * FROM sale_returns WHERE id = ?').get(newReturnId);
+    const created = db.prepare('SELECT * FROM sale_returns WHERE id = ?').get(newReturnId) as Record<string, unknown>;
     const items = db
       .prepare('SELECT * FROM sale_return_items WHERE sale_return_id = ?')
       .all(newReturnId);
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(created?.return_date || ''),
+      'Sales Return',
+      `Sale Return ${created?.return_number} (Rs. ${created?.total_refund_amount})`,
+      'sale_returns',
+      newReturnId,
+      Number(created?.total_refund_amount || 0),
+      req.user?.username || 'System'
+    );
 
     res.status(201).json({
       success: true,
@@ -5056,7 +5128,17 @@ salesRouter.post('/payments', (req: Request, res: Response) => {
         JOIN accounts fa ON pv.financial_account_id = fa.id
         WHERE pv.id = ?
       `)
-      .get(newVoucherId);
+      .get(newVoucherId) as Record<string, unknown>;
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(created?.voucher_date || ''),
+      'Party Payment Voucher',
+      `Voucher ${created?.voucher_number} (${created?.party_name}, Rs. ${created?.amount})`,
+      'payment_vouchers',
+      newVoucherId,
+      Number(created?.amount || 0),
+      req.user?.username || 'System'
+    );
 
     res.status(201).json({
       success: true,

@@ -180,6 +180,7 @@ export type NavTabId =
   | 'system-admin'
   // I. SUPPLY & DISTRIBUTION MANAGEMENT SYSTEM
   | 'supply-dashboard'
+  | 'supply-invoice-register'
   | 'supply-salesmen'
   | 'supply-towns'
   | 'supply-order-forms'
@@ -206,6 +207,19 @@ export type NavTabId =
   | 'closing-stock'
   | 'closing-history'
   | 'closing-reopen'
+  // J2. FINANCIAL POSITION & BUSINESS GROWTH
+  | 'fin-pos-dashboard'
+  | 'fin-pos-assets'
+  | 'fin-pos-liabilities'
+  | 'fin-pos-daily'
+  | 'fin-pos-pnl'
+  | 'fin-pos-cash-flow'
+  | 'fin-pos-daily-comparison'
+  | 'fin-pos-monthly-growth'
+  | 'fin-pos-yearly-growth'
+  | 'fin-pos-historical'
+  | 'fin-pos-closing'
+  | 'fin-pos-audit'
   // K. PAYROLL & EMPLOYEE MANAGEMENT
   | 'payroll-dashboard'
   | 'payroll-employees'
@@ -218,6 +232,8 @@ export type NavTabId =
   | 'payroll-slips'
   | 'payroll-reports'
   | 'committee-management'
+  | 'loans-investments-management'
+  | 'cheque-management'
   // L. MEDICAL REPRESENTATIVE (MR) MANAGEMENT
   | 'mr-workspace'
   | 'mr-dashboard'
@@ -348,6 +364,7 @@ const ACCENTS: Record<string, Accent> = {
   'group-financial-management': { tile: 'bg-cyan-500/10 text-cyan-300', tileActive: 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40', text: 'text-cyan-300', bar: 'bg-cyan-400' },
   'group-inventory-warehouse': { tile: 'bg-orange-500/10 text-orange-300', tileActive: 'bg-orange-500/25 text-orange-200 ring-1 ring-orange-400/40', text: 'text-orange-300', bar: 'bg-orange-400' },
   'group-closing-management': { tile: 'bg-rose-500/10 text-rose-300', tileActive: 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40', text: 'text-rose-300', bar: 'bg-rose-400' },
+  'group-financial-position': { tile: 'bg-emerald-500/10 text-emerald-300', tileActive: 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40', text: 'text-emerald-300', bar: 'bg-emerald-400' },
   'group-reports-analytics': { tile: 'bg-pink-500/10 text-pink-300', tileActive: 'bg-pink-500/25 text-pink-200 ring-1 ring-pink-400/40', text: 'text-pink-300', bar: 'bg-pink-400' },
   'group-mr-management': { tile: 'bg-cyan-500/10 text-cyan-300', tileActive: 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40', text: 'text-cyan-300', bar: 'bg-cyan-400' },
   'group-system-settings': { tile: 'bg-slate-500/15 text-slate-300', tileActive: 'bg-slate-400/25 text-slate-100 ring-1 ring-slate-400/40', text: 'text-slate-200', bar: 'bg-slate-300' },
@@ -396,6 +413,7 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'deliveryman-master': 'user',
   'delivery-tracking': 'truck',
   'supply-dashboard': 'truck',
+  'supply-invoice-register': 'clipboard',
   'supply-salesmen': 'users',
   'supply-towns': 'layers',
   'supply-order-forms': 'clipboard',
@@ -433,6 +451,7 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'advance-management': 'coins',
   'bank-receipt': 'bank',
   'bank-payment': 'bank',
+  'cheque-management': 'bank',
   'journal-voucher': 'book',
   'contra-voucher': 'swap',
   'general-ledger': 'book',
@@ -485,6 +504,18 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'closing-stock': 'warehouse',
   'closing-history': 'clock',
   'closing-reopen': 'lock',
+  'fin-pos-dashboard': 'dashboard',
+  'fin-pos-assets': 'bank',
+  'fin-pos-liabilities': 'coins',
+  'fin-pos-daily': 'scale',
+  'fin-pos-pnl': 'trendUp',
+  'fin-pos-cash-flow': 'cash',
+  'fin-pos-daily-comparison': 'swap',
+  'fin-pos-monthly-growth': 'chart',
+  'fin-pos-yearly-growth': 'award',
+  'fin-pos-historical': 'clock',
+  'fin-pos-closing': 'checkClipboard',
+  'fin-pos-audit': 'shield',
   'mr-dashboard': 'chart',
   'mr-principals': 'warehouse',
   'mr-groups': 'layers',
@@ -610,6 +641,7 @@ const MENU: MenuNode[] = [
     icon: 'truck',
     children: [
       { id: 'supply-dashboard', label: 'Supply Dashboard', badge: 'ERP' },
+      { id: 'supply-invoice-register', label: 'Invoice Supplies (SUP)', badge: 'SUP' },
       { id: 'supply-salesmen', label: 'Salesman Management' },
       { id: 'mobile-booking-app', label: 'Salesman Mobile Booking App', badge: 'PWA' },
       { id: 'supply-import-bookings', label: 'Import Salesman Bookings', badge: 'JSON' },
@@ -652,6 +684,8 @@ const MENU: MenuNode[] = [
       { id: 'cash-book-unified', label: 'Cash Book', badge: 'LIVE' },
       { id: 'local-udhar-register', label: 'Local Udhar Register', badge: 'UDHAR' },
       { id: 'committee-management', label: 'Committee (BC) Management', badge: 'BC' },
+      { id: 'loans-investments-management', label: 'Loans & Investments (RF & Inv)', badge: 'LOANS' },
+      { id: 'cheque-management', label: 'Cheque & PDC Register', badge: 'PDC' },
       { id: 'bank-ledger', label: 'Bank Book' },
       { id: 'financial-income', label: 'Income' },
       { id: 'expense-entry', label: 'Expenses' },
@@ -733,6 +767,28 @@ const MENU: MenuNode[] = [
       { id: 'closing-stock', label: 'Stock Closing' },
       { id: 'closing-history', label: 'Closing History' },
       { id: 'closing-reopen', label: 'Reopen Closed Period', badge: 'Admin' },
+    ],
+  },
+  {
+    id: 'group-financial-position',
+    code: 'FP',
+    label: 'Financial Position & Growth',
+    canSee: (p, isAdmin) =>
+      isAdmin || p.closing?.view !== false || p.accounts?.view !== false || p.reports?.view !== false,
+    icon: 'scale',
+    children: [
+      { id: 'fin-pos-dashboard', label: 'Financial Dashboard', badge: 'KPIs' },
+      { id: 'fin-pos-assets', label: 'Assets Register' },
+      { id: 'fin-pos-liabilities', label: 'Liabilities Register' },
+      { id: 'fin-pos-daily', label: 'Daily Position & Stock WAC' },
+      { id: 'fin-pos-pnl', label: 'Profit & Loss' },
+      { id: 'fin-pos-cash-flow', label: 'Cash Flow' },
+      { id: 'fin-pos-daily-comparison', label: 'Daily Comparison' },
+      { id: 'fin-pos-monthly-growth', label: 'Monthly Growth' },
+      { id: 'fin-pos-yearly-growth', label: 'Yearly Growth' },
+      { id: 'fin-pos-historical', label: 'Historical Financial Position' },
+      { id: 'fin-pos-closing', label: 'Financial Closing', badge: 'Snap' },
+      { id: 'fin-pos-audit', label: 'Financial Audit & Adjustments' },
     ],
   },
   {

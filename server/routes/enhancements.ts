@@ -4220,6 +4220,10 @@ const TRANSACTION_TABLES_FOR_RESET = [
   'supply_bookings',
   'supply_order_form_items',
   'supply_order_forms',
+  'supply_audit_log',
+  'supply_invoice_links',
+  'supply_master',
+  'supply_sequences',
   'mobile_booking_imports',
   'mobile_submitted_batches',
   'cash_book_audit_history',
@@ -4244,6 +4248,8 @@ const TRANSACTION_TABLES_FOR_RESET = [
   'whatsapp_logs',
   'committees',
   'committee_transactions',
+  'cheque_logs',
+  'cheques',
   'daily_invoice_sequences',
   'item_code_history',
   'item_code_sequences',
@@ -4304,6 +4310,7 @@ enhancementsRouter.get('/master-reset/preview', authenticateToken, (req, res) =>
       supply_and_bookings:
         safeCountTable(db, 'supply_bookings') +
         safeCountTable(db, 'town_supplies') +
+        safeCountTable(db, 'supply_master') +
         safeCountTable(db, 'party_supplies') +
         safeCountTable(db, 'supply_dispatches') +
         safeCountTable(db, 'supply_returns') +
@@ -4356,67 +4363,11 @@ enhancementsRouter.get('/master-reset/preview', authenticateToken, (req, res) =>
   }
 });
 
-enhancementsRouter.post('/master-reset/request-code', authenticateToken, async (req, res) => {
-  try {
-    if (!requireSuperAdmin(req, res)) return;
-    const db = getDatabase();
-    const user = getAuthenticatedUser(req);
-    const rawOpt = req.body?.reset_option || req.body?.reset_mode;
-    const isComplete = rawOpt === 'COMPLETE_RESET' || rawOpt === 'OPTION_B_COMPLETE_RESET';
-
-    const purpose = isComplete ? 'MASTER_RESET_COMPLETE' : 'MASTER_RESET_TRANSACTIONS';
-    const optionLabel = isComplete
-      ? 'Master Reset Option B (Complete Reset: Transactions + Master Data)'
-      : 'Master Reset Option A (Reset Transactions Only)';
-
-    // Invalidate previous unused codes for Master Reset
-    db.prepare(
-      "UPDATE security_verification_codes SET used = 1 WHERE purpose IN ('MASTER_RESET_TRANSACTIONS', 'MASTER_RESET_COMPLETE') AND used = 0"
-    ).run();
-
-    const plainCode = crypto.randomInt(100000, 999999).toString();
-    const codeHash = hashOtpCode(plainCode);
-    const superAdminEmail = getSuperAdminRecoveryEmail(db);
-
-    db.prepare(
-      `INSERT INTO security_verification_codes (
-        purpose, code_hash, target_email, expires_at, attempts, max_attempts, used, created_by
-      ) VALUES (?, ?, ?, datetime('now', '+5 minutes'), 0, 5, 0, ?)`
-    ).run(purpose, codeHash, superAdminEmail, user.username);
-
-    const emailRes = await sendSuperAdminSecurityOtpEmail({
-      superAdminEmail,
-      purpose: 'MASTER_RESET',
-      operationLabel: optionLabel,
-      requestedBy: user.username,
-      code: plainCode,
-      expiresInMinutes: 5,
-    });
-
-    writeProtectedAuditLog({
-      userId: user.id,
-      username: user.username,
-      userRole: user.role,
-      action: 'REQUEST_MASTER_RESET_OTP',
-      module: 'Master Reset',
-      recordReference: purpose,
-      newValue: { masked_email: emailRes.maskedEmail, expires_in_minutes: 5 },
-      ipAddress: req.ip,
-      details: `Requested Master Reset verification code (${purpose})`,
-    });
-
-    return res.json({
-      success: true,
-      masked_email: emailRes.maskedEmail,
-      expires_in_minutes: 5,
-      message: `A 6-digit single-use verification code (valid for 5 minutes) has been sent to Super Admin email (${emailRes.maskedEmail}).`,
-    });
-  } catch (err: unknown) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
+enhancementsRouter.post('/master-reset/request-code', authenticateToken, (_req, res) => {
+  return res.status(410).json({
+    success: false,
+    error: 'Email verification for Master Reset has been disabled. Please confirm directly using the Super Admin password.',
+  });
 });
 
 enhancementsRouter.post('/master-reset/execute', authenticateToken, async (req, res) => {
@@ -4429,7 +4380,8 @@ enhancementsRouter.post('/master-reset/execute', authenticateToken, async (req, 
       rawResetOpt === 'COMPLETE_RESET' || rawResetOpt === 'OPTION_B_COMPLETE_RESET'
         ? 'COMPLETE_RESET'
         : 'RESET_TRANSACTIONS_ONLY';
-    const { verification_code, confirmation_text } = req.body || {};
+    const { super_admin_password, password, confirmation_text } = req.body || {};
+    const candidatePassword = String(super_admin_password ?? password ?? '');
 
     if (String(confirmation_text || '').trim() !== 'RESET ALL DATA') {
       return res.status(400).json({
@@ -4438,75 +4390,47 @@ enhancementsRouter.post('/master-reset/execute', authenticateToken, async (req, 
       });
     }
 
-    if (!verification_code) {
+    if (!candidatePassword.trim()) {
       return res.status(400).json({
         success: false,
-        error: 'Super Admin email verification code is required.',
+        error: 'Super Admin password is required to authorize Master Reset.',
       });
     }
 
-    const activeCode = db
+    const adminRow = db
       .prepare(
-        `SELECT * FROM security_verification_codes
-         WHERE purpose IN ('MASTER_RESET_TRANSACTIONS', 'MASTER_RESET_COMPLETE')
-           AND used = 0
-         ORDER BY id DESC LIMIT 1`
+        `SELECT id, username, role, password_hash, salt, status
+         FROM users
+         WHERE id = ? AND role = 'Super Admin' AND status = 'Active'
+         LIMIT 1`
       )
-      .get() as Record<string, unknown> | undefined;
+      .get(user.id) as
+      | {
+          id: number;
+          username: string;
+          role: string;
+          password_hash: string;
+          salt: string;
+          status: string;
+        }
+      | undefined;
 
-    if (!activeCode) {
-      return res.status(400).json({
-        success: false,
-        error: 'No active verification code found. Please request a new code.',
-      });
-    }
-
-    const expiredCheck = db
-      .prepare("SELECT CASE WHEN datetime('now') > datetime(?) THEN 1 ELSE 0 END as is_expired")
-      .get(String(activeCode.expires_at)) as { is_expired: number };
-
-    if (expiredCheck.is_expired === 1) {
-      db.prepare('UPDATE security_verification_codes SET used = 1 WHERE id = ?').run(activeCode.id);
-      return res.status(400).json({
-        success: false,
-        error: 'Verification code has expired (5-minute limit). Please request a new code.',
-      });
-    }
-
-    const attempts = Number(activeCode.attempts || 0);
-    const maxAttempts = Number(activeCode.max_attempts || 5);
-    if (attempts >= maxAttempts) {
-      db.prepare('UPDATE security_verification_codes SET used = 1 WHERE id = ?').run(activeCode.id);
-      return res.status(400).json({
-        success: false,
-        error: 'Maximum verification attempts (5) exceeded. Code invalidated.',
-      });
-    }
-
-    const candidateHash = hashOtpCode(String(verification_code));
-    if (candidateHash !== String(activeCode.code_hash)) {
-      const nextAttempts = attempts + 1;
-      db.prepare('UPDATE security_verification_codes SET attempts = ? WHERE id = ?').run(
-        nextAttempts,
-        activeCode.id
-      );
-
+    if (!adminRow || !verifyPassword(candidatePassword, adminRow.salt, adminRow.password_hash)) {
       writeProtectedAuditLog({
         userId: user.id,
         username: user.username,
         userRole: user.role,
-        action: 'INVALID_MASTER_RESET_OTP',
+        action: 'INVALID_MASTER_RESET_PASSWORD',
         module: 'Master Reset',
         recordReference: String(reset_option),
         result: 'FAILED',
-        newValue: { attempt: nextAttempts, max_attempts: maxAttempts },
         ipAddress: req.ip,
-        details: `Invalid Master Reset OTP attempt (${nextAttempts}/${maxAttempts})`,
+        details: 'Invalid Super Admin password provided for Master Reset authorization.',
       });
 
-      return res.status(400).json({
+      return res.status(401).json({
         success: false,
-        error: `Invalid verification code (${maxAttempts - nextAttempts} attempts remaining).`,
+        error: 'Invalid Super Admin password. Master Reset authorization denied.',
       });
     }
 
@@ -4538,10 +4462,6 @@ enhancementsRouter.post('/master-reset/execute', authenticateToken, async (req, 
     db.pragma('foreign_keys = OFF');
     try {
       const resetTx = db.transaction(() => {
-        db.prepare("UPDATE security_verification_codes SET used = 1, used_at = datetime('now') WHERE id = ?").run(
-          activeCode.id
-        );
-
         for (const tbl of TRANSACTION_TABLES_FOR_RESET) {
           const exists = db
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND lower(name)=lower(?)")
@@ -5562,24 +5482,26 @@ export function executeReceiveLocalUdharPayment(
   // Resolve Cash or Bank account from formal Chart of Accounts
   let cbAcc: Record<string, any> | undefined;
   const requestedCbId = Number(payload.cash_bank_account_id || 0);
-  if (requestedCbId > 0) {
-    cbAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(requestedCbId) as Record<string, any> | undefined;
-  }
-  if (!cbAcc) {
-    if (isBankMode) {
+
+  if (isBankMode) {
+    if (requestedCbId > 0) {
+      cbAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(requestedCbId) as Record<string, any> | undefined;
+    }
+    if (!cbAcc) {
       cbAcc = db
         .prepare(
           "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_group IN ('Bank', 'Bank Accounts') OR account_code = '1020') ORDER BY CASE WHEN account_code = '1020' THEN 0 ELSE 1 END, id ASC LIMIT 1"
         )
         .get() as Record<string, any> | undefined;
     }
-    if (!cbAcc) {
-      cbAcc = db
-        .prepare(
-          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_code = '1010' OR account_group = 'Cash in Hand' OR LOWER(account_name) LIKE '%cash%') ORDER BY CASE WHEN account_code = '1010' THEN 0 ELSE 1 END, id ASC LIMIT 1"
-        )
-        .get() as Record<string, any> | undefined;
-    }
+  }
+
+  if (!isBankMode || !cbAcc) {
+    cbAcc = db
+      .prepare(
+        "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_code = '1010' OR account_group = 'Cash in Hand' OR LOWER(account_name) LIKE '%cash%') ORDER BY CASE WHEN account_code = '1010' THEN 0 ELSE 1 END, id ASC LIMIT 1"
+      )
+      .get() as Record<string, any> | undefined;
   }
   if (!cbAcc) {
     throw new Error('No active Cash or Bank account found in Chart of Accounts.');

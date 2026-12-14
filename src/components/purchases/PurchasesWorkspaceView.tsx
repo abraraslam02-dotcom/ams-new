@@ -37,6 +37,8 @@ import {
   PackageSearch,
   Calculator,
   Pencil,
+  Sparkles,
+  Upload,
 } from 'lucide-react';
 import { Item, ItemVariant } from '../../types/item';
 import { Account, FilerStatus } from '../../types/account';
@@ -72,6 +74,7 @@ import { AdvanceTaxSettingsPanel } from './AdvanceTaxSettingsPanel';
 import { BatchInventoryPanel } from './BatchInventoryPanel';
 import { PurchaseReturnPanel } from './PurchaseReturnPanel';
 import { PurchaseReportsPanel } from './PurchaseReportsPanel';
+import { PurchaseImageImportModal, PurchaseImportPayload } from './PurchaseImageImportModal';
 import { NumericInput } from '../common/NumericInput';
 import { SimpleSyncStatusBar, RecordSyncBadge } from '../common/SimpleSyncStatusBar';
 import { exportPurchaseInvoicesToExcel } from '../../utils/invoiceExcelExport';
@@ -324,6 +327,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const [draftRestored, setDraftRestored] = useState(false);
   const [purchaseSearchMatchedRows, setPurchaseSearchMatchedRows] = useState<number[]>([]);
   const [purchaseSearchActiveRow, setPurchaseSearchActiveRow] = useState<number | null>(null);
+  const [showImageImportModal, setShowImageImportModal] = useState<boolean>(false);
 
   // TWO INDEPENDENT INVOICE INTERFACES: Option 1 (POS View) vs Option 2 (MS Access View)
   const [purchaseViewMode, setPurchaseViewMode] = useState<'pos' | 'access'>(() => {
@@ -1954,6 +1958,104 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       update_master_purchase_price: false,
       update_master_retail_price: false,
     };
+  };
+
+  // Populate existing Purchase Entry datasheet from verified Image / PDF Import rows (never posts stock/accounts)
+  const handleImportFromImagePayload = (payload: PurchaseImportPayload) => {
+    setSubTab('new-invoice');
+
+    if (payload.supplierAccountId) {
+      const sup = suppliers.find((s) => s.id === payload.supplierAccountId);
+      if (sup) {
+        setSupplierId(String(sup.id));
+        setSupplierFilerStatus(sup.filer_status || 'Filer');
+        const mobilePart = sup.phone ? ` (${sup.phone})` : '';
+        setSupplierSearchQuery(`[${sup.account_code}] ${sup.account_name}${mobilePart}`);
+        setIsSupplierDropdownOpen(false);
+      }
+    }
+    if (payload.supplierInvoiceNumber) {
+      setSupplierInvoiceNumber(payload.supplierInvoiceNumber);
+    }
+    if (payload.supplierInvoiceDate) {
+      setBillDate(payload.supplierInvoiceDate);
+    }
+
+    let extraFixedDiscountRs = 0;
+    const populatedImported: PurchaseLineItem[] = [];
+
+    for (const r of payload.rows) {
+      const found = items.find((it) => it.id === Number(r.matchedItemId));
+      if (!found) continue;
+
+      const qty = Math.max(0, round2(Number(r.qty) || 0));
+      const bonus = Math.max(0, round2(Number(r.bonus) || 0));
+      const rate = r.rate && r.rate > 0 ? round2(Number(r.rate)) : Number(found.purchase_price || 0);
+      const grossEst = round2(qty * rate);
+
+      let disc1Pct = 0;
+      let remarkNote = '';
+      if (r.discountType === 'fixed_amount' && Number(r.discountValue) > 0) {
+        const fixedAmt = round2(Number(r.discountValue));
+        if (grossEst > 0 && fixedAmt <= grossEst) {
+          disc1Pct = clampDiscountPercent((fixedAmt / grossEst) * 100);
+          remarkNote = `Imp Disc Rs.${fixedAmt} (${r.supplierItemName})`;
+        } else {
+          extraFixedDiscountRs = round2(extraFixedDiscountRs + fixedAmt);
+          remarkNote = `Imp Disc Rs.${fixedAmt} added to Invoice Disc (${r.supplierItemName})`;
+        }
+      } else if (Number(r.discountValue) > 0) {
+        disc1Pct = clampDiscountPercent(Number(r.discountValue));
+        remarkNote = `Imported: ${r.supplierItemName}`;
+      } else {
+        remarkNote = `Imported: ${r.supplierItemName}`;
+      }
+
+      const line = buildPopulatedLineFromItem(found, {
+        item_id: found.id,
+        quantity: qty,
+        bonus_quantity: bonus,
+        discount_1_percent: disc1Pct,
+        discount_2_percent: 0,
+        remarks: remarkNote,
+      });
+
+      if (r.rate && r.rate > 0 && round2(r.rate) !== round2(line.purchase_rate)) {
+        line.purchase_rate = round2(r.rate);
+        line.loose_rate = round2(line.purchase_rate / Math.max(1, line.units_per_pack));
+        line.gross_amount = round2(line.quantity * line.purchase_rate);
+        const seq = calculateSequentialLineDiscount({
+          originalRate: line.purchase_rate,
+          looseRate: line.loose_rate,
+          grossAmount: line.gross_amount,
+          discount1Percent: disc1Pct,
+          discount2Percent: 0,
+        });
+        line.discount_1_percent = seq.discount_1_percent;
+        line.discount_2_percent = seq.discount_2_percent;
+        line.net_rate = seq.net_rate;
+        line.net_loose_rate = seq.net_loose_rate;
+        line.discount_percent = seq.effective_discount_percent;
+        line.discount_amount = seq.discount_amount;
+        line.taxable_amount = seq.taxable_amount;
+        line.line_total = round2(line.gross_amount + (line.tax_amount || 0) - seq.discount_amount);
+      }
+
+      populatedImported.push(line);
+    }
+
+    if (extraFixedDiscountRs > 0) {
+      setInvoiceDiscountAmount((prev) => round2((Number(prev) || 0) + extraFixedDiscountRs));
+    }
+
+    setLines((prev) => {
+      const existingPopulated = prev.filter((l) => Number(l.item_id || 0) > 0);
+      return ensureMinimumPurchaseRows([...existingPopulated, ...populatedImported], INITIAL_PURCHASE_ROWS);
+    });
+
+    setFormSuccess(
+      `Imported ${populatedImported.length} item(s) into Purchase Entry. Review rates, batches & expiry, then click Save & Post when ready.`
+    );
   };
 
   // Two-Step Purchase Price & Retail Price Update Confirmation State
@@ -5674,6 +5776,16 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           >
             <FileSpreadsheet className="w-3 h-3" />
             <span>All Excel</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowImageImportModal(true)}
+            className="px-2.5 py-0.5 rounded bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-white font-extrabold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 shadow-xs"
+            title="Import Purchase from Image / PDF (OCR + AI Matching)"
+          >
+            <Upload className="w-3 h-3" />
+            <span>Import from Image / PDF</span>
           </button>
 
           <button
@@ -11118,6 +11230,18 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           </form>
         </div>
       )}
+
+      {/* Import Purchase from Image / PDF Modal (Offline OCR + AI Matching + Alias Learning) */}
+      <PurchaseImageImportModal
+        isOpen={showImageImportModal}
+        onClose={() => setShowImageImportModal(false)}
+        items={items}
+        suppliers={suppliers}
+        initialSupplierId={supplierId}
+        initialInvoiceNumber={supplierInvoiceNumber}
+        initialBillDate={billDate}
+        onImportIntoPurchaseEntry={handleImportFromImagePayload}
+      />
     </div>
   );
 };
