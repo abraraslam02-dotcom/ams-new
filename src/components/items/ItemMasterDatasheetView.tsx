@@ -24,7 +24,14 @@ import {
   parsePackingUnits,
   round2,
 } from '../../utils/itemPricing';
-import { resolveItemTaxConfig } from '../../utils/taxCalculation';
+import {
+  resolveItemTaxConfig,
+  getTaxModeMeta,
+  TAX_MODE_GROUPS,
+  TAX_MODE_OPTIONS,
+  normalizeTaxMode,
+  type ItemTaxMode,
+} from '../../utils/taxCalculation';
 import { ITEM_CATEGORIES, classifyItemCategory } from '../../utils/itemCategory';
 
 interface ItemMasterDatasheetViewProps {
@@ -72,8 +79,10 @@ type ColKey =
   | 'retail_price'
   | 'loose_rate'
   | 'discount_percent'
+  | 'tax_mode'
   | 'tax_type'
   | 'tax_value'
+  | 'further_tax_percent'
   | 'current_stock'
   | 'opening_stock'
   | 'minimum_stock'
@@ -100,8 +109,10 @@ const EDITABLE_COLS: ColKey[] = [
   'retail_price',
   'loose_rate',
   'discount_percent',
+  'tax_mode',
   'tax_type',
   'tax_value',
+  'further_tax_percent',
   'minimum_stock',
   'rack_number',
   'status',
@@ -129,8 +140,10 @@ const DEFAULT_COL_WIDTHS: Record<ColKey, number> = {
   retail_price: 94,
   loose_rate: 88,
   discount_percent: 68,
+  tax_mode: 155,
   tax_type: 90,
   tax_value: 76,
+  further_tax_percent: 70,
   current_stock: 82,
   opening_stock: 82,
   minimum_stock: 76,
@@ -161,8 +174,10 @@ const MIN_COL_WIDTHS: Partial<Record<ColKey, number>> = {
   retail_price: 74,
   loose_rate: 70,
   discount_percent: 56,
+  tax_mode: 110,
   tax_type: 74,
   tax_value: 60,
+  further_tax_percent: 56,
   current_stock: 64,
   opening_stock: 64,
   minimum_stock: 60,
@@ -192,9 +207,11 @@ const TRACKED_DIFF_FIELDS: Array<keyof Item> = [
   'retail_price',
   'loose_rate',
   'discount_percent',
+  'tax_mode',
   'tax_type',
   'tax_value',
   'tax_percent',
+  'further_tax_percent',
   'minimum_stock',
   'rack_number',
   'status',
@@ -324,12 +341,30 @@ function syncPackingOnDraft(
     next.loose_rate = round2(Number(next.retail_price || 0) / units);
   }
 
-  if (patch.tax_type !== undefined || patch.tax_value !== undefined) {
-    const tType: ItemTaxType = next.tax_type === 'amount' ? 'amount' : 'percentage';
-    const tVal = Math.max(0, round2(Number(next.tax_value ?? next.tax_percent ?? 0)));
-    next.tax_type = tType;
-    next.tax_value = tVal;
-    next.tax_percent = tType === 'percentage' ? tVal : 0;
+  if (
+    patch.tax_mode !== undefined ||
+    patch.tax_type !== undefined ||
+    patch.tax_value !== undefined ||
+    patch.further_tax_percent !== undefined
+  ) {
+    const tMode: ItemTaxMode = normalizeTaxMode(next.tax_mode);
+    const meta = getTaxModeMeta(tMode);
+    if (meta.isZeroTax) {
+      next.tax_mode = tMode;
+      next.tax_type = 'percentage';
+      next.tax_value = 0;
+      next.tax_percent = 0;
+      next.further_tax_percent = 0;
+    } else {
+      const tType: ItemTaxType = next.tax_type === 'amount' ? 'amount' : 'percentage';
+      const tVal = Math.max(0, round2(Number(next.tax_value ?? next.tax_percent ?? 0)));
+      const ftVal = Math.min(100, Math.max(0, round2(Number(next.further_tax_percent ?? 0))));
+      next.tax_mode = tMode;
+      next.tax_type = tType;
+      next.tax_value = tVal;
+      next.tax_percent = tType === 'percentage' ? tVal : 0;
+      next.further_tax_percent = ftVal;
+    }
   }
 
   return next;
@@ -534,10 +569,14 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
             return Number(it.loose_rate || 0);
           case 'discount_percent':
             return Number(it.discount_percent || 0);
+          case 'tax_mode':
+            return it.tax_mode || 'qty';
           case 'tax_type':
             return it.tax_type || 'percentage';
           case 'tax_value':
             return Number(it.tax_value ?? it.tax_percent ?? 0);
+          case 'further_tax_percent':
+            return Number(it.further_tax_percent ?? 0);
           case 'current_stock':
             return Number(it.consolidated_stock_packs ?? it.opening_stock ?? 0);
           case 'opening_stock':
@@ -655,6 +694,15 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
         const cfg = resolveItemTaxConfig(original);
         patch.tax_type = cfg.tax_type;
         patch.tax_percent = cfg.tax_percent;
+      } else if (colKey === 'tax_mode') {
+        const cfg = resolveItemTaxConfig(original);
+        patch.tax_mode = cfg.tax_mode;
+        patch.tax_value = cfg.tax_value;
+        patch.tax_percent = cfg.tax_percent;
+        patch.further_tax_percent = cfg.further_tax_percent;
+      } else if (colKey === 'further_tax_percent') {
+        const cfg = resolveItemTaxConfig(original);
+        patch.further_tax_percent = cfg.further_tax_percent;
       } else {
         (patch as any)[colKey] = (original as any)[colKey];
       }
@@ -986,6 +1034,7 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
         ['Loose Rate', draft.loose_rate],
         ['Discount %', draft.discount_percent],
         ['Tax Value', draft.tax_value],
+        ['Further Tax %', draft.further_tax_percent],
         ['Minimum Stock', draft.minimum_stock],
       ];
       for (const [label, val] of numChecks) {
@@ -1519,8 +1568,10 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                     { key: 'retail_price', label: 'Retail (MRP)', align: 'right', groupTint: 'bg-sky-50/90' },
                     { key: 'loose_rate', label: 'Loose Rate', align: 'right', groupTint: 'bg-sky-50/90' },
                     { key: 'discount_percent', label: 'Disc %', align: 'right', groupTint: 'bg-sky-50/90' },
+                    { key: 'tax_mode', label: 'Tax Policy', align: 'left', groupTint: 'bg-sky-50/90' },
                     { key: 'tax_type', label: 'Tax Type', align: 'left', groupTint: 'bg-sky-50/90' },
                     { key: 'tax_value', label: 'Tax Val', align: 'right', groupTint: 'bg-sky-50/90' },
+                    { key: 'further_tax_percent', label: 'F.Tax %', align: 'right', groupTint: 'bg-amber-50/90' },
                     { key: 'current_stock', label: 'Curr Stk', align: 'right' },
                     { key: 'opening_stock', label: 'Open Stk', align: 'right' },
                     { key: 'minimum_stock', label: 'Min Stk', align: 'right' },
@@ -1638,9 +1689,11 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                       ? 'bg-white'
                       : 'bg-slate-50/70';
                     const taxCfg = resolveItemTaxConfig({
+                      tax_mode: item.tax_mode,
                       tax_type: item.tax_type,
                       tax_value: item.tax_value,
                       tax_percent: item.tax_percent,
+                      further_tax_percent: item.further_tax_percent,
                     });
                     const variantCount = Number(item.active_variant_count ?? item.variant_count ?? 0);
                     const hasVariants = Number(item.has_variants) === 1 || variantCount > 0;
@@ -2078,11 +2131,38 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                           />
                         </td>
 
+                        {/* Tax Policy Mode (Pakistan FBR 2026-27) */}
+                        <td className={`border-r border-slate-200 p-0 ${cellBg('tax_mode', '')}`}>
+                          <select
+                            ref={(el) => registerCellRef(item.id, 'tax_mode', el)}
+                            value={taxCfg.tax_mode}
+                            onFocus={() => setActiveCell({ rowId: item.id, colKey: 'tax_mode' })}
+                            onChange={(e) =>
+                              applyRowPatch(item.id, {
+                                tax_mode: e.target.value as ItemTaxMode,
+                              })
+                            }
+                            onKeyDown={(e) => handleCellKeyDown(e, rowIndex, item.id, 'tax_mode', true)}
+                            className={inputClass('tax_mode', 'left', 'text-emerald-900 font-medium cursor-pointer text-[11px]')}
+                          >
+                            {TAX_MODE_GROUPS.map((groupName) => (
+                              <optgroup key={groupName} label={groupName}>
+                                {TAX_MODE_OPTIONS.filter((opt) => opt.group === groupName).map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.shortLabel} — {opt.schedule}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                        </td>
+
                         {/* Tax Type */}
                         <td className={`border-r border-slate-200 p-0 ${cellBg('tax_type', '')}`}>
                           <select
                             ref={(el) => registerCellRef(item.id, 'tax_type', el)}
                             value={taxCfg.tax_type}
+                            disabled={taxCfg.tax_mode === 'exempt' || taxCfg.tax_mode === 'zero_rated'}
                             onFocus={() => setActiveCell({ rowId: item.id, colKey: 'tax_type' })}
                             onChange={(e) =>
                               applyRowPatch(item.id, {
@@ -2091,7 +2171,7 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                               })
                             }
                             onKeyDown={(e) => handleCellKeyDown(e, rowIndex, item.id, 'tax_type', true)}
-                            className={inputClass('tax_type', 'left', 'text-slate-800 cursor-pointer')}
+                            className={inputClass('tax_type', 'left', 'text-slate-800 cursor-pointer disabled:text-slate-400')}
                           >
                             <option value="percentage">% (Pct)</option>
                             <option value="amount">Rs (Fixed)</option>
@@ -2099,11 +2179,12 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                         </td>
 
                         {/* Tax Value */}
-                        <td className={`border-r border-slate-300 p-0 ${cellBg('tax_value', '')}`}>
+                        <td className={`border-r border-slate-200 p-0 ${cellBg('tax_value', '')}`}>
                           <input
                             ref={(el) => registerCellRef(item.id, 'tax_value', el)}
                             type="text"
                             inputMode="decimal"
+                            disabled={taxCfg.tax_mode === 'exempt' || taxCfg.tax_mode === 'zero_rated'}
                             value={taxCfg.tax_value}
                             onFocus={() => setActiveCell({ rowId: item.id, colKey: 'tax_value' })}
                             onChange={(e) => {
@@ -2122,7 +2203,33 @@ export const ItemMasterDatasheetView: React.FC<ItemMasterDatasheetViewProps> = (
                             }
                             onKeyDown={(e) => handleCellKeyDown(e, rowIndex, item.id, 'tax_value')}
                             onPaste={(e) => handleCellPaste(e, rowIndex, 'tax_value')}
-                            className={inputClass('tax_value', 'right', 'font-semibold text-amber-900')}
+                            className={inputClass('tax_value', 'right', 'font-semibold text-amber-900 disabled:text-slate-400')}
+                          />
+                        </td>
+
+                        {/* Further Tax % */}
+                        <td className={`border-r border-slate-300 p-0 ${cellBg('further_tax_percent', '')}`}>
+                          <input
+                            ref={(el) => registerCellRef(item.id, 'further_tax_percent', el)}
+                            type="text"
+                            inputMode="decimal"
+                            disabled={taxCfg.tax_mode === 'exempt' || taxCfg.tax_mode === 'zero_rated'}
+                            value={taxCfg.further_tax_percent}
+                            onFocus={() => setActiveCell({ rowId: item.id, colKey: 'further_tax_percent' })}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              if (raw !== '' && !/^\d*\.?\d*$/.test(raw)) return;
+                              applyRowPatch(item.id, {
+                                further_tax_percent: raw === '' ? 0 : (raw as any),
+                              });
+                            }}
+                            onBlur={(e) =>
+                              applyRowPatch(item.id, {
+                                further_tax_percent: Math.min(100, round2(Math.max(0, parseFloat(e.target.value) || 0))),
+                              })
+                            }
+                            onKeyDown={(e) => handleCellKeyDown(e, rowIndex, item.id, 'further_tax_percent')}
+                            className={inputClass('further_tax_percent', 'right', 'font-semibold text-amber-800 disabled:text-slate-400')}
                           />
                         </td>
 

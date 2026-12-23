@@ -23,9 +23,18 @@ import {
   getSalesmanLinkedRecordCount,
 } from '../utils/salesmanCodeGenerator.ts';
 import { assertPeriodOpen } from '../utils/periodLock.ts';
-import { supplyInvoicesRouter } from './supplyInvoices.ts';
+import { supplyInvoicesRouter, syncSupplyMasterTotals, ensureSupplyRegisterSchema } from './supplyInvoices.ts';
+import {
+  calculateLineTaxBreakdown,
+  resolveItemTaxConfig,
+  type ItemTaxMode,
+} from '../../src/utils/taxCalculation.ts';
 
 export const supplyRouter = Router();
+supplyRouter.use((_req, _res, next) => {
+  ensureSupplyRegisterSchema();
+  next();
+});
 supplyRouter.use('/invoice-supplies', supplyInvoicesRouter);
 
 function getSystemAccountId(accountCode: string): number {
@@ -33,10 +42,20 @@ function getSystemAccountId(accountCode: string): number {
   const row = db
     .prepare('SELECT id FROM accounts WHERE account_code = ?')
     .get(accountCode) as { id: number } | undefined;
-  if (!row) {
-    throw new Error(`Required Chart of Accounts head "${accountCode}" is missing.`);
+  if (row) return row.id;
+  if (accountCode === 'TAX-2045') {
+    const res = db
+      .prepare(`
+        INSERT INTO accounts (
+          account_code, account_name, main_group, account_group, account_type,
+          opening_balance, opening_balance_type, current_balance, current_balance_type,
+          filer_status, status, is_system_account, notes
+        ) VALUES ('TAX-2045', 'GST / Output Sales Tax Payable', 'FINANCIAL ACCOUNTS', 'Liabilities', 'Liabilities', 0.0, 'Credit', 0.0, 'Credit', 'Filer', 'Active', 1, 'Liability account for GST / Output Tax collected on sales')
+      `)
+      .run();
+    return Number(res.lastInsertRowid);
   }
-  return row.id;
+  throw new Error(`Required Chart of Accounts head "${accountCode}" is missing.`);
 }
 
 function computeBatchStatus(packQty: number, expiryDate: string, minStock: number = 0): string {
@@ -261,6 +280,12 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
       )
       .get(today) as { count: number; amount: number };
 
+    const todayInvoiceSupplies = db
+      .prepare(
+        "SELECT COUNT(*) as count, COALESCE(SUM(total_supply_amount), 0) as amount FROM supply_master WHERE supply_date = ? AND status != 'Cancelled'"
+      )
+      .get(today) as { count: number; amount: number };
+
     const pendingPacking = db
       .prepare(
         "SELECT COUNT(*) as count, COALESCE(SUM(total_supply_amount), 0) as amount FROM town_supplies WHERE supply_status = 'Packing Pending'"
@@ -273,9 +298,21 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
       )
       .get() as { count: number; amount: number };
 
+    const draftInvoiceSupplies = db
+      .prepare(
+        "SELECT COUNT(*) as count, COALESCE(SUM(total_supply_amount), 0) as amount FROM supply_master WHERE status = 'Draft'"
+      )
+      .get() as { count: number; amount: number };
+
     const dispatchedSupplies = db
       .prepare(
         "SELECT COUNT(*) as count, COALESCE(SUM(total_supply_amount), 0) as amount FROM town_supplies WHERE supply_status IN ('Dispatched', 'Partially Returned', 'Return Pending')"
+      )
+      .get() as { count: number; amount: number };
+
+    const dispatchedInvoiceSupplies = db
+      .prepare(
+        "SELECT COUNT(*) as count, COALESCE(SUM(total_supply_amount), 0) as amount FROM supply_master WHERE status IN ('Dispatched', 'Delivered')"
       )
       .get() as { count: number; amount: number };
 
@@ -291,10 +328,24 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
       )
       .get() as { count: number; amount: number };
 
-    const todayFinalSales = db
+    const pendingFinalizeInvoiceSupplies = db
       .prepare(
-        "SELECT COUNT(*) as count, COALESCE(SUM(net_total), 0) as amount FROM sales WHERE invoice_date = ? AND status = 'completed' AND town_supply_id IS NOT NULL"
+        "SELECT COUNT(*) as count, COALESCE(SUM(net_final_amount), 0) as amount FROM supply_master WHERE status IN ('Draft', 'Dispatched', 'Delivered')"
       )
+      .get() as { count: number; amount: number };
+
+    const todayFinalSales = db
+      .prepare(`
+        SELECT COUNT(*) as count, COALESCE(SUM(net_total), 0) as amount
+        FROM sales
+        WHERE invoice_date = ?
+          AND LOWER(TRIM(COALESCE(status, 'completed'))) = 'completed'
+          AND (
+            town_supply_id IS NOT NULL
+            OR TRIM(COALESCE(supply_number, '')) != ''
+            OR id IN (SELECT invoice_id FROM supply_invoice_links WHERE is_active = 1)
+          )
+      `)
       .get(today) as { count: number; amount: number };
 
     const todayRecovery = db
@@ -311,7 +362,7 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
       `)
       .get() as { total_outstanding: number };
 
-    // Salesman-wise performance
+    // Salesman-wise performance (Town Supplies + Invoice Supplies combined)
     const salesmanPerformance = db
       .prepare(`
         SELECT
@@ -322,17 +373,29 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
           s.status,
           COALESCE((SELECT COUNT(*) FROM supply_bookings b WHERE b.salesman_id = s.id AND b.status != 'Cancelled'), 0) as bookings_count,
           COALESCE((SELECT SUM(total_amount) FROM supply_bookings b WHERE b.salesman_id = s.id AND b.status != 'Cancelled'), 0) as bookings_amount,
-          COALESCE((SELECT COUNT(*) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) as supplies_count,
-          COALESCE((SELECT SUM(total_supply_amount) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) as supplies_amount,
-          COALESCE((SELECT SUM(total_return_amount) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) as returns_amount,
-          COALESCE((SELECT SUM(total_billed_amount) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) as billed_amount,
+          (
+            COALESCE((SELECT COUNT(*) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) +
+            COALESCE((SELECT COUNT(*) FROM supply_master sm WHERE (sm.salesman_id = s.id OR sm.delivery_person_id = s.id) AND sm.status != 'Cancelled'), 0)
+          ) as supplies_count,
+          (
+            COALESCE((SELECT SUM(total_supply_amount) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) +
+            COALESCE((SELECT SUM(total_supply_amount) FROM supply_master sm WHERE (sm.salesman_id = s.id OR sm.delivery_person_id = s.id) AND sm.status != 'Cancelled'), 0)
+          ) as supplies_amount,
+          (
+            COALESCE((SELECT SUM(total_return_amount) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) +
+            COALESCE((SELECT SUM(total_return_amount) FROM supply_master sm WHERE (sm.salesman_id = s.id OR sm.delivery_person_id = s.id) AND sm.status != 'Cancelled'), 0)
+          ) as returns_amount,
+          (
+            COALESCE((SELECT SUM(total_billed_amount) FROM town_supplies ts WHERE ts.salesman_id = s.id AND ts.supply_status != 'Cancelled'), 0) +
+            COALESCE((SELECT SUM(net_final_amount) FROM supply_master sm WHERE (sm.salesman_id = s.id OR sm.delivery_person_id = s.id) AND sm.status != 'Cancelled'), 0)
+          ) as billed_amount,
           COALESCE((SELECT SUM(recovery_amount) FROM supply_recoveries r WHERE r.salesman_id = s.id AND r.status = 'Posted'), 0) as recovery_amount
         FROM salesmen s
         ORDER BY s.salesman_code ASC, salesman_name ASC
       `)
       .all() as Array<Record<string, unknown>>;
 
-    // Town-wise performance
+    // Town-wise performance (Town Supplies + Invoice Supplies combined)
     const townPerformance = db
       .prepare(`
         SELECT
@@ -343,9 +406,18 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
           COALESCE((SELECT COUNT(*) FROM accounts a WHERE a.account_type IN ('Customer', 'Customer & Supplier') AND a.is_system_account = 0 AND (a.town_id = t.id OR LOWER(a.town_name) = LOWER(t.town_name) OR LOWER(a.city) = LOWER(t.town_name))), 0) as total_parties,
           COALESCE((SELECT COUNT(*) FROM town_areas ta WHERE ta.town_id = t.id), 0) as total_areas,
           COALESCE((SELECT SUM(total_amount) FROM supply_bookings b WHERE (b.town_id = t.id OR LOWER(b.town_name) = LOWER(t.town_name)) AND b.status != 'Cancelled'), 0) as bookings_amount,
-          COALESCE((SELECT SUM(total_supply_amount) FROM town_supplies ts WHERE (ts.town_id = t.id OR LOWER(ts.town_name) = LOWER(t.town_name)) AND ts.supply_status != 'Cancelled'), 0) as supply_amount,
-          COALESCE((SELECT SUM(total_return_amount) FROM town_supplies ts WHERE (ts.town_id = t.id OR LOWER(ts.town_name) = LOWER(t.town_name)) AND ts.supply_status != 'Cancelled'), 0) as return_amount,
-          COALESCE((SELECT SUM(total_billed_amount) FROM town_supplies ts WHERE (ts.town_id = t.id OR LOWER(ts.town_name) = LOWER(t.town_name)) AND ts.supply_status != 'Cancelled'), 0) as final_sales_amount,
+          (
+            COALESCE((SELECT SUM(total_supply_amount) FROM town_supplies ts WHERE (ts.town_id = t.id OR LOWER(ts.town_name) = LOWER(t.town_name)) AND ts.supply_status != 'Cancelled'), 0) +
+            COALESCE((SELECT SUM(total_supply_amount) FROM supply_master sm WHERE (sm.town_id = t.id OR LOWER(sm.town_name) = LOWER(t.town_name)) AND sm.status != 'Cancelled'), 0)
+          ) as supply_amount,
+          (
+            COALESCE((SELECT SUM(total_return_amount) FROM town_supplies ts WHERE (ts.town_id = t.id OR LOWER(ts.town_name) = LOWER(t.town_name)) AND ts.supply_status != 'Cancelled'), 0) +
+            COALESCE((SELECT SUM(total_return_amount) FROM supply_master sm WHERE (sm.town_id = t.id OR LOWER(sm.town_name) = LOWER(t.town_name)) AND sm.status != 'Cancelled'), 0)
+          ) as return_amount,
+          (
+            COALESCE((SELECT SUM(total_billed_amount) FROM town_supplies ts WHERE (ts.town_id = t.id OR LOWER(ts.town_name) = LOWER(t.town_name)) AND ts.supply_status != 'Cancelled'), 0) +
+            COALESCE((SELECT SUM(net_final_amount) FROM supply_master sm WHERE (sm.town_id = t.id OR LOWER(sm.town_name) = LOWER(t.town_name)) AND sm.status != 'Cancelled'), 0)
+          ) as final_sales_amount,
           COALESCE((SELECT SUM(recovery_amount) FROM supply_recoveries r WHERE (r.town_id = t.id OR LOWER(r.town_name) = LOWER(t.town_name)) AND r.status = 'Posted'), 0) as recovery_amount,
           COALESCE((SELECT SUM(CASE WHEN a.current_balance_type = 'Debit' THEN a.current_balance ELSE -a.current_balance END) FROM accounts a WHERE a.account_type IN ('Customer', 'Customer & Supplier') AND a.is_system_account = 0 AND (a.town_id = t.id OR LOWER(a.town_name) = LOWER(t.town_name) OR LOWER(a.city) = LOWER(t.town_name))), 0) as outstanding_amount
         FROM towns t
@@ -353,14 +425,40 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
       `)
       .all() as Array<Record<string, unknown>>;
 
-    const recentSupplies = db
+    const recentTownSupplies = db
       .prepare(`
-        SELECT *
+        SELECT *, 'town_supply' as supply_source
         FROM town_supplies
         ORDER BY id DESC
-        LIMIT 15
+        LIMIT 12
       `)
-      .all();
+      .all() as Array<Record<string, unknown>>;
+
+    const recentInvoiceSupplies = db
+      .prepare(`
+        SELECT
+          sm.id,
+          sm.supply_no as supply_number,
+          sm.supply_date,
+          COALESCE(NULLIF(TRIM(sm.town_name), ''), 'All Towns') as town_name,
+          COALESCE(NULLIF(TRIM(sm.salesman_name), ''), sm.delivery_person_name, '') as salesman_name,
+          COALESCE((SELECT COUNT(*) FROM supply_invoice_links sil WHERE sil.supply_id = sm.id AND sil.is_active = 1), 0) as total_parties,
+          COALESCE(sm.total_supply_amount, 0) as total_supply_amount,
+          COALESCE(sm.total_return_amount, 0) as total_return_amount,
+          COALESCE(sm.net_final_amount, sm.total_supply_amount, 0) as net_billable_amount,
+          COALESCE(sm.net_final_amount, 0) as total_billed_amount,
+          COALESCE(sm.total_recovered_amount, 0) as total_recovered_amount,
+          sm.status as supply_status,
+          'invoice_supply' as supply_source
+        FROM supply_master sm
+        ORDER BY sm.supply_date DESC, sm.id DESC
+        LIMIT 12
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    const recentSupplies = [...recentInvoiceSupplies, ...recentTownSupplies]
+      .sort((a, b) => String(b.supply_date || '').localeCompare(String(a.supply_date || '')) || Number(b.id) - Number(a.id))
+      .slice(0, 15);
 
     res.json({
       success: true,
@@ -368,12 +466,24 @@ supplyRouter.get('/dashboard', (req: Request, res: Response) => {
       kpis: {
         todayOrderForms: { count: Number(todayOrderForms.count || 0), amount: round2(todayOrderForms.amount) },
         todayBookings: { count: Number(todayBookings.count || 0), amount: round2(todayBookings.amount) },
-        todaySupplies: { count: Number(todaySupplies.count || 0), amount: round2(todaySupplies.amount) },
+        todaySupplies: {
+          count: Number(todaySupplies.count || 0) + Number(todayInvoiceSupplies.count || 0),
+          amount: round2(Number(todaySupplies.amount || 0) + Number(todayInvoiceSupplies.amount || 0)),
+        },
         pendingPacking: { count: Number(pendingPacking.count || 0), amount: round2(pendingPacking.amount) },
-        readyForDispatch: { count: Number(readyForDispatch.count || 0), amount: round2(readyForDispatch.amount) },
-        dispatchedSupplies: { count: Number(dispatchedSupplies.count || 0), amount: round2(dispatchedSupplies.amount) },
+        readyForDispatch: {
+          count: Number(readyForDispatch.count || 0) + Number(draftInvoiceSupplies.count || 0),
+          amount: round2(Number(readyForDispatch.amount || 0) + Number(draftInvoiceSupplies.amount || 0)),
+        },
+        dispatchedSupplies: {
+          count: Number(dispatchedSupplies.count || 0) + Number(dispatchedInvoiceSupplies.count || 0),
+          amount: round2(Number(dispatchedSupplies.amount || 0) + Number(dispatchedInvoiceSupplies.amount || 0)),
+        },
         pendingReturns: { count: Number(pendingReturns.count || 0), amount: round2(pendingReturns.amount) },
-        pendingBilling: { count: Number(pendingBilling.count || 0), amount: round2(pendingBilling.amount) },
+        pendingBilling: {
+          count: Number(pendingBilling.count || 0) + Number(pendingFinalizeInvoiceSupplies.count || 0),
+          amount: round2(Number(pendingBilling.amount || 0) + Number(pendingFinalizeInvoiceSupplies.amount || 0)),
+        },
         todayFinalSales: { count: Number(todayFinalSales.count || 0), amount: round2(todayFinalSales.amount) },
         todayRecovery: { count: Number(todayRecovery.count || 0), amount: round2(todayRecovery.amount) },
         totalOutstanding: round2(Math.max(0, Number(totalOutstandingRow?.total_outstanding || 0))),
@@ -2964,6 +3074,12 @@ supplyRouter.post('/dispatches', (req: Request, res: Response) => {
       throw new Error(`Supply ${String(supply.supply_number)} has already been dispatched. Duplicate dispatch is prevented.`);
     }
 
+    if (Number(supply.super_admin_reviewed ?? 1) === 0) {
+      throw new Error(
+        `Supply ${String(supply.supply_number)} is pending Super Admin Review. Please click "Approve for Dispatch" in Dispatch or Import Booking first.`
+      );
+    }
+
     const dispatchDate = String(body.dispatch_date || getPakistanDateISO());
     const dispatchNumber =
       String(body.dispatch_number || '').trim() ||
@@ -3814,11 +3930,24 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
         discPct: number;
         grossAmount: number;
         discAmount: number;
+        taxableLineAmount: number;
+        taxMode: ItemTaxMode;
+        taxType: string;
+        taxValue: number;
+        taxPercent: number;
+        taxBaseAmount: number;
+        furtherTaxPercent: number;
+        furtherTaxAmount: number;
+        taxAmount: number;
         lineTotal: number;
         unitsPerPack: number;
         totalUnits: number;
         costPricePerUnit: number;
       }> = [];
+
+      const customerFilerStatus = normalizeFilerStatusValue(customerRow.filer_status, 'Non-Filer');
+      const isCustomerTaxExempt = customerFilerStatus === 'Exempt';
+      const isUnregisteredBuyer = customerFilerStatus === 'Non-Filer';
 
       for (const psItem of psItems) {
         const psItemId = Number(psItem.id);
@@ -3849,17 +3978,77 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
         }
 
         const itemRow = db
-          .prepare('SELECT packing, purchase_price FROM items WHERE id = ?')
-          .get(Number(psItem.item_id)) as { packing: string; purchase_price: number } | undefined;
-        const parsed = parsePacking(String(psItem.packing || itemRow?.packing || '1x1'));
+          .prepare(
+            `SELECT packing, purchase_price, trade_price, retail_price,
+                    tax_mode, tax_type, tax_value, tax_percent, further_tax_percent
+             FROM items WHERE id = ?`
+          )
+          .get(Number(psItem.item_id)) as Record<string, unknown> | undefined;
+
+        const billVariantId = psItem.variant_id ? Number(psItem.variant_id) : null;
+        let variantRow: Record<string, unknown> | undefined;
+        if (billVariantId) {
+          try {
+            variantRow = db
+              .prepare('SELECT * FROM item_variants WHERE id = ?')
+              .get(billVariantId) as Record<string, unknown> | undefined;
+          } catch {
+            variantRow = undefined;
+          }
+        }
+        const useVarCustom = variantRow && Number(variantRow.use_parent_pricing ?? 1) === 0;
+
+        const parsed = parsePacking(
+          String(psItem.packing || (useVarCustom ? variantRow?.packing : undefined) || itemRow?.packing || '1x1')
+        );
         const unitPrice = round2(Number(psItem.trade_price || 0));
         const discPct = round2(Number(psItem.discount_percent || 0));
         const grossAmount = round2(billQty * unitPrice);
         const discAmount = round2((grossAmount * discPct) / 100);
-        const lineTotal = round2(grossAmount - discAmount);
+        const taxableLineAmount = round2(grossAmount - discAmount);
         const bonusQty = alreadyBilledQty === 0 ? round2(Number(psItem.bonus_quantity || 0)) : 0;
+
+        const resolvedLineTax = resolveItemTaxConfig({
+          tax_mode: (itemRow?.tax_mode as string | undefined) || 'qty',
+          tax_type: (itemRow?.tax_type as string | undefined) || 'percentage',
+          tax_value: Number(
+            useVarCustom
+              ? (variantRow?.tax_percent ?? itemRow?.tax_value ?? itemRow?.tax_percent ?? 0)
+              : (itemRow?.tax_value ?? itemRow?.tax_percent ?? 0)
+          ),
+          tax_percent: Number(
+            useVarCustom
+              ? (variantRow?.tax_percent ?? itemRow?.tax_percent ?? 0)
+              : (itemRow?.tax_percent ?? 0)
+          ),
+          further_tax_percent: Number(itemRow?.further_tax_percent ?? 0),
+        });
+
+        const taxBreakdown = isCustomerTaxExempt
+          ? { taxMode: resolvedLineTax.tax_mode, taxBase: 0, salesTax: 0, furtherTax: 0, totalTax: 0, isInclusive: false }
+          : calculateLineTaxBreakdown({
+              grossAmount,
+              quantity: billQty,
+              bonusQuantity: bonusQty,
+              looseQuantity: 0,
+              unitsPerPack: parsed.unitsPerPack,
+              discountAmount: discAmount,
+              retailPrice: Number((useVarCustom ? variantRow?.retail_price : undefined) || itemRow?.retail_price || 0),
+              tradePrice: Number((useVarCustom ? variantRow?.trade_price : undefined) || itemRow?.trade_price || unitPrice),
+              purchasePrice: Number((useVarCustom ? variantRow?.purchase_price : undefined) || itemRow?.purchase_price || 0),
+              taxMode: resolvedLineTax.tax_mode,
+              taxType: resolvedLineTax.tax_type,
+              taxValue: resolvedLineTax.tax_value,
+              taxPercent: resolvedLineTax.tax_percent,
+              furtherTaxPercent: resolvedLineTax.further_tax_percent,
+              isUnregisteredBuyer,
+            });
+
+        const lineTotal = round2(grossAmount + taxBreakdown.salesTax + taxBreakdown.furtherTax - discAmount);
         const totalUnits = round2((billQty + bonusQty) * parsed.unitsPerPack);
-        const costPricePerUnit = round2(Number(itemRow?.purchase_price || 0) / parsed.unitsPerPack);
+        const costPricePerUnit = round2(
+          Number((useVarCustom ? variantRow?.purchase_price : undefined) || itemRow?.purchase_price || 0) / parsed.unitsPerPack
+        );
 
         linesToBill.push({
           psItem,
@@ -3869,6 +4058,15 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
           discPct,
           grossAmount,
           discAmount,
+          taxableLineAmount,
+          taxMode: resolvedLineTax.tax_mode,
+          taxType: resolvedLineTax.tax_type,
+          taxValue: resolvedLineTax.tax_value,
+          taxPercent: resolvedLineTax.tax_percent,
+          taxBaseAmount: taxBreakdown.taxBase,
+          furtherTaxPercent: resolvedLineTax.further_tax_percent,
+          furtherTaxAmount: taxBreakdown.furtherTax,
+          taxAmount: taxBreakdown.salesTax,
           lineTotal,
           unitsPerPack: parsed.unitsPerPack,
           totalUnits,
@@ -3883,7 +4081,10 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
       const grossTotal = round2(linesToBill.reduce((s, l) => s + l.grossAmount, 0));
       const itemDiscountTotal = round2(linesToBill.reduce((s, l) => s + l.discAmount, 0));
       const taxableAmount = round2(Math.max(0, grossTotal - itemDiscountTotal));
-      const netTotal = taxableAmount;
+      const totalGst = round2(linesToBill.reduce((s, l) => s + l.taxAmount, 0));
+      const totalFurtherTax = round2(linesToBill.reduce((s, l) => s + l.furtherTaxAmount, 0));
+      const totalTaxAmount = round2(totalGst + totalFurtherTax);
+      const netTotal = round2(taxableAmount + totalTaxAmount);
 
       recalculateAccountBalance(customerAccountId);
       const freshCust = db
@@ -3906,7 +4107,7 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
           delivery_status, delivery_date,
           invoice_type, payment_mode,
           gross_total, item_discount_amount, discount_amount, taxable_amount,
-          gst_amount, tax_amount, net_total,
+          gst_amount, further_tax_amount, tax_amount, net_total,
           previous_customer_balance, previous_balance_type,
           total_receivable, paid_amount, balance_amount,
           status, remarks,
@@ -3917,7 +4118,7 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
           'Delivered', ?,
           'Wholesale', 'Credit',
           ?, ?, ?, ?,
-          0, 0, ?,
+          ?, ?, ?, ?,
           ?, ?,
           ?, 0, ?,
           'completed', ?,
@@ -3938,6 +4139,9 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
         itemDiscountTotal,
         itemDiscountTotal,
         taxableAmount,
+        totalGst,
+        totalFurtherTax,
+        totalTaxAmount,
         netTotal,
         prevBalance,
         prevType,
@@ -3962,8 +4166,9 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
           available_stock_packs, available_stock_units,
           quantity, bonus_quantity, unit_price, discount_percent, discount_amount,
           loose_quantity, loose_rate, total_units, cost_price_per_unit,
-          gross_amount, taxable_amount, tax_percent, tax_amount, line_total
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 0, 0, ?)
+          gross_amount, taxable_amount, tax_mode, tax_type, tax_value, tax_percent,
+          tax_base_amount, further_tax_percent, further_tax_amount, tax_amount, line_total
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const l of linesToBill) {
@@ -3993,7 +4198,15 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
           l.totalUnits,
           l.costPricePerUnit,
           l.grossAmount,
-          l.lineTotal,
+          l.taxableLineAmount,
+          l.taxMode,
+          l.taxType,
+          l.taxValue,
+          l.taxPercent,
+          l.taxBaseAmount,
+          l.furtherTaxPercent,
+          l.furtherTaxAmount,
+          l.taxAmount,
           l.lineTotal
         );
 
@@ -4007,9 +4220,10 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
 
       // Post Double-Entry Journal Entry for Final Bill
       if (netTotal > 0) {
+        const gstPayableAccountId = totalTaxAmount > 0 ? getSystemAccountId('TAX-2045') : null;
         const totalCogs = round2(linesToBill.reduce((s, l) => s + l.totalUnits * l.costPricePerUnit, 0));
         const jeTotalSide = round2(
-          (itemDiscountTotal > 0 ? grossTotal : taxableAmount) + totalCogs
+          (itemDiscountTotal > 0 ? grossTotal : taxableAmount) + totalTaxAmount + totalCogs
         );
         const jeNumber = getNextJournalNumber('JE-SAL');
         const jeRes = db
@@ -4065,6 +4279,17 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
           `Medicine Sales Revenue (${invoiceNumber})`
         );
 
+        if (totalTaxAmount > 0 && gstPayableAccountId) {
+          insertJeLine.run(
+            journalEntryId,
+            gstPayableAccountId,
+            'general',
+            0,
+            totalTaxAmount,
+            `Output GST / Sales Tax collected (${invoiceNumber})`
+          );
+        }
+
         if (totalCogs > 0) {
           insertJeLine.run(journalEntryId, cogsAccountId, 'general', totalCogs, 0, `COGS for ${invoiceNumber}`);
           insertJeLine.run(
@@ -4081,6 +4306,7 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
         recalculateAccountBalance(customerAccountId);
         recalculateAccountBalance(salesIncomeAccountId);
         if (itemDiscountTotal > 0) recalculateAccountBalance(salesDiscountAccountId);
+        if (gstPayableAccountId) recalculateAccountBalance(gstPayableAccountId);
       }
 
       // Update party_supplies billing status
@@ -4280,12 +4506,25 @@ supplyRouter.post('/recoveries', (req: Request, res: Response) => {
 
       const townSupplyId = entry.town_supply_id ? Number(entry.town_supply_id) : null;
       const partySupplyId = entry.party_supply_id ? Number(entry.party_supply_id) : null;
+      let supplyId = entry.supply_id ? Number(entry.supply_id) : null;
       let supplyNumber = String(entry.supply_number || '').trim();
       if (townSupplyId && !supplyNumber) {
         const ts = db.prepare('SELECT supply_number FROM town_supplies WHERE id = ?').get(townSupplyId) as
           | { supply_number: string }
           | undefined;
         if (ts) supplyNumber = ts.supply_number;
+      }
+      if (supplyId && !supplyNumber) {
+        const sm = db.prepare('SELECT supply_no FROM supply_master WHERE id = ?').get(supplyId) as
+          | { supply_no: string }
+          | undefined;
+        if (sm) supplyNumber = sm.supply_no;
+      }
+      if (!supplyId && supplyNumber && !townSupplyId) {
+        try {
+          const sm = db.prepare("SELECT id FROM supply_master WHERE LOWER(TRIM(supply_no)) = LOWER(TRIM(?)) AND status != 'Cancelled'").get(supplyNumber) as { id: number } | undefined;
+          if (sm) supplyId = sm.id;
+        } catch {}
       }
 
       const saleId = entry.sale_id ? Number(entry.sale_id) : null;
@@ -4456,17 +4695,24 @@ supplyRouter.post('/recoveries', (req: Request, res: Response) => {
       // 5. Update linked Sales Invoice paid_amount & balance_amount if saleId provided
       if (saleId) {
         const sRow = db
-          .prepare('SELECT paid_amount, total_receivable FROM sales WHERE id = ?')
-          .get(saleId) as { paid_amount: number; total_receivable: number } | undefined;
+          .prepare('SELECT paid_amount, total_receivable, net_total FROM sales WHERE id = ?')
+          .get(saleId) as { paid_amount: number; total_receivable: number; net_total: number } | undefined;
         if (sRow) {
           const newPaid = round2(Number(sRow.paid_amount || 0) + recoveryAmount);
-          const newBal = round2(Number(sRow.total_receivable || 0) - newPaid);
+          const newBal = round2(Math.max(0, Number(sRow.total_receivable || sRow.net_total || 0) - newPaid));
           db.prepare('UPDATE sales SET paid_amount = ?, balance_amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
             newPaid,
             newBal,
             saleId
           );
         }
+      }
+
+      if (supplyId) {
+        try {
+          db.prepare('UPDATE supply_recoveries SET supply_id = ? WHERE id = ?').run(supplyId, recoveryId);
+          syncSupplyMasterTotals(db, supplyId);
+        } catch {}
       }
 
       // 6. Update linked Party Supply & Town Supply recovered_amount
@@ -4597,6 +4843,41 @@ supplyRouter.get('/recovery-reports', (req: Request, res: Response) => {
             `)
             .get(pId) as { sup: number; ret: number; net_bill: number };
 
+          // Also include invoice supplies (supply_master) for this party (where town_supply_id IS NULL so no double counting)
+          const invSup = db
+            .prepare(`
+              SELECT COALESCE(SUM(s.net_total), 0) as sup
+              FROM sales s
+              WHERE s.customer_account_id = ?
+                AND LOWER(TRIM(COALESCE(s.status, 'completed'))) = 'completed'
+                AND s.town_supply_id IS NULL
+                AND (
+                  TRIM(COALESCE(s.supply_number, '')) != ''
+                  OR s.id IN (SELECT sil.invoice_id FROM supply_invoice_links sil WHERE sil.is_active = 1)
+                )
+            `)
+            .get(pId) as { sup: number };
+
+          const invRet = db
+            .prepare(`
+              SELECT COALESCE(SUM(sr.total_refund_amount), 0) as ret
+              FROM sale_returns sr
+              LEFT JOIN sales s ON s.id = sr.original_sale_id
+              WHERE sr.customer_account_id = ?
+                AND LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'
+                AND (s.id IS NULL OR s.town_supply_id IS NULL)
+                AND (
+                  sr.supply_id IS NOT NULL
+                  OR TRIM(COALESCE(sr.supply_number, '')) != ''
+                  OR sr.original_sale_id IN (SELECT sil.invoice_id FROM supply_invoice_links sil WHERE sil.is_active = 1)
+                )
+            `)
+            .get(pId) as { ret: number };
+
+          const combinedSup = round2(Number(pSupply.sup || 0) + Number(invSup?.sup || 0));
+          const combinedRet = round2(Number(pSupply.ret || 0) + Number(invRet?.ret || 0));
+          const combinedNetBill = round2(Math.max(0, Number(pSupply.net_bill || 0) + Math.max(0, Number(invSup?.sup || 0) - Number(invRet?.ret || 0))));
+
           let recRows = db
             .prepare("SELECT * FROM supply_recoveries WHERE party_account_id = ? AND status = 'Posted'")
             .all(pId) as Array<Record<string, unknown>>;
@@ -4616,9 +4897,9 @@ supplyRouter.get('/recovery-reports', (req: Request, res: Response) => {
             party_name: String(p.account_name),
             area_name: String(p.area_name || ''),
             salesman_name: String(p.assigned_salesman_name || ''),
-            supplied_amount: round2(pSupply.sup),
-            return_amount: round2(pSupply.ret),
-            net_final_bill: round2(pSupply.net_bill),
+            supplied_amount: combinedSup,
+            return_amount: combinedRet,
+            net_final_bill: combinedNetBill,
             total_recovery: pRecovered,
             remaining_balance: Math.max(0, remBal),
             recoveries: recRows,
@@ -4645,23 +4926,23 @@ supplyRouter.get('/recovery-reports', (req: Request, res: Response) => {
       });
     }
 
-    // C. supply-wise
-    let supplies = db
+    // C. supply-wise (Unified: Town Supplies + Invoice Supplies / supply_master)
+    let townSupplies = db
       .prepare("SELECT * FROM town_supplies WHERE supply_status != 'Cancelled' ORDER BY supply_date DESC, id DESC")
       .all() as Array<Record<string, unknown>>;
 
-    if (fromDate) supplies = supplies.filter((s) => String(s.supply_date) >= fromDate);
-    if (toDate) supplies = supplies.filter((s) => String(s.supply_date) <= toDate);
-    if (salesmanId) supplies = supplies.filter((s) => Number(s.salesman_id) === salesmanId);
-    if (townId) supplies = supplies.filter((s) => Number(s.town_id) === townId);
+    if (fromDate) townSupplies = townSupplies.filter((s) => String(s.supply_date) >= fromDate);
+    if (toDate) townSupplies = townSupplies.filter((s) => String(s.supply_date) <= toDate);
+    if (salesmanId) townSupplies = townSupplies.filter((s) => Number(s.salesman_id) === salesmanId);
+    if (townId) townSupplies = townSupplies.filter((s) => Number(s.town_id) === townId);
     if (supplyNumber) {
-      supplies = supplies.filter((s) => String(s.supply_number || '').toLowerCase().includes(supplyNumber));
+      townSupplies = townSupplies.filter((s) => String(s.supply_number || '').toLowerCase().includes(supplyNumber));
     }
 
-    const supplyRows = supplies.map((s) => {
+    const townSupplyRows = townSupplies.map((s) => {
       const tsId = Number(s.id);
       const recEntries = db
-        .prepare("SELECT * FROM supply_recoveries WHERE town_supply_id = ? AND status = 'Posted' ORDER BY recovery_date ASC, id ASC")
+        .prepare("SELECT * FROM supply_recoveries WHERE town_supply_id = ? AND COALESCE(status, 'Posted') != 'Cancelled' ORDER BY recovery_date ASC, id ASC")
         .all(tsId) as Array<Record<string, unknown>>;
       const totalRec = round2(recEntries.reduce((sum, r) => sum + Number(r.recovery_amount || 0), 0));
       const netBill = round2(Number(s.net_billable_amount || 0));
@@ -4669,6 +4950,7 @@ supplyRouter.get('/recovery-reports', (req: Request, res: Response) => {
 
       return {
         town_supply_id: tsId,
+        supply_source: 'town_supply',
         supply_number: String(s.supply_number),
         supply_date: String(s.supply_date),
         salesman_name: String(s.salesman_name || ''),
@@ -4682,6 +4964,85 @@ supplyRouter.get('/recovery-reports', (req: Request, res: Response) => {
         recovery_entries: recEntries,
       };
     });
+
+    let invSupplies = db
+      .prepare("SELECT * FROM supply_master WHERE status != 'Cancelled' ORDER BY supply_date DESC, id DESC")
+      .all() as Array<Record<string, unknown>>;
+
+    if (fromDate) invSupplies = invSupplies.filter((s) => String(s.supply_date) >= fromDate);
+    if (toDate) invSupplies = invSupplies.filter((s) => String(s.supply_date) <= toDate);
+    if (salesmanId) {
+      invSupplies = invSupplies.filter((s) => Number(s.salesman_id) === salesmanId || Number(s.delivery_person_id) === salesmanId);
+    }
+    if (townId) invSupplies = invSupplies.filter((s) => Number(s.town_id) === townId);
+    if (supplyNumber) {
+      invSupplies = invSupplies.filter((s) => String(s.supply_no || '').toLowerCase().includes(supplyNumber));
+    }
+
+    const invSupplyRows = invSupplies.map((sm) => {
+      const smId = Number(sm.id);
+      const smNo = String(sm.supply_no || '');
+      const aggSales = db
+        .prepare(`
+          SELECT COALESCE(SUM(s.net_total), 0) as gross_sum,
+                 COALESCE(SUM(s.paid_amount), 0) as paid_sum
+          FROM supply_invoice_links sil
+          JOIN sales s ON s.id = sil.invoice_id
+          WHERE sil.supply_id = ? AND sil.is_active = 1
+            AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+        `)
+        .get(smId) as { gross_sum: number; paid_sum: number };
+
+      const retRow = db
+        .prepare(`
+          SELECT COALESCE(SUM(sr.total_refund_amount), 0) as ret_sum
+          FROM sale_returns sr
+          WHERE LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'
+            AND (
+              sr.supply_id = ?
+              OR (sr.supply_number IS NOT NULL AND LOWER(TRIM(sr.supply_number)) = LOWER(TRIM(?)))
+              OR sr.original_sale_id IN (SELECT invoice_id FROM supply_invoice_links WHERE supply_id = ? AND is_active = 1)
+            )
+        `)
+        .get(smId, smNo, smId) as { ret_sum: number };
+
+      const recEntries = db
+        .prepare(`
+          SELECT * FROM supply_recoveries
+          WHERE COALESCE(status, 'Posted') != 'Cancelled'
+            AND (supply_id = ? OR (supply_number IS NOT NULL AND LOWER(TRIM(supply_number)) = LOWER(TRIM(?))))
+          ORDER BY recovery_date ASC, id ASC
+        `)
+        .all(smId, smNo) as Array<Record<string, unknown>>;
+
+      const grossAmt = round2(Number(aggSales?.gross_sum || sm.total_supply_amount || 0));
+      const retAmt = round2(Number(retRow?.ret_sum || sm.total_return_amount || 0));
+      const netBill = round2(Math.max(0, grossAmt - retAmt));
+      const totalRec = round2(recEntries.reduce((sum, r) => sum + Number(r.recovery_amount || 0), 0));
+      const effectiveCollected = round2(Math.min(netBill, Math.max(Number(aggSales?.paid_sum || 0), totalRec)));
+      const pendingBal = round2(Math.max(0, netBill - effectiveCollected));
+
+      return {
+        town_supply_id: smId,
+        supply_id: smId,
+        supply_source: 'invoice_supply',
+        supply_number: smNo,
+        supply_date: String(sm.supply_date || ''),
+        salesman_name: String(sm.salesman_name || sm.delivery_person_name || ''),
+        town_name: String(sm.town_name || ''),
+        total_supply_amount: grossAmt,
+        total_return_amount: retAmt,
+        net_bill_amount: netBill,
+        total_recovered_amount: totalRec,
+        pending_balance: pendingBal,
+        supply_status: String(sm.status || 'Draft'),
+        recovery_entries: recEntries,
+      };
+    });
+
+    const supplyRows = [...invSupplyRows, ...townSupplyRows].sort(
+      (a, b) => String(b.supply_date).localeCompare(String(a.supply_date)) || Number(b.town_supply_id) - Number(a.town_supply_id)
+    );
 
     return res.json({
       success: true,
@@ -4721,6 +5082,43 @@ supplyRouter.get('/settlements/preview', (req: Request, res: Response) => {
       `)
       .get(salesmanId, fromDate, toDate) as { sup_amt: number; ret_amt: number; bill_amt: number };
 
+    // Consolidate regular invoice supplies (supply_master) for this salesman
+    let invoiceSupAmt = 0;
+    let invoiceRetAmt = 0;
+    let invoiceBillAmt = 0;
+    try {
+      const invSupRow = db
+        .prepare(`
+          SELECT COALESCE(SUM(total_supply_amount), 0) as sup_amt,
+                 COALESCE(SUM(total_return_amount), 0) as ret_amt,
+                 COALESCE(SUM(net_final_amount), 0) as bill_amt
+          FROM supply_master
+          WHERE (salesman_id = ? OR delivery_person_id = ?)
+            AND supply_date BETWEEN ? AND ?
+            AND status != 'Cancelled'
+        `)
+        .get(salesmanId, salesmanId, fromDate, toDate) as { sup_amt: number; ret_amt: number; bill_amt: number } | undefined;
+      if (invSupRow) {
+        invoiceSupAmt = Number(invSupRow.sup_amt || 0);
+        invoiceRetAmt = Number(invSupRow.ret_amt || 0);
+        invoiceBillAmt = Number(invSupRow.bill_amt || 0);
+      }
+    } catch {}
+
+    // Include direct sale returns linked to this salesman
+    let directRetAmt = 0;
+    try {
+      const dirRetRow = db
+        .prepare(`
+          SELECT COALESCE(SUM(total_refund_amount), 0) as ret_amt
+          FROM sale_returns
+          WHERE salesman_id = ? AND return_date BETWEEN ? AND ? AND LOWER(TRIM(COALESCE(status, 'completed'))) = 'completed'
+            AND (supply_id IS NULL OR supply_id NOT IN (SELECT id FROM supply_master WHERE status != 'Cancelled'))
+        `)
+        .get(salesmanId, fromDate, toDate) as { ret_amt: number } | undefined;
+      if (dirRetRow) directRetAmt = Number(dirRetRow.ret_amt || 0);
+    } catch {}
+
     const unsettledRecoveries = db
       .prepare(`
         SELECT *
@@ -4749,6 +5147,10 @@ supplyRouter.get('/settlements/preview', (req: Request, res: Response) => {
       `)
       .get(salesmanId) as { out_bal: number };
 
+    const totalSuppliesCombined = round2(Number(suppliesRow.sup_amt || 0) + invoiceSupAmt);
+    const totalReturnsCombined = round2(Number(suppliesRow.ret_amt || 0) + invoiceRetAmt + directRetAmt);
+    const totalFinalBillingCombined = round2(Number(suppliesRow.bill_amt || 0) + invoiceBillAmt);
+
     res.json({
       success: true,
       preview: {
@@ -4756,9 +5158,9 @@ supplyRouter.get('/settlements/preview', (req: Request, res: Response) => {
         salesman_name: String(salesman.full_name || salesman.name || ''),
         from_date: fromDate,
         to_date: toDate,
-        total_supplies: round2(suppliesRow.sup_amt),
-        total_returns: round2(suppliesRow.ret_amt),
-        total_final_billing: round2(suppliesRow.bill_amt),
+        total_supplies: totalSuppliesCombined,
+        total_returns: totalReturnsCombined,
+        total_final_billing: totalFinalBillingCombined,
         total_cash_collected: cashCollected,
         total_bank_collections: bankCollected,
         total_outstanding: round2(Math.max(0, Number(assignedPartiesRow.out_bal || 0))),
@@ -4999,7 +5401,7 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
       }
     }
 
-    // 2. SUPPLY & DISPATCH REPORTS
+    // 2. SUPPLY & DISPATCH REPORTS (Town Supplies + Invoice Supplies)
     else if (category === 'supply') {
       let supplies = db
         .prepare("SELECT * FROM town_supplies WHERE supply_status != 'Cancelled' ORDER BY supply_date DESC, id DESC")
@@ -5009,6 +5411,15 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
       if (salesmanId) supplies = supplies.filter((s) => Number(s.salesman_id) === salesmanId);
       if (townId) supplies = supplies.filter((s) => Number(s.town_id) === townId);
       if (supplyNumber) supplies = supplies.filter((s) => String(s.supply_number || '').toLowerCase().includes(supplyNumber));
+
+      let invSupplies = db
+        .prepare("SELECT * FROM supply_master WHERE status != 'Cancelled' ORDER BY supply_date DESC, id DESC")
+        .all() as Array<Record<string, unknown>>;
+      if (fromDate) invSupplies = invSupplies.filter((s) => String(s.supply_date) >= fromDate);
+      if (toDate) invSupplies = invSupplies.filter((s) => String(s.supply_date) <= toDate);
+      if (salesmanId) invSupplies = invSupplies.filter((s) => Number(s.salesman_id) === salesmanId || Number(s.delivery_person_id) === salesmanId);
+      if (townId) invSupplies = invSupplies.filter((s) => Number(s.town_id) === townId);
+      if (supplyNumber) invSupplies = invSupplies.filter((s) => String(s.supply_no || '').toLowerCase().includes(supplyNumber));
 
       if (reportKey === 'item-wise-supply') {
         columns = [
@@ -5038,10 +5449,41 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
             });
           }
         }
+        for (const sm of invSupplies) {
+          const saleItems = db
+            .prepare(`
+              SELECT si.*, s.customer_account_id, s.customer_name, s.invoice_number
+              FROM supply_invoice_links sil
+              JOIN sales s ON s.id = sil.invoice_id
+              JOIN sale_items si ON si.sale_id = s.id
+              WHERE sil.supply_id = ? AND sil.is_active = 1
+                AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+              ORDER BY si.id ASC
+            `)
+            .all(Number(sm.id)) as Array<Record<string, unknown>>;
+          for (const si of saleItems) {
+            if (partyId && Number(si.customer_account_id) !== partyId) continue;
+            const supQty = round2(Number(si.quantity || 0));
+            const retQty = round2(Number(si.returned_pack_qty || 0));
+            rows.push({
+              supply_number: sm.supply_no,
+              supply_date: sm.supply_date,
+              town_name: sm.town_name || '-',
+              party_name: si.customer_name || '-',
+              company_name: si.company_name || '-',
+              item_name: si.item_name || '-',
+              supply_quantity: supQty,
+              bonus_quantity: round2(Number(si.bonus_quantity || 0)),
+              returned_quantity: retQty,
+              net_billable_qty: round2(Math.max(0, supQty - retQty)),
+              amount: round2(Number(si.line_total || 0)),
+            });
+          }
+        }
       } else if (reportKey === 'party-wise-supply') {
         columns = [
           { key: 'supply_number', label: 'Supply No' },
-          { key: 'party_supply_number', label: 'Party Slip No' },
+          { key: 'party_supply_number', label: 'Invoice / Slip No' },
           { key: 'supply_date', label: 'Date' },
           { key: 'salesman_name', label: 'Salesman' },
           { key: 'town_name', label: 'Town' },
@@ -5061,34 +5503,97 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
             rows.push(ps);
           }
         }
+        for (const sm of invSupplies) {
+          const invRows = db
+            .prepare(`
+              SELECT s.id, s.invoice_number, s.customer_account_id, s.customer_name, s.net_total,
+                     COALESCE((SELECT SUM(COALESCE(si.quantity, 0) + COALESCE(si.bonus_quantity, 0)) FROM sale_items si WHERE si.sale_id = s.id), 0) as qty_sum,
+                     COALESCE((SELECT SUM(sr.total_refund_amount) FROM sale_returns sr WHERE sr.original_sale_id = s.id AND LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'), 0) as ret_sum
+              FROM supply_invoice_links sil
+              JOIN sales s ON s.id = sil.invoice_id
+              WHERE sil.supply_id = ? AND sil.is_active = 1
+                AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+              ORDER BY sil.invoice_sequence ASC
+            `)
+            .all(Number(sm.id)) as Array<Record<string, unknown>>;
+          for (const inv of invRows) {
+            if (partyId && Number(inv.customer_account_id) !== partyId) continue;
+            const supAmt = round2(Number(inv.net_total || 0));
+            const retAmt = round2(Number(inv.ret_sum || 0));
+            rows.push({
+              supply_number: sm.supply_no,
+              party_supply_number: inv.invoice_number,
+              supply_date: sm.supply_date,
+              salesman_name: sm.salesman_name || sm.delivery_person_name || '-',
+              town_name: sm.town_name || '-',
+              party_name: inv.customer_name || '-',
+              supply_qty: round2(Number(inv.qty_sum || 0)),
+              supply_amount: supAmt,
+              return_amount: retAmt,
+              net_billable_amount: round2(Math.max(0, supAmt - retAmt)),
+              supply_status: sm.status,
+            });
+          }
+        }
       } else {
-        // town-wise-supply, supply-number-wise, salesman-wise-supply, packing-list, pending-packing, dispatch-report, pending-dispatch
         if (reportKey === 'pending-packing') {
           supplies = supplies.filter((s) => String(s.supply_status) === 'Packing Pending');
+          invSupplies = [];
         } else if (reportKey === 'pending-dispatch') {
           supplies = supplies.filter((s) => String(s.supply_status) === 'Ready for Dispatch');
+          invSupplies = invSupplies.filter((s) => String(s.dispatch_status) !== 'Dispatched');
         } else if (reportKey === 'dispatch-report') {
           supplies = supplies.filter((s) => Number(s.stock_deducted) === 1);
+          invSupplies = invSupplies.filter((s) => String(s.dispatch_status) === 'Dispatched');
         }
+
+        const formattedInvSupplies = invSupplies.map((sm) => {
+          const stats = db
+            .prepare(`
+              SELECT COUNT(*) as cnt,
+                     COALESCE(SUM(s.net_total), 0) as sup_sum,
+                     COALESCE(SUM((SELECT COALESCE(SUM(COALESCE(si.quantity, 0) + COALESCE(si.bonus_quantity, 0)), 0) FROM sale_items si WHERE si.sale_id = s.id)), 0) as qty_sum
+              FROM supply_invoice_links sil
+              JOIN sales s ON s.id = sil.invoice_id
+              WHERE sil.supply_id = ? AND sil.is_active = 1
+                AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+            `)
+            .get(Number(sm.id)) as { cnt: number; sup_sum: number; qty_sum: number };
+          const supAmt = round2(Number(stats?.sup_sum || sm.total_supply_amount || 0));
+          const retAmt = round2(Number(sm.total_return_amount || 0));
+          return {
+            supply_number: sm.supply_no,
+            supply_date: sm.supply_date,
+            salesman_name: sm.salesman_name || sm.delivery_person_name || '-',
+            town_name: sm.town_name || '-',
+            total_parties: Number(stats?.cnt || 0),
+            total_supply_qty: round2(Number(stats?.qty_sum || 0)),
+            total_supply_amount: supAmt,
+            total_return_amount: retAmt,
+            net_billable_amount: round2(Math.max(0, supAmt - retAmt)),
+            packing_status: sm.dispatch_status || 'Dispatched',
+            supply_status: sm.status,
+          };
+        });
 
         columns = [
           { key: 'supply_number', label: 'Supply No' },
           { key: 'supply_date', label: 'Supply Date' },
           { key: 'salesman_name', label: 'Salesman' },
           { key: 'town_name', label: 'Town' },
-          { key: 'total_parties', label: 'Parties', align: 'right' },
+          { key: 'total_parties', label: 'Parties / Inv', align: 'right' },
           { key: 'total_supply_qty', label: 'Supply Qty', align: 'right' },
           { key: 'total_supply_amount', label: 'Supply Amount', align: 'right' },
           { key: 'total_return_amount', label: 'Return Amount', align: 'right' },
           { key: 'net_billable_amount', label: 'Net Billable', align: 'right' },
-          { key: 'packing_status', label: 'Packing' },
+          { key: 'packing_status', label: 'Packing / Dispatch' },
           { key: 'supply_status', label: 'Status' },
         ];
-        rows = supplies;
+        rows = [...formattedInvSupplies, ...supplies];
       }
     }
 
-    // 3. RETURN REPORTS
+    // 3. RETURN REPORTS (Supply Returns + Invoice Sale Returns linked to Supply)
     else if (category === 'return') {
       let retHeaders = db
         .prepare("SELECT * FROM supply_returns WHERE status != 'Cancelled' ORDER BY return_date DESC, id DESC")
@@ -5099,6 +5604,39 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
       if (townId) retHeaders = retHeaders.filter((r) => Number(r.town_id) === townId);
       if (partyId) retHeaders = retHeaders.filter((r) => Number(r.party_account_id) === partyId);
       if (supplyNumber) retHeaders = retHeaders.filter((r) => String(r.supply_number || '').toLowerCase().includes(supplyNumber));
+
+      let saleRetHeaders = db
+        .prepare(`
+          SELECT sr.*,
+                 COALESCE(NULLIF(TRIM(sr.supply_number), ''), sm.supply_no, s.supply_number, '') as resolved_supply_no,
+                 COALESCE(sr.salesman_id, sm.salesman_id, s.salesman_id) as resolved_salesman_id,
+                 COALESCE(NULLIF(TRIM(sr.salesman_name), ''), sm.salesman_name, s.salesman, '') as resolved_salesman_name,
+                 COALESCE(sm.town_id, a.town_id) as resolved_town_id,
+                 COALESCE(NULLIF(TRIM(sm.town_name), ''), NULLIF(TRIM(s.town_name), ''), a.town_name, a.city, '') as resolved_town_name
+          FROM sale_returns sr
+          LEFT JOIN sales s ON s.id = sr.original_sale_id
+          LEFT JOIN supply_invoice_links sil ON sil.invoice_id = sr.original_sale_id AND sil.is_active = 1
+          LEFT JOIN supply_master sm ON sm.id = COALESCE(sr.supply_id, sil.supply_id)
+          LEFT JOIN accounts a ON a.id = sr.customer_account_id
+          WHERE LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'
+            AND (
+              sr.supply_id IS NOT NULL
+              OR TRIM(COALESCE(sr.supply_number, '')) != ''
+              OR sil.supply_id IS NOT NULL
+              OR TRIM(COALESCE(s.supply_number, '')) != ''
+            )
+          ORDER BY sr.return_date DESC, sr.id DESC
+        `)
+        .all() as Array<Record<string, unknown>>;
+
+      if (fromDate) saleRetHeaders = saleRetHeaders.filter((r) => String(r.return_date) >= fromDate);
+      if (toDate) saleRetHeaders = saleRetHeaders.filter((r) => String(r.return_date) <= toDate);
+      if (salesmanId) saleRetHeaders = saleRetHeaders.filter((r) => Number(r.resolved_salesman_id) === salesmanId);
+      if (townId) saleRetHeaders = saleRetHeaders.filter((r) => Number(r.resolved_town_id) === townId);
+      if (partyId) saleRetHeaders = saleRetHeaders.filter((r) => Number(r.customer_account_id) === partyId);
+      if (supplyNumber) {
+        saleRetHeaders = saleRetHeaders.filter((r) => String(r.resolved_supply_no || '').toLowerCase().includes(supplyNumber));
+      }
 
       if (reportKey === 'item-wise-return' || reportKey === 'damaged-stock-return') {
         columns = [
@@ -5129,6 +5667,31 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
             });
           }
         }
+        for (const sr of saleRetHeaders) {
+          const items = db
+            .prepare('SELECT * FROM sale_return_items WHERE sale_return_id = ? ORDER BY id ASC')
+            .all(Number(sr.id)) as Array<Record<string, unknown>>;
+          for (const it of items) {
+            const retQty = round2(Number(it.return_pack_qty || 0));
+            const isDamaged = String(it.restock_status || '') === 'quarantine_damaged' || String(it.restock_status || '') === 'expired_disposed';
+            const damagedQty = isDamaged ? retQty : 0;
+            const saleableQty = isDamaged ? 0 : retQty;
+            if (reportKey === 'damaged-stock-return' && damagedQty <= 0) continue;
+            rows.push({
+              return_number: sr.return_number,
+              return_date: sr.return_date,
+              supply_number: sr.resolved_supply_no,
+              party_name: sr.customer_name || '-',
+              town_name: sr.resolved_town_name || '-',
+              item_name: it.item_name || '-',
+              new_return_quantity: retQty,
+              accepted_quantity: saleableQty,
+              damaged_quantity: damagedQty,
+              return_amount: round2(Number(it.line_total || 0)),
+              return_reason: it.return_reason || sr.return_reason || '-',
+            });
+          }
+        }
       } else {
         columns = [
           { key: 'return_number', label: 'Return No' },
@@ -5142,11 +5705,34 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
           { key: 'total_damaged_qty', label: 'Damaged Qty', align: 'right' },
           { key: 'total_return_amount', label: 'Return Amount', align: 'right' },
         ];
-        rows = retHeaders;
+        const formattedSaleRets = saleRetHeaders.map((sr) => {
+          const itemStats = db
+            .prepare(`
+              SELECT COALESCE(SUM(return_pack_qty), 0) as ret_qty,
+                     COALESCE(SUM(CASE WHEN restock_status = 'restocked' THEN return_pack_qty ELSE 0 END), 0) as acc_qty,
+                     COALESCE(SUM(CASE WHEN restock_status IN ('quarantine_damaged', 'expired_disposed') THEN return_pack_qty ELSE 0 END), 0) as dmg_qty
+              FROM sale_return_items
+              WHERE sale_return_id = ?
+            `)
+            .get(Number(sr.id)) as { ret_qty: number; acc_qty: number; dmg_qty: number };
+          return {
+            return_number: sr.return_number,
+            return_date: sr.return_date,
+            supply_number: sr.resolved_supply_no,
+            salesman_name: sr.resolved_salesman_name || '-',
+            town_name: sr.resolved_town_name || '-',
+            party_name: sr.customer_name || '-',
+            total_returned_qty: round2(itemStats?.ret_qty || 0),
+            total_accepted_qty: round2(itemStats?.acc_qty || 0),
+            total_damaged_qty: round2(itemStats?.dmg_qty || 0),
+            total_return_amount: round2(Number(sr.total_refund_amount || 0)),
+          };
+        });
+        rows = [...formattedSaleRets, ...retHeaders];
       }
     }
 
-    // 4. BILLING & SALES REPORTS
+    // 4. BILLING & SALES REPORTS (Town Supplies + Invoice Supplies)
     else if (category === 'billing') {
       if (reportKey === 'supply-vs-return-vs-final' || reportKey === 'pending-billing' || reportKey === 'partial-billing') {
         let supplies = db
@@ -5164,6 +5750,38 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
           supplies = supplies.filter((s) => String(s.supply_status) === 'Partially Billed');
         }
 
+        let invSupplies = db
+          .prepare("SELECT * FROM supply_master WHERE status != 'Cancelled' ORDER BY supply_date DESC, id DESC")
+          .all() as Array<Record<string, unknown>>;
+        if (fromDate) invSupplies = invSupplies.filter((s) => String(s.supply_date) >= fromDate);
+        if (toDate) invSupplies = invSupplies.filter((s) => String(s.supply_date) <= toDate);
+        if (salesmanId) invSupplies = invSupplies.filter((s) => Number(s.salesman_id) === salesmanId || Number(s.delivery_person_id) === salesmanId);
+        if (townId) invSupplies = invSupplies.filter((s) => Number(s.town_id) === townId);
+        if (reportKey === 'pending-billing') {
+          invSupplies = invSupplies.filter((s) => String(s.status) !== 'Finalized');
+        } else if (reportKey === 'partial-billing') {
+          invSupplies = [];
+        }
+
+        const formattedInvSup = invSupplies.map((sm) => {
+          const supAmt = round2(Number(sm.total_supply_amount || 0));
+          const retAmt = round2(Number(sm.total_return_amount || 0));
+          const netBill = round2(Math.max(0, supAmt - retAmt));
+          const billedAmt = sm.status === 'Finalized' ? netBill : 0;
+          return {
+            supply_number: sm.supply_no,
+            supply_date: sm.supply_date,
+            salesman_name: sm.salesman_name || sm.delivery_person_name || '-',
+            town_name: sm.town_name || '-',
+            total_supply_amount: supAmt,
+            total_return_amount: retAmt,
+            net_billable_amount: netBill,
+            total_billed_amount: billedAmt,
+            unbilled_amount: round2(Math.max(0, netBill - billedAmt)),
+            supply_status: sm.status,
+          };
+        });
+
         columns = [
           { key: 'supply_number', label: 'Supply No' },
           { key: 'supply_date', label: 'Date' },
@@ -5176,19 +5794,31 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
           { key: 'unbilled_amount', label: 'Pending to Bill', align: 'right' },
           { key: 'supply_status', label: 'Status' },
         ];
-        rows = supplies.map((s) => ({
-          ...s,
-          unbilled_amount: round2(Math.max(0, Number(s.net_billable_amount || 0) - Number(s.total_billed_amount || 0))),
-        }));
+        rows = [
+          ...formattedInvSup,
+          ...supplies.map((s) => ({
+            ...s,
+            unbilled_amount: round2(Math.max(0, Number(s.net_billable_amount || 0) - Number(s.total_billed_amount || 0))),
+          })),
+        ];
       } else {
         let invoices = db
-          .prepare("SELECT * FROM sales WHERE status = 'completed' AND town_supply_id IS NOT NULL ORDER BY invoice_date DESC, id DESC")
+          .prepare(`
+            SELECT s.*,
+                   COALESCE(NULLIF(TRIM(s.supply_number), ''), sm.supply_no, '') as resolved_supply_no
+            FROM sales s
+            LEFT JOIN supply_invoice_links sil ON sil.invoice_id = s.id AND sil.is_active = 1
+            LEFT JOIN supply_master sm ON sm.id = sil.supply_id
+            WHERE LOWER(TRIM(COALESCE(s.status, 'completed'))) = 'completed'
+              AND (s.town_supply_id IS NOT NULL OR sil.supply_id IS NOT NULL OR TRIM(COALESCE(s.supply_number, '')) != '')
+            ORDER BY s.invoice_date DESC, s.id DESC
+          `)
           .all() as Array<Record<string, unknown>>;
         if (fromDate) invoices = invoices.filter((i) => String(i.invoice_date) >= fromDate);
         if (toDate) invoices = invoices.filter((i) => String(i.invoice_date) <= toDate);
         if (salesmanId) invoices = invoices.filter((i) => Number(i.salesman_id) === salesmanId);
         if (partyId) invoices = invoices.filter((i) => Number(i.customer_account_id) === partyId);
-        if (supplyNumber) invoices = invoices.filter((i) => String(i.supply_number || '').toLowerCase().includes(supplyNumber));
+        if (supplyNumber) invoices = invoices.filter((i) => String(i.resolved_supply_no || i.supply_number || '').toLowerCase().includes(supplyNumber));
 
         columns = [
           { key: 'invoice_number', label: 'Invoice No' },
@@ -5203,7 +5833,10 @@ supplyRouter.get('/reports/:category/:reportKey', (req: Request, res: Response) 
           { key: 'paid_amount', label: 'Recovered', align: 'right' },
           { key: 'balance_amount', label: 'Balance', align: 'right' },
         ];
-        rows = invoices;
+        rows = invoices.map((i) => ({
+          ...i,
+          supply_number: i.resolved_supply_no || i.supply_number || '',
+        }));
       }
     }
 

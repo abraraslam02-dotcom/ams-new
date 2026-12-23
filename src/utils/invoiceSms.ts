@@ -59,13 +59,25 @@ export function normalizePakistaniSmsNumber(rawInput: string | null | undefined)
  *   2. Brufen Tab  3 @ 150 = 450
  *   3. Syrup  1 @ 200 = 200
  */
-export function generateSalesInvoiceSmsText(rows: DatasheetRow[]): string {
+export function generateSalesInvoiceSmsText(rows: DatasheetRow[], option: 1 | 2 = 1): string {
   const populatedRows = rows.filter(
     (r) =>
       (r.item_id !== null && Number(r.item_id) > 0) ||
       Boolean(r.item_code?.trim()) ||
       Boolean(r.item_name?.trim())
   );
+
+  if (option === 2) {
+    const itemLines = populatedRows.map((row) => {
+      const itemName = String(row.item_name || row.item_code || 'Item').trim();
+      const packQty = Number(row.quantity || 0);
+      const looseQty = Number(row.loose_quantity || 0);
+      const qty = packQty > 0 ? packQty : looseQty > 0 ? looseQty : 0;
+      return `${formatSmsNumber(qty)} = ${itemName}`;
+    });
+    const totalCount = populatedRows.length;
+    return `${itemLines.join('\n')}\n\nTotal Item(s) ${totalCount}`;
+  }
 
   const lines = populatedRows.map((row, idx) => {
     const sNo = idx + 1;
@@ -74,7 +86,6 @@ export function generateSalesInvoiceSmsText(rows: DatasheetRow[]): string {
     const packQty = Number(row.quantity || 0);
     const looseQty = Number(row.loose_quantity || 0);
 
-    // Use pack quantity and pack unit_price by default; if only loose units are sold, use loose_quantity and loose_rate
     const qty = packQty > 0 ? packQty : looseQty > 0 ? looseQty : 0;
     const rate =
       packQty > 0

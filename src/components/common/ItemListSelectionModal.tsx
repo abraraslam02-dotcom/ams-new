@@ -94,7 +94,8 @@ export function ItemListSelectionModal<T extends BaseSearchableItem>({
 
   const results = useMemo(() => {
     const trimmed = query.trim();
-    return trimmed ? searchItems(effectiveIndexed, trimmed, 60) : items.slice(0, 60);
+    const matched = trimmed ? searchItems(effectiveIndexed, trimmed, 500) : items;
+    return matched.slice(0, 100);
   }, [effectiveIndexed, items, query]);
 
   const resolvedResults = useMemo(() => {

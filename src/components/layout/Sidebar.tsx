@@ -45,6 +45,8 @@ export type NavTabId =
   | 'sales-return'
   | 'sale-returns'
   | 'sales-register'
+  | 'sales-hand-carry'
+  | 'sales-availability'
   | 'sales-lookup'
   | 'sales-reports'
   | 'sales-customer-wise'
@@ -240,6 +242,7 @@ export type NavTabId =
   | 'mr-principals'
   | 'mr-groups'
   | 'mr-registration'
+  | 'mr-managers'
   | 'mr-assignments'
   | 'mr-targets'
   | 'mr-daily-sales'
@@ -260,6 +263,7 @@ interface SidebarProps {
   databaseConnected?: boolean;
   totalTables?: number;
   hasUnsavedInvoiceItems?: boolean;
+  enableHandCarry?: boolean;
 }
 
 /* ------------------------------------------------------------------ */
@@ -353,24 +357,31 @@ interface Accent {
   bar: string; // active indicator bar
 }
 
-const ACCENTS: Record<string, Accent> = {
-  'quick-access': { tile: 'bg-emerald-500/15 text-emerald-300', tileActive: 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40', text: 'text-emerald-300', bar: 'bg-emerald-400' },
-  dashboard: { tile: 'bg-indigo-500/10 text-indigo-300', tileActive: 'bg-indigo-500/25 text-indigo-200 ring-1 ring-indigo-400/40', text: 'text-indigo-300', bar: 'bg-indigo-400' },
-  'group-item-management': { tile: 'bg-sky-500/10 text-sky-300', tileActive: 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40', text: 'text-sky-300', bar: 'bg-sky-400' },
-  'group-party-accounts': { tile: 'bg-violet-500/10 text-violet-300', tileActive: 'bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/40', text: 'text-violet-300', bar: 'bg-violet-400' },
-  'group-sales-management': { tile: 'bg-emerald-500/10 text-emerald-300', tileActive: 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40', text: 'text-emerald-300', bar: 'bg-emerald-400' },
-  'group-supply-distribution': { tile: 'bg-teal-500/10 text-teal-300', tileActive: 'bg-teal-500/25 text-teal-200 ring-1 ring-teal-400/40', text: 'text-teal-300', bar: 'bg-teal-400' },
-  'group-purchase-management': { tile: 'bg-amber-500/10 text-amber-300', tileActive: 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/40', text: 'text-amber-300', bar: 'bg-amber-400' },
-  'group-financial-management': { tile: 'bg-cyan-500/10 text-cyan-300', tileActive: 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40', text: 'text-cyan-300', bar: 'bg-cyan-400' },
-  'group-inventory-warehouse': { tile: 'bg-orange-500/10 text-orange-300', tileActive: 'bg-orange-500/25 text-orange-200 ring-1 ring-orange-400/40', text: 'text-orange-300', bar: 'bg-orange-400' },
-  'group-closing-management': { tile: 'bg-rose-500/10 text-rose-300', tileActive: 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40', text: 'text-rose-300', bar: 'bg-rose-400' },
-  'group-financial-position': { tile: 'bg-emerald-500/10 text-emerald-300', tileActive: 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40', text: 'text-emerald-300', bar: 'bg-emerald-400' },
-  'group-reports-analytics': { tile: 'bg-pink-500/10 text-pink-300', tileActive: 'bg-pink-500/25 text-pink-200 ring-1 ring-pink-400/40', text: 'text-pink-300', bar: 'bg-pink-400' },
-  'group-mr-management': { tile: 'bg-cyan-500/10 text-cyan-300', tileActive: 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40', text: 'text-cyan-300', bar: 'bg-cyan-400' },
-  'group-system-settings': { tile: 'bg-slate-500/15 text-slate-300', tileActive: 'bg-slate-400/25 text-slate-100 ring-1 ring-slate-400/40', text: 'text-slate-200', bar: 'bg-slate-300' },
+const CALM_TILE: Accent = {
+  tile: 'bg-[var(--app-sidebar-tile-bg)] text-[var(--app-sidebar-tile-text)]',
+  tileActive: 'bg-[var(--app-sidebar-tile-active-bg)] text-[var(--app-sidebar-tile-active-text)]',
+  text: 'text-[var(--app-sidebar-active-text)]',
+  bar: 'bg-[var(--app-sidebar-active-text)]',
 };
 
-const FALLBACK_ACCENT: Accent = ACCENTS['group-sales-management'];
+const ACCENTS: Record<string, Accent> = {
+  'quick-access': CALM_TILE,
+  dashboard: CALM_TILE,
+  'group-item-management': CALM_TILE,
+  'group-party-accounts': CALM_TILE,
+  'group-sales-management': CALM_TILE,
+  'group-supply-distribution': CALM_TILE,
+  'group-purchase-management': CALM_TILE,
+  'group-financial-management': CALM_TILE,
+  'group-inventory-warehouse': CALM_TILE,
+  'group-closing-management': CALM_TILE,
+  'group-financial-position': CALM_TILE,
+  'group-reports-analytics': CALM_TILE,
+  'group-mr-management': CALM_TILE,
+  'group-system-settings': CALM_TILE,
+};
+
+const FALLBACK_ACCENT: Accent = CALM_TILE;
 
 /* One small icon per page, so every menu row is recognisable at a glance. */
 const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
@@ -520,6 +531,7 @@ const LEAF_ICON: Partial<Record<NavTabId, IconName>> = {
   'mr-principals': 'warehouse',
   'mr-groups': 'layers',
   'mr-registration': 'users',
+  'mr-managers': 'users',
   'mr-assignments': 'shield',
   'mr-targets': 'trendUp',
   'mr-daily-sales': 'doc',
@@ -623,6 +635,8 @@ const MENU: MenuNode[] = [
       { id: 'sales-pos', label: 'Sales Invoice', badge: 'POS' },
       { id: 'sales-return', label: 'Sales Return' },
       { id: 'sales-register', label: 'Sales History' },
+      { id: 'sales-hand-carry', label: 'Hand Carry Register', badge: 'NEW' },
+      { id: 'sales-availability', label: 'Availability Bills', badge: 'NEW' },
       { id: 'sales-lookup', label: 'Lookup', canSee: (p) => p.sales?.view !== false },
       { id: 'sales-reports', label: 'Sales Reports' },
       { id: 'sales-customer-wise', label: 'Customer Sales Report' },
@@ -822,17 +836,18 @@ const MENU: MenuNode[] = [
       { id: 'mr-principals', label: '2. Principal / Company' },
       { id: 'mr-groups', label: '3. Group Management' },
       { id: 'mr-registration', label: '4. MR Registration', badge: 'MR' },
-      { id: 'mr-assignments', label: '5. MR Assignment' },
-      { id: 'mr-targets', label: '6. Monthly Target Management', badge: 'Target' },
-      { id: 'mr-daily-sales', label: '7. Daily Sales Achievement' },
-      { id: 'mr-monthly-performance', label: '8. Monthly Performance' },
-      { id: 'mr-item-performance', label: '9. Item-wise Performance' },
-      { id: 'mr-company-performance', label: '10. Company-wise Performance' },
-      { id: 'mr-group-performance', label: '11. Group-wise Performance' },
-      { id: 'mr-rankings', label: '12. MR Rankings', badge: 'Rank' },
-      { id: 'mr-monthly-closing', label: '13. Monthly Closing', badge: 'Lock' },
-      { id: 'mr-whatsapp-reports', label: '14. WhatsApp Reports', badge: 'WA' },
-      { id: 'mr-settings', label: '15. MR Settings' },
+      { id: 'mr-managers', label: '5. Managers & Hierarchy', badge: 'Team' },
+      { id: 'mr-assignments', label: '6. MR Assignment' },
+      { id: 'mr-targets', label: '7. Monthly Target Management', badge: 'Target' },
+      { id: 'mr-daily-sales', label: '8. Daily Sales Achievement' },
+      { id: 'mr-monthly-performance', label: '9. Monthly Performance' },
+      { id: 'mr-item-performance', label: '10. Item-wise Performance' },
+      { id: 'mr-company-performance', label: '11. Company-wise Performance' },
+      { id: 'mr-group-performance', label: '12. Group-wise Performance' },
+      { id: 'mr-rankings', label: '13. MR Rankings', badge: 'Rank' },
+      { id: 'mr-monthly-closing', label: '14. Monthly Closing', badge: 'Lock' },
+      { id: 'mr-whatsapp-reports', label: '15. WhatsApp Reports', badge: 'WA' },
+      { id: 'mr-settings', label: '16. MR Settings' },
     ],
   },
   {
@@ -968,7 +983,7 @@ const Highlight: React.FC<{ text: string; query: string }> = ({ text, query }) =
   return (
     <>
       {text.slice(0, i)}
-      <mark className="bg-emerald-400/25 text-emerald-100 rounded-sm px-0.5">
+      <mark className="bg-[var(--app-sidebar-active-bg)] text-[var(--app-sidebar-active-text)] rounded-sm px-0.5 font-semibold">
         {text.slice(i, i + query.length)}
       </mark>
       {text.slice(i + query.length)}
@@ -977,7 +992,7 @@ const Highlight: React.FC<{ text: string; query: string }> = ({ text, query }) =
 };
 
 const FOCUS_RING =
-  'outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 focus-visible:ring-offset-0';
+  'outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-primary)]/50 focus-visible:ring-offset-0';
 
 /* One page link, with a pin (star) button. */
 interface LeafRowProps {
@@ -1023,14 +1038,14 @@ const LeafRow: React.FC<LeafRowProps> = ({
         title={leaf.label}
         className={`flex-1 min-w-0 flex items-center gap-2.5 pl-3.5 pr-2 py-2 rounded-lg text-[13px] text-left transition-colors ${FOCUS_RING} ${
           active
-            ? 'bg-white/[0.08] text-white font-medium'
-            : 'text-slate-400 hover:bg-white/5 hover:text-slate-100'
+            ? 'bg-[var(--app-sidebar-active-bg)] text-[var(--app-sidebar-active-text)] font-semibold'
+            : 'text-[var(--app-sidebar-muted)] hover:bg-[var(--app-sidebar-hover)] hover:text-[var(--app-sidebar-text)]'
         }`}
       >
         <Icon
           name={icon}
           className={`w-4 h-4 shrink-0 transition-colors ${
-            active ? accent.text : 'text-slate-500 group-hover:text-slate-300'
+            active ? accent.text : 'text-[var(--app-sidebar-subtle)] group-hover:text-[var(--app-sidebar-text)]'
           }`}
         />
         <span className="truncate">
@@ -1044,8 +1059,10 @@ const LeafRow: React.FC<LeafRowProps> = ({
         )}
         {leaf.badge && (
           <span
-            className={`${warn ? '' : 'ml-auto'} text-[10px] font-semibold px-1.5 py-0.5 rounded-full shrink-0 ${
-              active ? 'bg-white/20 text-white' : 'bg-emerald-500/15 text-emerald-300'
+            className={`${warn ? '' : 'ml-auto'} text-[9.5px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
+              active
+                ? 'bg-[var(--app-sidebar-tile-active-bg)] text-[var(--app-sidebar-tile-active-text)]'
+                : 'bg-[var(--app-sidebar-tile-bg)] text-[var(--app-sidebar-subtle)]'
             }`}
           >
             {leaf.badge}
@@ -1061,8 +1078,8 @@ const LeafRow: React.FC<LeafRowProps> = ({
         onClick={() => onTogglePin(leaf.id)}
         className={`mx-0.5 p-1.5 rounded-md shrink-0 transition ${FOCUS_RING} ${
           pinned
-            ? 'text-amber-300 opacity-100'
-            : 'text-slate-500 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-amber-300'
+            ? 'text-amber-500 opacity-100'
+            : 'text-[var(--app-sidebar-subtle)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-amber-500'
         }`}
       >
         <Icon name="star" filled={pinned} className="w-3.5 h-3.5" />
@@ -1083,6 +1100,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   databaseConnected,
   totalTables,
   hasUnsavedInvoiceItems,
+  enableHandCarry = false,
 }) => {
   const isAdmin = roleName === 'Admin' || roleName === 'Administrator' || roleName === 'Super Admin';
   const normalizedActiveTab: NavTabId = LEGACY_TAB_MAP[activeTab] || activeTab;
@@ -1117,13 +1135,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           if (!node.children) return node;
           return {
             ...node,
-            children: node.children.filter(
-              (leaf) => !permissions || !leaf.canSee || leaf.canSee(permissions, isAdmin)
-            ),
+            children: node.children.filter((leaf) => {
+              if (leaf.id === 'sales-hand-carry' && !enableHandCarry) return false;
+              return !permissions || !leaf.canSee || leaf.canSee(permissions, isAdmin);
+            }),
           };
         })
         .filter((node) => !node.children || node.children.length > 0),
-    [permissions, isAdmin]
+    [permissions, isAdmin, enableHandCarry]
   );
 
   const leafIndex = useMemo(() => {
@@ -1222,6 +1241,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (typeof e.key !== 'string') return;
       const k = e.key.toLowerCase();
       if (k === 'k' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
@@ -1313,7 +1333,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     .join(' - ');
 
   const brandMark = (
-    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-400 to-emerald-700 flex items-center justify-center shadow-lg shadow-emerald-900/40 shrink-0">
+    <div
+      className="w-10 h-10 rounded-xl flex items-center justify-center shadow-sm shrink-0"
+      style={{
+        background: 'linear-gradient(135deg, var(--app-primary), var(--app-primary-2))',
+      }}
+    >
       <svg viewBox="0 0 24 24" className="w-6 h-6" aria-hidden="true">
         <path
           d="M10 4h4v6h6v4h-6v6h-4v-6H4v-4h6z"
@@ -1333,16 +1358,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return (
       <aside
         aria-label="Main navigation"
-        className="w-[68px] bg-slate-900 text-slate-300 flex flex-col items-center border-r border-slate-800 shrink-0 select-none"
+        className="w-[68px] bg-[var(--app-sidebar-bg)] text-[var(--app-sidebar-muted)] flex flex-col items-center border-r border-[var(--app-sidebar-border)] shrink-0 select-none transition-colors"
       >
-        <div className="py-3.5 border-b border-slate-800 w-full flex justify-center bg-slate-950/40">{brandMark}</div>
+        <div className="py-3.5 border-b border-[var(--app-sidebar-border)] w-full flex justify-center">{brandMark}</div>
 
         <button
           type="button"
           onClick={() => setCollapsed(false)}
           title="Open sidebar"
           aria-label="Open sidebar"
-          className={`mt-2 p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/5 transition-colors ${FOCUS_RING}`}
+          className={`mt-2 p-2 rounded-lg text-[var(--app-sidebar-subtle)] hover:text-[var(--app-sidebar-text)] hover:bg-[var(--app-sidebar-hover)] transition-colors ${FOCUS_RING}`}
         >
           <Icon name="chevronsRight" />
         </button>
@@ -1358,7 +1383,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={focusSearch}
             title={`Search menu (${isMac ? 'Cmd' : 'Ctrl'}+K)`}
             aria-label="Search menu"
-            className={`w-full h-11 rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/5 transition-colors ${FOCUS_RING}`}
+            className={`w-full h-11 rounded-xl flex items-center justify-center text-[var(--app-sidebar-subtle)] hover:text-[var(--app-sidebar-text)] hover:bg-[var(--app-sidebar-hover)] transition-colors ${FOCUS_RING}`}
           >
             <Icon name="search" />
           </button>
@@ -1377,7 +1402,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 title={node.label}
                 onClick={() => (node.tabId ? onSelectTab(node.tabId) : openFromRail(node.id))}
                 className={`w-full h-11 rounded-xl flex items-center justify-center transition-colors ${FOCUS_RING} ${
-                  isActive ? accent.tileActive : `${accent.tile} hover:brightness-125`
+                  isActive ? accent.tileActive : `${accent.tile} hover:bg-[var(--app-sidebar-hover)]`
                 }`}
               >
                 <Icon name={node.icon} className="w-5 h-5" />
@@ -1386,16 +1411,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
           })}
         </nav>
 
-        <div className="w-full py-3 border-t border-slate-800 bg-slate-950/60 flex justify-center">
+        <div className="w-full py-3 border-t border-[var(--app-sidebar-border)] bg-[var(--app-sidebar-footer-bg)] flex justify-center">
           <div
             title={[roleName, dbTitle].filter(Boolean).join(' - ')}
-            className="relative w-9 h-9 rounded-full bg-slate-700 text-slate-100 text-sm font-semibold flex items-center justify-center"
+            className="relative w-9 h-9 rounded-full bg-[var(--app-sidebar-tile-active-bg)] text-[var(--app-sidebar-tile-active-text)] text-sm font-semibold flex items-center justify-center"
           >
             {(roleName || 'U').charAt(0).toUpperCase()}
             {databaseConnected !== undefined && (
               <span
-                className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ring-2 ring-slate-950 ${
-                  databaseConnected ? 'bg-emerald-400' : 'bg-red-500'
+                className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ring-2 ring-[var(--app-sidebar-footer-bg)] ${
+                  databaseConnected ? 'bg-emerald-500' : 'bg-red-500'
                 }`}
               />
             )}
@@ -1411,38 +1436,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       aria-label="Main navigation"
-      className="w-72 bg-slate-900 text-slate-300 flex flex-col border-r border-slate-800 shrink-0 select-none"
+      className="w-72 bg-[var(--app-sidebar-bg)] text-[var(--app-sidebar-muted)] flex flex-col border-r border-[var(--app-sidebar-border)] shrink-0 select-none transition-colors"
     >
       {/* Brand */}
-      <div className="px-3.5 py-3.5 border-b border-slate-800 flex items-center gap-3 bg-slate-950/40">
+      <div className="px-3.5 py-3.5 border-b border-[var(--app-sidebar-border)] flex items-center gap-3">
         {brandMark}
         <div className="min-w-0 flex-1">
-          <h1 className="font-semibold text-white text-[15px] leading-tight truncate">Abrar Medical Store</h1>
-          <p className="text-[11px] text-emerald-400 truncate">Pharmacy &amp; Accounting</p>
+          <h1 className="font-bold text-[var(--app-sidebar-text)] text-[14.5px] leading-tight truncate">Abrar Medical Store</h1>
+          <p className="text-[11px] font-medium text-[var(--app-sidebar-active-text)] truncate">Pharmacy &amp; Accounting</p>
         </div>
         <button
           type="button"
           onClick={() => setCollapsed(true)}
           title="Shrink sidebar"
           aria-label="Shrink sidebar"
-          className={`p-2 rounded-lg text-slate-500 hover:text-white hover:bg-white/5 transition-colors ${FOCUS_RING}`}
+          className={`p-2 rounded-lg text-[var(--app-sidebar-subtle)] hover:text-[var(--app-sidebar-text)] hover:bg-[var(--app-sidebar-hover)] transition-colors ${FOCUS_RING}`}
         >
           <Icon name="chevronsLeft" className="w-4 h-4" />
         </button>
       </div>
 
       {/* Primary action + search */}
-      <div className="px-3 pt-3 pb-2.5 space-y-2.5 border-b border-slate-800/80">
+      <div className="px-3 pt-3 pb-2.5 space-y-2.5 border-b border-[var(--app-sidebar-border)]">
         {canSell && (
           <button
             type="button"
             onClick={() => onSelectTab('sales-pos')}
-            className="w-full flex items-center gap-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-emerald-950 font-semibold text-sm px-3 py-2.5 shadow-lg shadow-emerald-950/40 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+            style={{
+              backgroundColor: 'var(--app-sidebar-cta-bg)',
+              color: 'var(--app-sidebar-cta-text)',
+            }}
+            className="w-full flex items-center gap-2.5 rounded-xl font-semibold text-sm px-3 py-2.5 shadow-sm hover:opacity-95 active:scale-[0.99] transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-primary)]/50 cursor-pointer"
           >
             <Icon name="pos" className="w-5 h-5" />
             <span>{hasUnsavedInvoiceItems ? 'Resume invoice' : 'New sale'}</span>
             {hasUnsavedInvoiceItems ? (
-              <span className="ml-auto w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-emerald-300/60" title="Unsaved items" />
+              <span className="ml-auto w-2.5 h-2.5 rounded-full bg-amber-300 ring-2 ring-white/40" title="Unsaved items" />
             ) : (
               <Icon name="plus" className="ml-auto w-4 h-4" />
             )}
@@ -1452,7 +1481,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="relative">
           <Icon
             name="search"
-            className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            className="w-4 h-4 text-[var(--app-sidebar-subtle)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
           />
           <input
             ref={searchRef}
@@ -1462,7 +1491,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onKeyDown={onSearchKeyDown}
             placeholder="Find a page..."
             aria-label="Find a page in the menu"
-            className="w-full h-9 bg-slate-800/80 text-slate-100 placeholder-slate-500 text-[13px] pl-9 pr-16 rounded-lg border border-slate-700/70 outline-none transition-colors focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/25"
+            className="w-full h-9 bg-[var(--app-sidebar-input-bg)] text-[var(--app-sidebar-text)] placeholder-[var(--app-sidebar-subtle)] text-[13px] pl-9 pr-16 rounded-lg border border-[var(--app-sidebar-input-border)] outline-none transition-colors focus:border-[var(--app-primary)] focus:ring-2 focus:ring-[var(--app-primary)]/20"
           />
           {menuSearch ? (
             <button
@@ -1473,31 +1502,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }}
               title="Clear search"
               aria-label="Clear search"
-              className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/10 ${FOCUS_RING}`}
+              className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-[var(--app-sidebar-subtle)] hover:text-[var(--app-sidebar-text)] hover:bg-[var(--app-sidebar-hover)] ${FOCUS_RING}`}
             >
               <Icon name="x" className="w-3.5 h-3.5" />
             </button>
           ) : (
-            <kbd className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-500 border border-slate-700 rounded px-1.5 py-0.5 pointer-events-none">
+            <kbd className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-[var(--app-sidebar-subtle)] border border-[var(--app-sidebar-input-border)] rounded px-1.5 py-0.5 pointer-events-none">
               {isMac ? 'Cmd K' : 'Ctrl K'}
             </kbd>
           )}
         </div>
 
-        <div className="flex items-center justify-between text-[11px] text-slate-500">
+        <div className="flex items-center justify-between text-[11px] text-[var(--app-sidebar-subtle)]">
           <span>{moduleCount} modules</span>
           <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={expandAll}
-              className={`px-2 py-1 rounded-md hover:text-emerald-300 hover:bg-white/5 transition-colors ${FOCUS_RING}`}
+              className={`px-2 py-1 rounded-md hover:text-[var(--app-sidebar-active-text)] hover:bg-[var(--app-sidebar-hover)] transition-colors ${FOCUS_RING}`}
             >
               Open all
             </button>
             <button
               type="button"
               onClick={collapseAll}
-              className={`px-2 py-1 rounded-md hover:text-slate-200 hover:bg-white/5 transition-colors ${FOCUS_RING}`}
+              className={`px-2 py-1 rounded-md hover:text-[var(--app-sidebar-text)] hover:bg-[var(--app-sidebar-hover)] transition-colors ${FOCUS_RING}`}
             >
               Close all
             </button>
@@ -1513,8 +1542,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       >
         {/* Pinned + recent */}
         {!searchLower && pinnedRows.length > 0 && (
-          <div className="pb-1.5 mb-1 border-b border-slate-800/80">
-            <p className="px-3 pb-1 text-[11px] font-medium text-slate-500">Pinned</p>
+          <div className="pb-1.5 mb-1 border-b border-[var(--app-sidebar-border)]">
+            <p className="px-3 pb-1 text-[11px] font-medium text-[var(--app-sidebar-subtle)]">Pinned</p>
             <div className="space-y-0.5">
               {pinnedRows.map(({ leaf, node }) => (
                 <LeafRow
@@ -1533,8 +1562,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
         {!searchLower && recentRows.length > 0 && (
-          <div className="pb-1.5 mb-1 border-b border-slate-800/80">
-            <p className="px-3 pb-1 text-[11px] font-medium text-slate-500">Recent</p>
+          <div className="pb-1.5 mb-1 border-b border-[var(--app-sidebar-border)]">
+            <p className="px-3 pb-1 text-[11px] font-medium text-[var(--app-sidebar-subtle)]">Recent</p>
             <div className="space-y-0.5">
               {recentRows.map(({ leaf, node }) => (
                 <LeafRow
@@ -1555,15 +1584,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Empty search state */}
         {visibleMenu.length === 0 && (
           <div className="px-4 py-10 text-center">
-            <div className="mx-auto w-10 h-10 rounded-full bg-slate-800 text-slate-400 flex items-center justify-center mb-3">
+            <div className="mx-auto w-10 h-10 rounded-full bg-[var(--app-sidebar-tile-bg)] text-[var(--app-sidebar-subtle)] flex items-center justify-center mb-3">
               <Icon name="search" />
             </div>
-            <p className="text-sm text-slate-200 font-medium">Nothing found for "{menuSearch.trim()}"</p>
-            <p className="text-xs text-slate-500 mt-1">Try a shorter word, like "sale" or "stock".</p>
+            <p className="text-sm text-[var(--app-sidebar-text)] font-medium">Nothing found for "{menuSearch.trim()}"</p>
+            <p className="text-xs text-[var(--app-sidebar-subtle)] mt-1">Try a shorter word, like "sale" or "stock".</p>
             <button
               type="button"
               onClick={() => setMenuSearch('')}
-              className={`mt-3 text-xs text-emerald-300 hover:text-emerald-200 px-2 py-1 rounded-md ${FOCUS_RING}`}
+              className={`mt-3 text-xs text-[var(--app-sidebar-active-text)] hover:underline px-2 py-1 rounded-md ${FOCUS_RING}`}
             >
               Clear search
             </button>
@@ -1584,7 +1613,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 aria-current={isActive ? 'page' : undefined}
                 onClick={() => onSelectTab(node.tabId!)}
                 className={`w-full flex items-center gap-3 px-2 py-2 rounded-xl text-[13px] font-semibold transition-colors ${FOCUS_RING} ${
-                  isActive ? 'bg-white/[0.08] text-white' : 'text-slate-200 hover:bg-white/5 hover:text-white'
+                  isActive
+                    ? 'bg-[var(--app-sidebar-active-bg)] text-[var(--app-sidebar-active-text)]'
+                    : 'text-[var(--app-sidebar-text)] hover:bg-[var(--app-sidebar-hover)]'
                 }`}
               >
                 <span
@@ -1607,7 +1638,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           const isOpen = searchLower ? true : (openGroups[node.id] ?? false);
 
           return (
-            <div key={node.id} className={`rounded-xl transition-colors ${hasActiveChild ? 'bg-white/[0.03]' : ''}`}>
+            <div key={node.id} className="rounded-xl transition-colors">
               <button
                 type="button"
                 data-nav-item
@@ -1616,7 +1647,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onClick={() => toggleGroup(node.id)}
                 title={`${node.code}. ${node.label}`}
                 className={`w-full flex items-center gap-3 px-2 py-2 rounded-xl text-[13px] font-semibold text-left transition-colors ${FOCUS_RING} ${
-                  hasActiveChild ? 'text-white' : 'text-slate-200 hover:bg-white/5 hover:text-white'
+                  hasActiveChild
+                    ? 'text-[var(--app-sidebar-text)]'
+                    : 'text-[var(--app-sidebar-muted)] hover:bg-[var(--app-sidebar-hover)] hover:text-[var(--app-sidebar-text)]'
                 }`}
               >
                 <span
@@ -1627,11 +1660,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <Icon name={node.icon} />
                 </span>
                 <span className="truncate flex-1">{node.label}</span>
-                <span className="text-[11px] text-slate-500 font-normal tabular-nums">{children.length}</span>
+                <span className="text-[11px] text-[var(--app-sidebar-subtle)] font-normal tabular-nums">{children.length}</span>
                 <Icon
                   name="chevron"
-                  className={`w-3.5 h-3.5 shrink-0 text-slate-500 transition-transform duration-200 motion-reduce:transition-none ${
-                    isOpen ? 'rotate-90 text-slate-300' : ''
+                  className={`w-3.5 h-3.5 shrink-0 text-[var(--app-sidebar-subtle)] transition-transform duration-200 motion-reduce:transition-none ${
+                    isOpen ? 'rotate-90 text-[var(--app-sidebar-text)]' : ''
                   }`}
                 />
               </button>
@@ -1643,7 +1676,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }`}
               >
                 <div className="overflow-hidden min-h-0">
-                  <div className="ml-6 border-l border-slate-800 py-1 space-y-0.5">
+                  <div className="ml-6 border-l border-[var(--app-sidebar-border)] py-1 space-y-0.5">
                     {children.map((leaf) => (
                       <LeafRow
                         key={leaf.id}
@@ -1668,24 +1701,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </nav>
 
       {/* Footer */}
-      <div className="px-3 py-2.5 border-t border-slate-800 bg-slate-950/60 flex items-center gap-2.5">
-        <div className="relative w-9 h-9 rounded-full bg-slate-700 text-slate-100 text-sm font-semibold flex items-center justify-center shrink-0">
+      <div className="px-3 py-2.5 border-t border-[var(--app-sidebar-border)] bg-[var(--app-sidebar-footer-bg)] flex items-center gap-2.5">
+        <div className="relative w-9 h-9 rounded-full bg-[var(--app-sidebar-tile-active-bg)] text-[var(--app-sidebar-tile-active-text)] text-sm font-semibold flex items-center justify-center shrink-0">
           {(roleName || 'U').charAt(0).toUpperCase()}
           {databaseConnected !== undefined && (
             <span
-              className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ring-2 ring-slate-950 ${
-                databaseConnected ? 'bg-emerald-400' : 'bg-red-500'
+              className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full ring-2 ring-[var(--app-sidebar-footer-bg)] ${
+                databaseConnected ? 'bg-emerald-500' : 'bg-red-500'
               }`}
             />
           )}
         </div>
         <div className="min-w-0 flex-1" title={dbTitle || undefined}>
-          <p className="text-[13px] text-slate-100 font-medium truncate">{roleName || 'Signed in'}</p>
+          <p className="text-[13px] text-[var(--app-sidebar-text)] font-medium truncate">{roleName || 'Signed in'}</p>
           {dbText && (
-            <p className={`text-[11px] truncate ${databaseConnected ? 'text-slate-500' : 'text-red-400'}`}>{dbText}</p>
+            <p className={`text-[11px] truncate ${databaseConnected ? 'text-[var(--app-sidebar-subtle)]' : 'text-red-400'}`}>{dbText}</p>
           )}
         </div>
-        <span className="text-[11px] text-slate-500 shrink-0">Rs. / UTC+5</span>
+        <span className="text-[11px] text-[var(--app-sidebar-subtle)] shrink-0">Rs. · UTC+5</span>
       </div>
     </aside>
   );

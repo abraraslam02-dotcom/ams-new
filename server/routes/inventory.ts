@@ -2223,224 +2223,273 @@ inventoryRouter.get('/adjustments/:id', (req: Request, res: Response) => {
   }
 });
 
-/**
- * POST /api/inventory/adjustments
- * Create confirmed stock adjustment (supports both frontend and legacy field names + duplicate protection)
- */
-inventoryRouter.post('/adjustments', (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const db = getDatabase();
-    const body = req.body;
-    const currentUser = req.user?.username || 'Super Admin';
-    const currentUserId = req.user?.id || null;
+function executeStockAdjustmentSave(
+  db: ReturnType<typeof getDatabase>,
+  body: Record<string, any>,
+  actor: { username: string; userId: number | null },
+  existingAdjId?: number
+): {
+  createdAdjId: number;
+  finalAdjustmentNumber: string;
+  createdJeId: number | null;
+  status: 'draft' | 'completed';
+} {
+  const requestedStatus = String(body.status || 'completed').trim().toLowerCase();
+  const targetStatus: 'draft' | 'completed' = requestedStatus === 'draft' ? 'draft' : 'completed';
 
-    const adjustmentDate = String(body.adjustment_date || getPakistanDateISO()).slice(0, 10);
-    assertPeriodOpen(adjustmentDate, 'create a stock adjustment');
-    const rawType = body.adjustment_type || body.reason_category || 'Physical Difference';
-    const adjustmentType = toDbAdjustmentType(String(rawType));
-    const reasonText = String(body.reason || body.description || '').trim();
-    const referenceNo = body.reference_no ? String(body.reference_no).trim() : null;
-    const idempotencyKey = body.idempotency_key ? String(body.idempotency_key).trim() : null;
-    const items = body.items;
-
-    if (!reasonText) {
-      return res.status(400).json({ success: false, error: 'Adjustment reason / description is required.' });
+  let existingAdjRow: Record<string, any> | undefined;
+  if (existingAdjId && existingAdjId > 0) {
+    existingAdjRow = db.prepare('SELECT * FROM stock_adjustments WHERE id = ?').get(existingAdjId) as
+      | Record<string, any>
+      | undefined;
+    if (!existingAdjRow) {
+      throw new Error('Stock adjustment draft not found.');
     }
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ success: false, error: 'At least one medicine line item is required.' });
+    if (String(existingAdjRow.status || '').toLowerCase() !== 'draft') {
+      throw new Error('Only unposted Draft Stock Adjustments can be edited or posted.');
     }
+  }
 
-    // Duplicate prevention: idempotency_key OR identical reference_no on same date
-    if (idempotencyKey) {
-      const existingIdemp = db
-        .prepare('SELECT id, adjustment_number FROM stock_adjustments WHERE idempotency_key = ?')
-        .get(idempotencyKey) as { id: number; adjustment_number: string } | undefined;
-      if (existingIdemp) {
-        return res.status(409).json({
-          success: false,
-          error: `Duplicate stock adjustment prevented. This submission was already posted as ${existingIdemp.adjustment_number}.`,
-        });
-      }
+  const adjustmentDate = String(body.adjustment_date || existingAdjRow?.adjustment_date || getPakistanDateISO()).slice(0, 10);
+  assertPeriodOpen(adjustmentDate, 'create a stock adjustment');
+  const rawType = body.adjustment_type || body.reason_category || existingAdjRow?.adjustment_type || 'Physical Difference';
+  const adjustmentType = toDbAdjustmentType(String(rawType));
+  const reasonText = String(body.reason ?? body.description ?? existingAdjRow?.reason ?? '').trim();
+  const referenceNo =
+    body.reference_no !== undefined
+      ? body.reference_no
+        ? String(body.reference_no).trim()
+        : null
+      : existingAdjRow?.reference_no
+      ? String(existingAdjRow.reference_no)
+      : null;
+  const idempotencyKey = body.idempotency_key ? String(body.idempotency_key).trim() : null;
+  const items = body.items;
+
+  if (!reasonText) {
+    throw new Error('Adjustment reason / description is required.');
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('At least one medicine line item is required.');
+  }
+
+  if (!existingAdjId && idempotencyKey) {
+    const existingIdemp = db
+      .prepare('SELECT id, adjustment_number FROM stock_adjustments WHERE idempotency_key = ?')
+      .get(idempotencyKey) as { id: number; adjustment_number: string } | undefined;
+    if (existingIdemp) {
+      throw new Error(
+        `Duplicate stock adjustment prevented. This submission was already saved as ${existingIdemp.adjustment_number}.`
+      );
     }
-    if (referenceNo) {
-      const existingRef = db
-        .prepare("SELECT id, adjustment_number FROM stock_adjustments WHERE reference_no = ? AND status = 'completed'")
-        .get(referenceNo) as { id: number; adjustment_number: string } | undefined;
-      if (existingRef) {
-        return res.status(409).json({
-          success: false,
-          error: `Duplicate Reference # "${referenceNo}" already exists on Stock Adjustment ${existingRef.adjustment_number}.`,
-        });
-      }
+  }
+  if (referenceNo) {
+    const existingRef = existingAdjId
+      ? db
+          .prepare("SELECT id, adjustment_number FROM stock_adjustments WHERE reference_no = ? AND status = 'completed' AND id != ?")
+          .get(referenceNo, existingAdjId)
+      : db
+          .prepare("SELECT id, adjustment_number FROM stock_adjustments WHERE reference_no = ? AND status = 'completed'")
+          .get(referenceNo);
+    if (existingRef) {
+      const refObj = existingRef as { id: number; adjustment_number: string };
+      throw new Error(
+        `Duplicate Reference # "${referenceNo}" already exists on Stock Adjustment ${refObj.adjustment_number}.`
+      );
     }
+  }
 
-    let createdAdjId = 0;
-    let finalAdjustmentNumber = '';
-    let createdJeId: number | null = null;
+  let createdAdjId = existingAdjId ? Number(existingAdjId) : 0;
+  let finalAdjustmentNumber = existingAdjRow ? String(existingAdjRow.adjustment_number || '') : '';
+  let createdJeId: number | null = null;
 
-    const executeAdjustment = db.transaction(() => {
-      const year = new Date().getFullYear();
+  const executeAdjustment = db.transaction(() => {
+    const year = new Date().getFullYear();
+    if (!finalAdjustmentNumber) {
       const lastAdj = db
         .prepare('SELECT id FROM stock_adjustments ORDER BY id DESC LIMIT 1')
         .get() as { id: number } | undefined;
       const nextSeq = (lastAdj?.id || 0) + 1;
       finalAdjustmentNumber = `ADJ-${year}-${String(nextSeq).padStart(4, '0')}`;
+    }
 
-      let totalCostImpact = 0;
+    let totalCostImpact = 0;
 
-      interface ValidatedAdjLine {
-        itemId: number;
-        inventoryId: number;
-        variantId: number | null;
-        variantCode: string | null;
-        variantName: string | null;
-        itemCode: string;
-        itemName: string;
-        companyName: string;
-        batchNumber: string;
-        expiryDate: string;
-        packing: string;
-        unitsPerPack: number;
-        mode: 'Increase' | 'Decrease';
-        packQty: number;
-        looseQty: number;
-        totalUnits: number;
-        currentStockUnits: number;
-        newStockUnits: number;
-        costPerUnit: number;
-        lineCost: number;
-        reasonCategory:
-          | 'Damage'
-          | 'Expired'
-          | 'Physical Difference'
-          | 'Opening Correction'
-          | 'Supplier Bonus Correction'
-          | 'Breakage / Leakage'
-          | 'General Adjustment';
-        remarks: string;
-      }
+    interface ValidatedAdjLine {
+      itemId: number;
+      inventoryId: number;
+      variantId: number | null;
+      variantCode: string | null;
+      variantName: string | null;
+      itemCode: string;
+      itemName: string;
+      companyName: string;
+      batchNumber: string;
+      expiryDate: string;
+      packing: string;
+      unitsPerPack: number;
+      mode: 'Increase' | 'Decrease';
+      packQty: number;
+      looseQty: number;
+      totalUnits: number;
+      currentStockUnits: number;
+      newStockUnits: number;
+      costPerUnit: number;
+      lineCost: number;
+      reasonCategory:
+        | 'Damage'
+        | 'Expired'
+        | 'Physical Difference'
+        | 'Opening Correction'
+        | 'Supplier Bonus Correction'
+        | 'Breakage / Leakage'
+        | 'General Adjustment';
+      remarks: string;
+    }
 
-      const validatedLines: ValidatedAdjLine[] = [];
-      const seenBatchIds = new Set<number>();
+    const validatedLines: ValidatedAdjLine[] = [];
+    const seenBatchIds = new Set<number>();
 
-      for (let i = 0; i < items.length; i++) {
-        const line = items[i];
-        let inventoryId = line.inventory_id ? Number(line.inventory_id) : 0;
+    for (let i = 0; i < items.length; i++) {
+      const line = items[i];
+      let inventoryId = line.inventory_id ? Number(line.inventory_id) : 0;
 
-        // Support item_id lookup if inventory_id wasn't supplied directly
-        if (!inventoryId && line.item_id) {
-          const lineVariantKey = line.variant_id ? Number(line.variant_id) : 0;
-          const fallbackBatch = db
-            .prepare(`
-              SELECT id FROM inventory
-              WHERE item_id = ?
-                AND (? = 0 OR COALESCE(variant_key, 0) = ?)
-              ORDER BY CASE WHEN total_stock_units > 0 THEN 0 ELSE 1 END, expiry_date ASC, id DESC
-              LIMIT 1
-            `)
-            .get(Number(line.item_id), lineVariantKey, lineVariantKey) as { id: number } | undefined;
-          if (fallbackBatch) {
-            inventoryId = Number(fallbackBatch.id);
-          }
-        }
-
-        if (!inventoryId) {
-          throw new Error(`Row #${i + 1}: Batch selection is required.`);
-        }
-        if (seenBatchIds.has(inventoryId)) {
-          throw new Error(`Duplicate batch detected in adjustment lines (Batch ID ${inventoryId}). Please combine quantities per batch.`);
-        }
-        seenBatchIds.add(inventoryId);
-
-        const invRow = db
+      if (!inventoryId && line.item_id) {
+        const lineVariantKey = line.variant_id ? Number(line.variant_id) : 0;
+        const fallbackBatch = db
           .prepare(`
-            SELECT inv.*, itm.item_name, itm.item_code, itm.company_name, itm.minimum_stock,
-                   iv.variant_code as iv_variant_code, iv.variant_name as iv_variant_name
-            FROM inventory inv
-            JOIN items itm ON inv.item_id = itm.id
-            LEFT JOIN item_variants iv ON iv.id = inv.variant_id
-            WHERE inv.id = ?
+            SELECT id FROM inventory
+            WHERE item_id = ?
+              AND (? = 0 OR COALESCE(variant_key, 0) = ?)
+            ORDER BY CASE WHEN total_stock_units > 0 THEN 0 ELSE 1 END, expiry_date ASC, id DESC
+            LIMIT 1
           `)
-          .get(inventoryId) as Record<string, unknown> | undefined;
-
-        if (!invRow) {
-          throw new Error(`Row #${i + 1}: Selected batch inventory record does not exist.`);
+          .get(Number(line.item_id), lineVariantKey, lineVariantKey) as { id: number } | undefined;
+        if (fallbackBatch) {
+          inventoryId = Number(fallbackBatch.id);
         }
-
-        const unitsPerPack = Math.max(1, Number(invRow.units_per_pack || 1));
-        const packQty = round2(Math.max(0, Number(line.pack_qty ?? line.quantity_packs ?? 0)));
-        const looseQty = round2(Math.max(0, Number(line.loose_qty ?? line.quantity_loose ?? 0)));
-        const deltaUnits = round2(packQty * unitsPerPack + looseQty);
-
-        if (deltaUnits <= 0) {
-          throw new Error(`Row #${i + 1} (${invRow.item_name}): Adjustment quantity must be greater than 0.`);
-        }
-
-        const rawDir = String(line.adjustment_mode || line.direction || 'Decrease').toUpperCase();
-        const mode: 'Increase' | 'Decrease' = rawDir === 'INCREASE' ? 'Increase' : 'Decrease';
-        const currentStockUnits = Number(invRow.total_stock_units || 0);
-
-        if (mode === 'Decrease' && deltaUnits > currentStockUnits) {
-          throw new Error(
-            `Row #${i + 1} (${invRow.item_name}): Cannot decrease by ${round2(deltaUnits / unitsPerPack)} packs (${deltaUnits} units). Available stock is only ${round2(currentStockUnits / unitsPerPack)} packs (${currentStockUnits} units).`
-          );
-        }
-
-        const newStockUnits =
-          mode === 'Increase'
-            ? round2(currentStockUnits + deltaUnits)
-            : round2(currentStockUnits - deltaUnits);
-
-        const overridePackCost = line.unit_cost !== undefined ? Number(line.unit_cost) : null;
-        const costPerUnit =
-          overridePackCost !== null && overridePackCost >= 0
-            ? round2(overridePackCost / unitsPerPack)
-            : Number(invRow.cost_price || 0);
-        const lineCost = round2(deltaUnits * costPerUnit);
-
-        if (mode === 'Increase') {
-          totalCostImpact = round2(totalCostImpact + lineCost);
-        } else {
-          totalCostImpact = round2(totalCostImpact - lineCost);
-        }
-
-        const adjVariantId = invRow.variant_id ? Number(invRow.variant_id) : (line.variant_id ? Number(line.variant_id) : null);
-        const adjVariantCode = adjVariantId ? (String(invRow.iv_variant_code || line.variant_code || '').trim() || null) : null;
-        const adjVariantName = adjVariantId ? (String(invRow.iv_variant_name || line.variant_name || '').trim() || null) : null;
-
-        validatedLines.push({
-          itemId: Number(invRow.item_id),
-          inventoryId,
-          variantId: adjVariantId,
-          variantCode: adjVariantCode,
-          variantName: adjVariantName,
-          itemCode: String(invRow.item_code),
-          itemName: String(invRow.item_name),
-          companyName: String(invRow.company_name || ''),
-          batchNumber: String(invRow.batch_number),
-          expiryDate: String(invRow.expiry_date),
-          packing: String(invRow.packing || '1x1'),
-          unitsPerPack,
-          mode,
-          packQty,
-          looseQty,
-          totalUnits: deltaUnits,
-          currentStockUnits,
-          newStockUnits,
-          costPerUnit,
-          lineCost,
-          reasonCategory: toDbLineReasonCategory(String(line.reason_category || rawType || 'General Adjustment')),
-          remarks: String(line.remarks ?? line.reason_note ?? '').trim(),
-        });
       }
 
+      if (!inventoryId) {
+        throw new Error(`Row #${i + 1}: Batch selection is required.`);
+      }
+      if (seenBatchIds.has(inventoryId)) {
+        throw new Error(`Duplicate batch detected in adjustment lines (Batch ID ${inventoryId}). Please combine quantities per batch.`);
+      }
+      seenBatchIds.add(inventoryId);
+
+      const invRow = db
+        .prepare(`
+          SELECT inv.*, itm.item_name, itm.item_code, itm.company_name, itm.minimum_stock,
+                 iv.variant_code as iv_variant_code, iv.variant_name as iv_variant_name
+          FROM inventory inv
+          JOIN items itm ON inv.item_id = itm.id
+          LEFT JOIN item_variants iv ON iv.id = inv.variant_id
+          WHERE inv.id = ?
+        `)
+        .get(inventoryId) as Record<string, unknown> | undefined;
+
+      if (!invRow) {
+        throw new Error(`Row #${i + 1}: Selected batch inventory record does not exist.`);
+      }
+
+      const unitsPerPack = Math.max(1, Number(invRow.units_per_pack || 1));
+      const packQty = round2(Math.max(0, Number(line.pack_qty ?? line.quantity_packs ?? 0)));
+      const looseQty = round2(Math.max(0, Number(line.loose_qty ?? line.quantity_loose ?? 0)));
+      const deltaUnits = round2(packQty * unitsPerPack + looseQty);
+
+      if (deltaUnits <= 0) {
+        throw new Error(`Row #${i + 1} (${invRow.item_name}): Adjustment quantity must be greater than 0.`);
+      }
+
+      const rawDir = String(line.adjustment_mode || line.direction || 'Decrease').toUpperCase();
+      const mode: 'Increase' | 'Decrease' = rawDir === 'INCREASE' ? 'Increase' : 'Decrease';
+      const currentStockUnits = Number(invRow.total_stock_units || 0);
+
+      if (targetStatus === 'completed' && mode === 'Decrease' && deltaUnits > currentStockUnits) {
+        throw new Error(
+          `Row #${i + 1} (${invRow.item_name}): Cannot decrease by ${round2(deltaUnits / unitsPerPack)} packs (${deltaUnits} units). Available stock is only ${round2(currentStockUnits / unitsPerPack)} packs (${currentStockUnits} units).`
+        );
+      }
+
+      const newStockUnits =
+        mode === 'Increase'
+          ? round2(currentStockUnits + deltaUnits)
+          : round2(Math.max(0, currentStockUnits - deltaUnits));
+
+      const overridePackCost = line.unit_cost !== undefined ? Number(line.unit_cost) : null;
+      const costPerUnit =
+        overridePackCost !== null && overridePackCost >= 0
+          ? round2(overridePackCost / unitsPerPack)
+          : Number(invRow.cost_price || 0);
+      const lineCost = round2(deltaUnits * costPerUnit);
+
+      if (mode === 'Increase') {
+        totalCostImpact = round2(totalCostImpact + lineCost);
+      } else {
+        totalCostImpact = round2(totalCostImpact - lineCost);
+      }
+
+      const adjVariantId = invRow.variant_id ? Number(invRow.variant_id) : (line.variant_id ? Number(line.variant_id) : null);
+      const adjVariantCode = adjVariantId ? (String(invRow.iv_variant_code || line.variant_code || '').trim() || null) : null;
+      const adjVariantName = adjVariantId ? (String(invRow.iv_variant_name || line.variant_name || '').trim() || null) : null;
+
+      validatedLines.push({
+        itemId: Number(invRow.item_id),
+        inventoryId,
+        variantId: adjVariantId,
+        variantCode: adjVariantCode,
+        variantName: adjVariantName,
+        itemCode: String(invRow.item_code),
+        itemName: String(invRow.item_name),
+        companyName: String(invRow.company_name || ''),
+        batchNumber: String(invRow.batch_number),
+        expiryDate: String(invRow.expiry_date),
+        packing: String(invRow.packing || '1x1'),
+        unitsPerPack,
+        mode,
+        packQty,
+        looseQty,
+        totalUnits: deltaUnits,
+        currentStockUnits,
+        newStockUnits,
+        costPerUnit,
+        lineCost,
+        reasonCategory: toDbLineReasonCategory(String(line.reason_category || rawType || 'General Adjustment')),
+        remarks: String(line.remarks ?? line.reason_note ?? '').trim(),
+      });
+    }
+
+    if (createdAdjId > 0) {
+      db.prepare(`
+        UPDATE stock_adjustments
+        SET adjustment_date = ?,
+            adjustment_type = ?,
+            total_items = ?,
+            total_cost_impact = ?,
+            reason = ?,
+            reference_no = ?,
+            status = ?
+        WHERE id = ?
+      `).run(
+        adjustmentDate,
+        adjustmentType,
+        validatedLines.length,
+        totalCostImpact,
+        reasonText,
+        referenceNo,
+        targetStatus,
+        createdAdjId
+      );
+      db.prepare('DELETE FROM stock_adjustment_items WHERE adjustment_id = ?').run(createdAdjId);
+    } else {
       const insertAdj = db
         .prepare(`
           INSERT INTO stock_adjustments (
             adjustment_number, adjustment_date, adjustment_type, total_items,
             total_cost_impact, created_by_user_id, created_by_username,
             reason, reference_no, idempotency_key, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed')
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           finalAdjustmentNumber,
@@ -2448,52 +2497,54 @@ inventoryRouter.post('/adjustments', (req: AuthenticatedRequest, res: Response) 
           adjustmentType,
           validatedLines.length,
           totalCostImpact,
-          currentUserId,
-          currentUser,
+          actor.userId,
+          actor.username,
           reasonText,
           referenceNo,
-          idempotencyKey
+          idempotencyKey,
+          targetStatus
         );
-
       createdAdjId = Number(insertAdj.lastInsertRowid);
+    }
 
-      const insertLineStmt = db.prepare(`
-        INSERT INTO stock_adjustment_items (
-          adjustment_id, item_id, inventory_id, variant_id, variant_code, variant_name,
-          item_code, item_name, company_name,
-          batch_number, expiry_date, packing, units_per_pack, adjustment_mode,
-          pack_qty, loose_qty, total_units, system_stock_units, new_stock_units,
-          cost_price_per_unit, total_cost, reason_category, remarks
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+    const insertLineStmt = db.prepare(`
+      INSERT INTO stock_adjustment_items (
+        adjustment_id, item_id, inventory_id, variant_id, variant_code, variant_name,
+        item_code, item_name, company_name,
+        batch_number, expiry_date, packing, units_per_pack, adjustment_mode,
+        pack_qty, loose_qty, total_units, system_stock_units, new_stock_units,
+        cost_price_per_unit, total_cost, reason_category, remarks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
 
-      for (const line of validatedLines) {
-        insertLineStmt.run(
-          createdAdjId,
-          line.itemId,
-          line.inventoryId,
-          line.variantId,
-          line.variantCode,
-          line.variantName,
-          line.itemCode,
-          line.itemName,
-          line.companyName,
-          line.batchNumber,
-          line.expiryDate,
-          line.packing,
-          line.unitsPerPack,
-          line.mode,
-          line.packQty,
-          line.looseQty,
-          line.totalUnits,
-          line.currentStockUnits,
-          line.newStockUnits,
-          line.costPerUnit,
-          line.lineCost,
-          line.reasonCategory,
-          line.remarks
-        );
+    for (const line of validatedLines) {
+      insertLineStmt.run(
+        createdAdjId,
+        line.itemId,
+        line.inventoryId,
+        line.variantId,
+        line.variantCode,
+        line.variantName,
+        line.itemCode,
+        line.itemName,
+        line.companyName,
+        line.batchNumber,
+        line.expiryDate,
+        line.packing,
+        line.unitsPerPack,
+        line.mode,
+        line.packQty,
+        line.looseQty,
+        line.totalUnits,
+        line.currentStockUnits,
+        line.newStockUnits,
+        line.costPerUnit,
+        line.lineCost,
+        line.reasonCategory,
+        line.remarks
+      );
 
+      if (targetStatus === 'completed') {
         const newPackQty = round2(line.newStockUnits / line.unitsPerPack);
         const newLooseQty = round2(line.newStockUnits % line.unitsPerPack);
         const parsed = parsePacking(line.packing);
@@ -2530,59 +2581,184 @@ inventoryRouter.post('/adjustments', (req: AuthenticatedRequest, res: Response) 
           line.inventoryId
         );
       }
+    }
 
-      const absCostImpact = round2(Math.abs(totalCostImpact));
-      if (absCostImpact > 0) {
-        const invAssetAccId = getAccountIdByCode('INV-1030');
-        const adjExpenseAccId = getAccountIdByCode('ADJ-5035');
-        const adjIncomeAccId = getAccountIdByCode('ADJ-4035');
+    const absCostImpact = round2(Math.abs(totalCostImpact));
+    if (targetStatus === 'completed' && absCostImpact > 0) {
+      const invAssetAccId = getAccountIdByCode('INV-1030');
+      const adjExpenseAccId = getAccountIdByCode('ADJ-5035');
+      const adjIncomeAccId = getAccountIdByCode('ADJ-4035');
 
-        const entryNumber = `JE-ADJ-${year}-${String(createdAdjId).padStart(4, '0')}`;
-        const desc = `Stock Adjustment ${finalAdjustmentNumber} (${adjustmentType}): ${reasonText}`;
+      const entryNumber = `JE-ADJ-${year}-${String(createdAdjId).padStart(4, '0')}`;
+      const desc = `Stock Adjustment ${finalAdjustmentNumber} (${adjustmentType}): ${reasonText}`;
 
-        const insertJe = db
-          .prepare(`
-            INSERT INTO journal_entries (
-              entry_number, entry_date, reference_type, reference_id, description,
-              total_debit, total_credit, is_balanced, status
-            ) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, 1, 'posted')
-          `)
-          .run(entryNumber, adjustmentDate, createdAdjId, desc, absCostImpact, absCostImpact);
+      const insertJe = db
+        .prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id, description,
+            total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, 1, 'posted')
+        `)
+        .run(entryNumber, adjustmentDate, createdAdjId, desc, absCostImpact, absCostImpact);
 
-        createdJeId = Number(insertJe.lastInsertRowid);
+      createdJeId = Number(insertJe.lastInsertRowid);
 
-        const insertLine = db.prepare(`
-          INSERT INTO journal_entry_lines (
-            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-          ) VALUES (?, ?, 'general', ?, ?, ?)
-        `);
+      const insertLine = db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, 'general', ?, ?, ?)
+      `);
 
-        if (totalCostImpact < 0) {
-          insertLine.run(createdJeId, adjExpenseAccId, absCostImpact, 0, `Stock reduction loss: ${reasonText}`);
-          insertLine.run(createdJeId, invAssetAccId, 0, absCostImpact, `Inventory asset write-off: ${reasonText}`);
-        } else {
-          insertLine.run(createdJeId, invAssetAccId, absCostImpact, 0, `Inventory asset increase: ${reasonText}`);
-          insertLine.run(createdJeId, adjIncomeAccId, 0, absCostImpact, `Stock surplus income: ${reasonText}`);
-        }
-
-        db.prepare('UPDATE stock_adjustments SET journal_entry_id = ? WHERE id = ?').run(createdJeId, createdAdjId);
+      if (totalCostImpact < 0) {
+        insertLine.run(createdJeId, adjExpenseAccId, absCostImpact, 0, `Stock reduction loss: ${reasonText}`);
+        insertLine.run(createdJeId, invAssetAccId, 0, absCostImpact, `Inventory asset write-off: ${reasonText}`);
+      } else {
+        insertLine.run(createdJeId, invAssetAccId, absCostImpact, 0, `Inventory asset increase: ${reasonText}`);
+        insertLine.run(createdJeId, adjIncomeAccId, 0, absCostImpact, `Stock surplus income: ${reasonText}`);
       }
-    });
 
-    executeAdjustment();
+      db.prepare('UPDATE stock_adjustments SET journal_entry_id = ? WHERE id = ?').run(createdJeId, createdAdjId);
+    }
+  });
+
+  executeAdjustment();
+  return { createdAdjId, finalAdjustmentNumber, createdJeId, status: targetStatus };
+}
+
+/**
+ * POST /api/inventory/adjustments
+ * Create stock adjustment (Draft or Completed/Posted)
+ */
+inventoryRouter.post('/adjustments', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const actor = {
+      username: req.user?.username || 'Super Admin',
+      userId: req.user?.id || null,
+    };
+    const result = executeStockAdjustmentSave(db, req.body || {}, actor);
 
     res.json({
       success: true,
-      message: `Stock Adjustment ${finalAdjustmentNumber} recorded and stock successfully adjusted.`,
-      adjustment_no: finalAdjustmentNumber,
-      adjustment_id: createdAdjId,
-      journal_voucher_id: createdJeId,
-      adjustmentId: createdAdjId,
-      adjustmentNumber: finalAdjustmentNumber,
+      message:
+        result.status === 'draft'
+          ? `Stock Adjustment ${result.finalAdjustmentNumber} saved as Draft. Inventory stock will only update when posted.`
+          : `Stock Adjustment ${result.finalAdjustmentNumber} recorded and stock successfully adjusted.`,
+      adjustment_no: result.finalAdjustmentNumber,
+      adjustment_id: result.createdAdjId,
+      journal_voucher_id: result.createdJeId,
+      adjustmentId: result.createdAdjId,
+      adjustmentNumber: result.finalAdjustmentNumber,
+      status: result.status,
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
-    res.status(400).json({ success: false, error: errorMsg });
+    const httpCode = errorMsg.includes('Duplicate') ? 409 : 400;
+    res.status(httpCode).json({ success: false, error: errorMsg });
+  }
+});
+
+inventoryRouter.put('/adjustments/:id', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Stock Adjustment ID.' });
+    }
+    const actor = {
+      username: req.user?.username || 'Super Admin',
+      userId: req.user?.id || null,
+    };
+    const result = executeStockAdjustmentSave(db, req.body || {}, actor, id);
+
+    return res.json({
+      success: true,
+      message:
+        result.status === 'draft'
+          ? `Stock Adjustment draft ${result.finalAdjustmentNumber} updated.`
+          : `Stock Adjustment ${result.finalAdjustmentNumber} posted and stock updated.`,
+      adjustment_no: result.finalAdjustmentNumber,
+      adjustment_id: result.createdAdjId,
+      journal_voucher_id: result.createdJeId,
+      status: result.status,
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+inventoryRouter.post('/adjustments/:id/post', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Stock Adjustment ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM stock_adjustments WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Stock Adjustment not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Stock Adjustments can be posted.' });
+    }
+
+    const body = req.body && Array.isArray(req.body.items) && req.body.items.length > 0
+      ? { ...req.body, status: 'completed' }
+      : {
+          ...existing,
+          ...(req.body || {}),
+          status: 'completed',
+          items: db.prepare('SELECT * FROM stock_adjustment_items WHERE adjustment_id = ? ORDER BY id ASC').all(id),
+        };
+
+    const actor = {
+      username: req.user?.username || 'Super Admin',
+      userId: req.user?.id || null,
+    };
+    const result = executeStockAdjustmentSave(db, body, actor, id);
+
+    return res.json({
+      success: true,
+      message: `Stock Adjustment ${result.finalAdjustmentNumber} posted and inventory adjusted.`,
+      adjustment_no: result.finalAdjustmentNumber,
+      adjustment_id: result.createdAdjId,
+      journal_voucher_id: result.createdJeId,
+      status: result.status,
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+inventoryRouter.delete('/adjustments/:id', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Stock Adjustment ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM stock_adjustments WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Stock Adjustment not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Stock Adjustments can be deleted.' });
+    }
+
+    db.transaction(() => {
+      db.prepare('DELETE FROM stock_adjustment_items WHERE adjustment_id = ?').run(id);
+      db.prepare('DELETE FROM stock_adjustments WHERE id = ?').run(id);
+    })();
+
+    return res.json({
+      success: true,
+      message: `Stock Adjustment draft ${existing.adjustment_number} deleted.`,
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: errorMsg });
   }
 });
 
@@ -2609,45 +2785,116 @@ inventoryRouter.get('/transfers', (_req: Request, res: Response) => {
   }
 });
 
-inventoryRouter.post('/transfers', (req: AuthenticatedRequest, res: Response) => {
+inventoryRouter.get('/transfers/:id', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
-    const body = req.body;
-    const currentUser = req.user?.username || 'Super Admin';
-
-    const {
-      transfer_date = getPakistanDateISO(),
-      from_location,
-      to_location,
-      reference_no = null,
-      items,
-    } = body;
-    assertPeriodOpen(String(transfer_date).slice(0, 10), 'create a stock transfer');
-    const reasonText = String(body.reason ?? body.remarks ?? '').trim();
-
-    if (!from_location || !to_location) {
-      return res.status(400).json({ success: false, error: 'From and To locations are required.' });
+    const id = Number(req.params.id);
+    const trf = db.prepare('SELECT * FROM stock_transfers WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!trf) {
+      return res.status(404).json({ success: false, error: 'Stock transfer not found.' });
     }
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ success: false, error: 'At least one medicine batch item is required.' });
+    const items = db.prepare('SELECT * FROM stock_transfer_items WHERE transfer_id = ? ORDER BY id ASC').all(id);
+    return res.json({
+      success: true,
+      transfer: {
+        ...trf,
+        transfer_no: String(trf.transfer_number || ''),
+        reference_no: trf.reference_no ? String(trf.reference_no) : null,
+        remarks: trf.reason ? String(trf.reason) : null,
+        created_by_name: String(trf.created_by_username || 'Super Admin'),
+        items,
+      },
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ success: false, error: errorMsg });
+  }
+});
+
+function executeStockTransferSave(
+  db: ReturnType<typeof getDatabase>,
+  body: Record<string, any>,
+  currentUser: string,
+  existingTrfId?: number
+): {
+  createdTrfId: number;
+  transferNumber: string;
+  status: 'draft' | 'completed';
+} {
+  const targetStatus: 'draft' | 'completed' =
+    String(body.status || 'completed').trim().toLowerCase() === 'draft' ? 'draft' : 'completed';
+
+  let existingTrfRow: Record<string, any> | undefined;
+  if (existingTrfId && existingTrfId > 0) {
+    existingTrfRow = db.prepare('SELECT * FROM stock_transfers WHERE id = ?').get(existingTrfId) as
+      | Record<string, any>
+      | undefined;
+    if (!existingTrfRow) {
+      throw new Error('Stock transfer draft not found.');
     }
+    if (String(existingTrfRow.status || '').toLowerCase() !== 'draft') {
+      throw new Error('Only unposted Draft Stock Transfers can be edited or posted.');
+    }
+  }
 
-    let createdTrfId = 0;
-    let transferNumber = '';
+  const {
+    transfer_date = existingTrfRow?.transfer_date || getPakistanDateISO(),
+    from_location = existingTrfRow?.from_location,
+    to_location = existingTrfRow?.to_location,
+    reference_no = existingTrfRow?.reference_no ?? null,
+    items,
+  } = body;
+  assertPeriodOpen(String(transfer_date).slice(0, 10), 'create a stock transfer');
+  const reasonText = String(body.reason ?? body.remarks ?? existingTrfRow?.reason ?? '').trim();
 
-    const executeTransfer = db.transaction(() => {
-      const year = new Date().getFullYear();
+  if (!from_location || !to_location) {
+    throw new Error('From and To locations are required.');
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('At least one medicine batch item is required.');
+  }
+
+  let createdTrfId = existingTrfId ? Number(existingTrfId) : 0;
+  let transferNumber = existingTrfRow ? String(existingTrfRow.transfer_number || '') : '';
+
+  const executeTransfer = db.transaction(() => {
+    const year = new Date().getFullYear();
+    if (!transferNumber) {
       const lastTrf = db.prepare('SELECT id FROM stock_transfers ORDER BY id DESC LIMIT 1').get() as { id: number } | undefined;
       transferNumber = `TRF-${year}-${String((lastTrf?.id || 0) + 1).padStart(4, '0')}`;
+    }
 
-      let totalUnits = 0;
+    let totalUnits = 0;
 
+    if (createdTrfId > 0) {
+      db.prepare(`
+        UPDATE stock_transfers
+        SET transfer_date = ?,
+            from_location = ?,
+            to_location = ?,
+            total_items = ?,
+            reason = ?,
+            reference_no = ?,
+            status = ?
+        WHERE id = ?
+      `).run(
+        transfer_date,
+        String(from_location).trim(),
+        String(to_location).trim(),
+        items.length,
+        reasonText,
+        reference_no ? String(reference_no).trim() : null,
+        targetStatus,
+        createdTrfId
+      );
+      db.prepare('DELETE FROM stock_transfer_items WHERE transfer_id = ?').run(createdTrfId);
+    } else {
       const insertTrf = db
         .prepare(`
           INSERT INTO stock_transfers (
             transfer_number, transfer_date, from_location, to_location,
             total_items, total_units, created_by_username, reason, reference_no, status
-          ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 'completed')
+          ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
         `)
         .run(
           transferNumber,
@@ -2657,86 +2904,195 @@ inventoryRouter.post('/transfers', (req: AuthenticatedRequest, res: Response) =>
           items.length,
           currentUser,
           reasonText,
-          reference_no ? String(reference_no).trim() : null
+          reference_no ? String(reference_no).trim() : null,
+          targetStatus
         );
-
       createdTrfId = Number(insertTrf.lastInsertRowid);
+    }
 
-      const insertLine = db.prepare(`
-        INSERT INTO stock_transfer_items (
-          transfer_id, item_id, inventory_id, variant_id, variant_code, variant_name,
-          item_code, item_name,
-          batch_number, pack_qty, loose_qty, total_units,
-          from_shelf, to_shelf, remarks
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+    const insertLine = db.prepare(`
+      INSERT INTO stock_transfer_items (
+        transfer_id, item_id, inventory_id, variant_id, variant_code, variant_name,
+        item_code, item_name,
+        batch_number, pack_qty, loose_qty, total_units,
+        from_shelf, to_shelf, remarks
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
 
-      for (const line of items) {
-        const invId = Number(line.inventory_id);
-        const inv = db
-          .prepare(`
-            SELECT inv.*, i.item_name, i.item_code, iv.variant_code as iv_variant_code, iv.variant_name as iv_variant_name
-            FROM inventory inv
-            JOIN items i ON inv.item_id = i.id
-            LEFT JOIN item_variants iv ON iv.id = inv.variant_id
-            WHERE inv.id = ?
-          `)
-          .get(invId) as Record<string, unknown> | undefined;
+    for (const line of items) {
+      const invId = Number(line.inventory_id);
+      const inv = db
+        .prepare(`
+          SELECT inv.*, i.item_name, i.item_code, iv.variant_code as iv_variant_code, iv.variant_name as iv_variant_name
+          FROM inventory inv
+          JOIN items i ON inv.item_id = i.id
+          LEFT JOIN item_variants iv ON iv.id = inv.variant_id
+          WHERE inv.id = ?
+        `)
+        .get(invId) as Record<string, unknown> | undefined;
 
-        if (!inv) throw new Error(`Batch ID ${invId} does not exist.`);
+      if (!inv) throw new Error(`Batch ID ${invId} does not exist.`);
 
-        const unitsPerPack = Math.max(1, Number(inv.units_per_pack || 1));
-        const packQty = round2(Number(line.pack_qty ?? line.quantity_packs ?? 0));
-        const looseQty = round2(Number(line.loose_qty ?? line.quantity_loose ?? 0));
-        const lineUnits = round2(packQty * unitsPerPack + looseQty);
+      const unitsPerPack = Math.max(1, Number(inv.units_per_pack || 1));
+      const packQty = round2(Number(line.pack_qty ?? line.quantity_packs ?? 0));
+      const looseQty = round2(Number(line.loose_qty ?? line.quantity_loose ?? 0));
+      const lineUnits = round2(packQty * unitsPerPack + looseQty);
 
-        totalUnits = round2(totalUnits + lineUnits);
+      totalUnits = round2(totalUnits + lineUnits);
 
-        const fromShelf = String(line.from_shelf ?? line.from_rack ?? inv.rack_shelf ?? from_location);
-        const toShelf = String(line.to_shelf ?? line.to_rack ?? to_location);
-        const trfVariantId = inv.variant_id ? Number(inv.variant_id) : (line.variant_id ? Number(line.variant_id) : null);
-        const trfVariantCode = trfVariantId ? (String(inv.iv_variant_code || line.variant_code || '').trim() || null) : null;
-        const trfVariantName = trfVariantId ? (String(inv.iv_variant_name || line.variant_name || '').trim() || null) : null;
+      const fromShelf = String(line.from_shelf ?? line.from_rack ?? inv.rack_shelf ?? from_location);
+      const toShelf = String(line.to_shelf ?? line.to_rack ?? to_location);
+      const trfVariantId = inv.variant_id ? Number(inv.variant_id) : (line.variant_id ? Number(line.variant_id) : null);
+      const trfVariantCode = trfVariantId ? (String(inv.iv_variant_code || line.variant_code || '').trim() || null) : null;
+      const trfVariantName = trfVariantId ? (String(inv.iv_variant_name || line.variant_name || '').trim() || null) : null;
 
-        insertLine.run(
-          createdTrfId,
-          inv.item_id,
-          invId,
-          trfVariantId,
-          trfVariantCode,
-          trfVariantName,
-          inv.item_code,
-          inv.item_name,
-          inv.batch_number,
-          packQty,
-          looseQty,
-          lineUnits,
-          fromShelf,
-          toShelf,
-          String(line.remarks || '')
-        );
+      insertLine.run(
+        createdTrfId,
+        inv.item_id,
+        invId,
+        trfVariantId,
+        trfVariantCode,
+        trfVariantName,
+        inv.item_code,
+        inv.item_name,
+        inv.batch_number,
+        packQty,
+        looseQty,
+        lineUnits,
+        fromShelf,
+        toShelf,
+        String(line.remarks || '')
+      );
 
-        if (toShelf) {
-          db.prepare('UPDATE inventory SET rack_shelf = ? WHERE id = ?').run(toShelf, invId);
-        }
+      if (targetStatus === 'completed' && toShelf) {
+        db.prepare('UPDATE inventory SET rack_shelf = ? WHERE id = ?').run(toShelf, invId);
       }
+    }
 
-      db.prepare('UPDATE stock_transfers SET total_units = ? WHERE id = ?').run(totalUnits, createdTrfId);
-    });
+    db.prepare('UPDATE stock_transfers SET total_units = ? WHERE id = ?').run(totalUnits, createdTrfId);
+  });
 
-    executeTransfer();
+  executeTransfer();
+  return { createdTrfId, transferNumber, status: targetStatus };
+}
+
+inventoryRouter.post('/transfers', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const currentUser = req.user?.username || 'Super Admin';
+    const result = executeStockTransferSave(db, req.body || {}, currentUser);
 
     res.json({
       success: true,
-      message: `Stock Transfer ${transferNumber} recorded successfully.`,
-      transfer_no: transferNumber,
-      transfer_id: createdTrfId,
-      transferId: createdTrfId,
-      transferNumber,
+      message:
+        result.status === 'draft'
+          ? `Stock Transfer ${result.transferNumber} saved as Draft. Shelf locations will only update when posted.`
+          : `Stock Transfer ${result.transferNumber} recorded successfully.`,
+      transfer_no: result.transferNumber,
+      transfer_id: result.createdTrfId,
+      transferId: result.createdTrfId,
+      transferNumber: result.transferNumber,
+      status: result.status,
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ success: false, error: errorMsg });
+    res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+inventoryRouter.put('/transfers/:id', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Stock Transfer ID.' });
+    }
+    const currentUser = req.user?.username || 'Super Admin';
+    const result = executeStockTransferSave(db, req.body || {}, currentUser, id);
+
+    return res.json({
+      success: true,
+      message:
+        result.status === 'draft'
+          ? `Stock Transfer draft ${result.transferNumber} updated.`
+          : `Stock Transfer ${result.transferNumber} posted successfully.`,
+      transfer_no: result.transferNumber,
+      transfer_id: result.createdTrfId,
+      status: result.status,
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+inventoryRouter.post('/transfers/:id/post', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Stock Transfer ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM stock_transfers WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Stock Transfer not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Stock Transfers can be posted.' });
+    }
+
+    const body = req.body && Array.isArray(req.body.items) && req.body.items.length > 0
+      ? { ...req.body, status: 'completed' }
+      : {
+          ...existing,
+          ...(req.body || {}),
+          status: 'completed',
+          items: db.prepare('SELECT * FROM stock_transfer_items WHERE transfer_id = ? ORDER BY id ASC').all(id),
+        };
+
+    const currentUser = req.user?.username || 'Super Admin';
+    const result = executeStockTransferSave(db, body, currentUser, id);
+
+    return res.json({
+      success: true,
+      message: `Stock Transfer ${result.transferNumber} posted and rack locations updated.`,
+      transfer_no: result.transferNumber,
+      transfer_id: result.createdTrfId,
+      status: result.status,
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+inventoryRouter.delete('/transfers/:id', (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Stock Transfer ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM stock_transfers WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Stock Transfer not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Stock Transfers can be deleted.' });
+    }
+
+    db.transaction(() => {
+      db.prepare('DELETE FROM stock_transfer_items WHERE transfer_id = ?').run(id);
+      db.prepare('DELETE FROM stock_transfers WHERE id = ?').run(id);
+    })();
+
+    return res.json({
+      success: true,
+      message: `Stock Transfer draft ${existing.transfer_number} deleted.`,
+    });
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: errorMsg });
   }
 });
 

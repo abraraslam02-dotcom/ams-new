@@ -713,22 +713,35 @@ export const WhatsAppSendButton: React.FC<WhatsAppSendButtonProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setShowPhoneModal(false)}
-                  className="px-3 py-1.5 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
                   disabled={submittingManual}
-                  className="px-3.5 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  onClick={() => {
+                    setShowPhoneModal(false);
+                    void executeSendWithNumber(null, '', pendingMode);
+                  }}
+                  className="px-3 py-1.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold cursor-pointer disabled:opacity-50"
                 >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>{submittingManual ? 'Sending...' : 'Send'}</span>
+                  Open WhatsApp Directly
                 </button>
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setShowPhoneModal(false)}
+                    className="px-3 py-1.5 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submittingManual}
+                    className="px-3.5 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>{submittingManual ? 'Sending...' : 'Send'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </form>

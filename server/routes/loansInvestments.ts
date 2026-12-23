@@ -97,18 +97,25 @@ function ensureLoansSystemAccounts(db: Database.Database): void {
   ];
 
   for (const acc of loanAccounts) {
-    const exists = db
-      .prepare('SELECT id FROM accounts WHERE account_code = ? OR account_name = ? LIMIT 1')
-      .get(acc.code, acc.name);
-    if (!exists) {
+    const targetMainGroup = acc.cat === 'Expenses' ? 'INCOME & EXPENSE ACCOUNTS' : 'FINANCIAL ACCOUNTS';
+    const existing = db
+      .prepare('SELECT id, main_group, financial_category FROM accounts WHERE account_code = ? OR account_name = ? LIMIT 1')
+      .get(acc.code, acc.name) as { id: number; main_group: string; financial_category: string } | undefined;
+    if (!existing) {
       const normalType = acc.type === 'Asset' || acc.type === 'Expense' ? 'Debit' : 'Credit';
       db.prepare(`
         INSERT OR IGNORE INTO accounts (
           account_code, account_name, main_group, account_group, account_type, financial_category,
           opening_balance, opening_balance_type, current_balance, current_balance_type,
           filer_status, is_system_account, status, notes
-        ) VALUES (?, ?, 'FINANCIAL ACCOUNTS', ?, ?, ?, 0.0, ?, 0.0, ?, 'Filer', 1, 'Active', ?)
-      `).run(acc.code, acc.name, acc.group, acc.type, acc.cat, normalType, normalType, acc.desc);
+        ) VALUES (?, ?, ?, ?, ?, ?, 0.0, ?, 0.0, ?, 'Filer', 1, 'Active', ?)
+      `).run(acc.code, acc.name, targetMainGroup, acc.group, acc.type, acc.cat, normalType, normalType, acc.desc);
+    } else if (existing.financial_category !== acc.cat || existing.main_group !== targetMainGroup) {
+      db.prepare('UPDATE accounts SET financial_category = ?, main_group = ? WHERE id = ?').run(
+        acc.cat,
+        targetMainGroup,
+        existing.id
+      );
     }
   }
 }
@@ -140,7 +147,14 @@ function resolveBankOrCashAccount(
   }
   const fallback = db
     .prepare(
-      "SELECT id, account_code, account_name FROM accounts WHERE account_group IN ('Bank', 'Cash in Hand') ORDER BY CASE WHEN account_group = 'Bank' THEN 0 ELSE 1 END, id ASC LIMIT 1"
+      `SELECT id, account_code, account_name FROM accounts
+       WHERE LOWER(status) = 'active'
+         AND (
+           account_group IN ('Bank', 'Bank Accounts', 'Cash in Hand')
+           OR account_code IN ('FIN-1020', 'FIN-1021', '1020', 'FIN-1010', '1010')
+         )
+       ORDER BY CASE WHEN account_group IN ('Bank', 'Bank Accounts') OR account_code IN ('FIN-1020', 'FIN-1021', '1020') THEN 0 ELSE 1 END, id ASC
+       LIMIT 1`
     )
     .get() as { id: number; account_code: string; account_name: string } | undefined;
   if (!fallback) {
@@ -334,7 +348,7 @@ function removeVouchersAndJournals(db: Database.Database, voucherIds: number[]):
   return Array.from(touchedSet);
 }
 
-function recomputeRfAccountBalances(db: Database.Database, rfAccountId: number): void {
+export function recomputeRfAccountBalances(db: Database.Database, rfAccountId: number): void {
   const rf = db.prepare('SELECT * FROM running_finance_accounts WHERE id = ?').get(rfAccountId) as any;
   if (!rf) return;
 
@@ -378,7 +392,7 @@ function recomputeRfAccountBalances(db: Database.Database, rfAccountId: number):
   `).run(utilized, accruedMarkup, totalMarkupPaid, totalCharges, latestRate, rfAccountId);
 }
 
-function recomputeInvestmentBalances(db: Database.Database, investmentId: number): void {
+export function recomputeInvestmentBalances(db: Database.Database, investmentId: number): void {
   const inv = db.prepare('SELECT * FROM investments WHERE id = ?').get(investmentId) as any;
   if (!inv) return;
 

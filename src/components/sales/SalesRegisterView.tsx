@@ -20,6 +20,7 @@ import {
   Pencil,
   PlayCircle,
   Trash2,
+  PauseCircle,
   ChevronLeft,
   ChevronRight,
   X,
@@ -62,7 +63,22 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
   const [printInvoice, setPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
   const [printFormat, setPrintFormat] = useState<'a4' | '80mm' | '58mm'>('a4');
   const [urduPrintInvoice, setUrduPrintInvoice] = useState<SalesInvoiceRecord | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const registerReqIdRef = useRef<number>(0);
+
+  const handleHoldSale = async (inv: SalesInvoiceRecord) => {
+    try {
+      setActionError(null);
+      setActionMsg(null);
+      const res: any = await api.holdSale(inv.id);
+      setActionMsg(res?.message || `Sales Invoice ${inv.invoice_number} moved to Hold successfully.`);
+      await fetchRegister();
+      window.dispatchEvent(new CustomEvent('ams-sales-held-updated'));
+    } catch (err: any) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -288,6 +304,20 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
         </div>
       )}
 
+      {actionMsg && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3">
+          <span>{actionMsg}</span>
+          <button type="button" onClick={() => setActionMsg(null)} className="text-emerald-700 font-bold hover:underline cursor-pointer">Dismiss</button>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between gap-3">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)} className="text-rose-700 font-bold hover:underline cursor-pointer">Dismiss</button>
+        </div>
+      )}
+
       {/* Summary KPI Strip */}
       <div className="grid grid-cols-5 gap-3">
         <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-xs">
@@ -324,7 +354,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
       <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-xs flex flex-wrap items-end gap-3 text-xs">
         <div className="flex-1 min-w-[220px]">
           <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
-            Fast Search (Invoice #, Customer, Salesman)
+            Fast Search (Invoice #, Supply #, Customer, Salesman)
           </label>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
@@ -335,7 +365,7 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
                 setPage(1);
                 setQ(e.target.value);
               }}
-              placeholder="Search invoice number, customer..."
+              placeholder="Search invoice #, supply #, customer..."
               className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300"
             />
           </div>
@@ -505,6 +535,14 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
                       <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 uppercase font-bold">
                         {inv.status}
                       </span>
+                      {(inv.supply_no || inv.supply_number) && (
+                        <span
+                          className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold"
+                          title={inv.supply_id ? 'Linked to Town Supply' : 'Invoice Supply No Reference'}
+                        >
+                          Supply: {inv.supply_no || inv.supply_number}
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-2 font-mono text-slate-700">{formatAppDate(inv.invoice_date)}</td>
                     <td className="px-3 py-2 font-semibold text-slate-900">
@@ -563,6 +601,17 @@ export const SalesRegisterView: React.FC<SalesRegisterViewProps> = ({
                           </>
                         ) : (
                           <>
+                            {inv.status === 'completed' && (
+                              <button
+                                type="button"
+                                onClick={() => handleHoldSale(inv)}
+                                className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold flex items-center gap-1 shadow-xs cursor-pointer"
+                                title="Move posted sales invoice back to Hold (requires Super Admin / Administrator)"
+                              >
+                                <PauseCircle className="w-3 h-3" />
+                                Hold
+                              </button>
+                            )}
                             {(onEditInvoice || onResumeInvoice) && (
                               <button
                                 type="button"

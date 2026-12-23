@@ -707,9 +707,8 @@ export function generateWhatsAppPdfFile(payload: WhatsAppDocumentPayload): {
 
 /**
  * Phase 1 (Free, No API):
- * - Generates the invoice/report as a PDF.
- * - On mobile devices supporting Web Share API with files, shares the PDF file + message directly.
- * - On desktop, downloads the PDF file and opens https://wa.me/<number>?text=<encoded message> so the user can attach it.
+ * - Generates the invoice/report as a PDF and saves it automatically.
+ * - Opens WhatsApp directly via `whatsapp://send?...` with the target number and pre-filled message.
  */
 export class WhatsAppNeedsUserClickError extends Error {
   constructor() {

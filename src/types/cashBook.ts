@@ -46,7 +46,7 @@ export interface CashBookVoucher {
   reference_number: string;
   journal_entry_id?: number | null;
   accounting_voucher_id?: number | null;
-  status: 'posted' | 'cancelled';
+  status: 'draft' | 'posted' | 'cancelled';
   created_by: string;
   created_at: string;
   updated_at: string;

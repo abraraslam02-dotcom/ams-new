@@ -32,24 +32,29 @@ function readFileAsArrayBuffer(file: File): Promise<ArrayBuffer> {
 }
 
 /**
- * Runs 100% offline Tesseract OCR using locally bundled WASM + eng.traineddata.gz under /tesseract/.
+ * Runs Tesseract OCR on-demand using CDN-hosted worker/WASM/traineddata (cached by browser/IndexedDB & SW).
  */
 async function recognizeImageOffline(
   imageSource: string | HTMLCanvasElement,
   onStatus?: (msg: string) => void
 ): Promise<string> {
-  onStatus?.('Initializing offline OCR engine...');
-  const worker = await createWorker('eng', 1, {
-    workerPath: '/tesseract/worker.min.js',
-    corePath: '/tesseract',
-    langPath: '/tesseract',
-    gzip: true,
-    logger: (m) => {
-      if (m?.status === 'recognizing text' && typeof m.progress === 'number') {
-        onStatus?.(`Offline OCR scanning... ${Math.round(m.progress * 100)}%`);
-      }
-    },
-  });
+  onStatus?.('Initializing OCR engine...');
+  let worker;
+  try {
+    worker = await createWorker('eng', 1, {
+      gzip: true,
+      logger: (m) => {
+        if (m?.status === 'recognizing text' && typeof m.progress === 'number') {
+          onStatus?.(`OCR scanning... ${Math.round(m.progress * 100)}%`);
+        }
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Failed to load OCR engine from CDN (${msg}). Please ensure internet access on first OCR use (assets are cached afterwards) or paste invoice text manually.`
+    );
+  }
 
   try {
     const ret = await worker.recognize(imageSource);

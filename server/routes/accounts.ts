@@ -7,6 +7,7 @@ import {
   recordAccountCodeDeletion,
 } from '../utils/accountCodeGenerator.ts';
 import { refreshSalesmanPartiesJson } from '../utils/salesmanCodeGenerator.ts';
+import { resolveFinancialPillar } from '../utils/accountPillar.ts';
 
 export const accountsRouter = Router();
 
@@ -99,12 +100,178 @@ export interface AccountRow {
   assigned_salesman_name?: string | null;
   credit_limit: number;
   is_system_account: number;
+  is_local_udhar?: number;
   status: 'Active' | 'Inactive';
   notes: string | null;
   sub_accounts_count?: number;
   linked_transactions_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+const CUSTOMER_LOCAL_UDHAR_GROUPS = new Set(['customer', 'customers', 'customer & supplier']);
+
+export function ensureLocalUdharPartyLinkSchema(db = getDatabase()): void {
+  const accCols = db.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>;
+  if (!accCols.some((c) => c.name === 'is_local_udhar')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN is_local_udhar INTEGER NOT NULL DEFAULT 0;');
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS local_udhar_persons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_tx_id TEXT UNIQUE,
+      person_name TEXT NOT NULL,
+      mobile_number TEXT NOT NULL DEFAULT '',
+      total_udhar REAL NOT NULL DEFAULT 0,
+      total_received REAL NOT NULL DEFAULT 0,
+      current_balance REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'Active',
+      created_by TEXT NOT NULL DEFAULT 'Super Admin',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  const luCols = db.prepare('PRAGMA table_info(local_udhar_persons)').all() as Array<{ name: string }>;
+  if (!luCols.some((c) => c.name === 'party_account_id')) {
+    db.exec('ALTER TABLE local_udhar_persons ADD COLUMN party_account_id INTEGER;');
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_local_udhar_persons_party_account ON local_udhar_persons(party_account_id);'
+  );
+}
+
+export function syncPartyAccountToLocalUdhar(
+  db: ReturnType<typeof getDatabase>,
+  account: {
+    id: number;
+    account_name: string;
+    account_group?: string | null;
+    phone?: string | null;
+    status?: string | null;
+    is_local_udhar?: number | boolean | null;
+  }
+): void {
+  ensureLocalUdharPartyLinkSchema(db);
+  const accId = Number(account.id || 0);
+  if (accId <= 0) return;
+
+  const groupLower = String(account.account_group || '').trim().toLowerCase();
+  const isEligibleCustomer = CUSTOMER_LOCAL_UDHAR_GROUPS.has(groupLower);
+  const isActive = String(account.status || 'Active').trim().toLowerCase() === 'active';
+  const enabled = isEligibleCustomer && isActive && Number(account.is_local_udhar ? 1 : 0) === 1;
+  const cleanName = String(account.account_name || '').trim();
+  const cleanMobile = String(account.phone || '').trim();
+
+  const existingLinked = db
+    .prepare('SELECT * FROM local_udhar_persons WHERE party_account_id = ? LIMIT 1')
+    .get(accId) as Record<string, any> | undefined;
+
+  if (enabled && cleanName) {
+    if (existingLinked) {
+      db.prepare(`
+        UPDATE local_udhar_persons
+        SET person_name = ?,
+            mobile_number = ?,
+            status = 'Active',
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(cleanName, cleanMobile, existingLinked.id);
+
+      const hasTxTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_udhar_transactions'")
+        .get();
+      if (hasTxTable && existingLinked.person_name !== cleanName) {
+        db.prepare(`
+          UPDATE local_udhar_transactions
+          SET person_name = ?, updated_at = datetime('now')
+          WHERE person_id = ?
+        `).run(cleanName, existingLinked.id);
+      }
+      return;
+    }
+
+    // Reuse an unlinked person row with the exact same name to avoid duplicates
+    const existingByName = db
+      .prepare(`
+        SELECT * FROM local_udhar_persons
+        WHERE party_account_id IS NULL
+          AND LOWER(TRIM(person_name)) = LOWER(TRIM(?))
+        LIMIT 1
+      `)
+      .get(cleanName) as Record<string, any> | undefined;
+
+    if (existingByName) {
+      db.prepare(`
+        UPDATE local_udhar_persons
+        SET party_account_id = ?,
+            person_name = ?,
+            mobile_number = CASE WHEN TRIM(?) != '' THEN ? ELSE mobile_number END,
+            status = 'Active',
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(accId, cleanName, cleanMobile, cleanMobile, existingByName.id);
+      return;
+    }
+
+    const clientTxId = `LUP-ACC-${accId}`;
+    db.prepare(`
+      INSERT OR IGNORE INTO local_udhar_persons (
+        client_tx_id, party_account_id, person_name, mobile_number,
+        total_udhar, total_received, current_balance, status, created_by
+      ) VALUES (?, ?, ?, ?, 0, 0, 0, 'Active', 'Party Master Sync')
+    `).run(clientTxId, accId, cleanName, cleanMobile);
+    return;
+  }
+
+  // Disabled or inactivated: hide ONLY if there are zero transactions and zero balance
+  if (existingLinked) {
+    const hasTxTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_udhar_transactions'")
+      .get();
+    const txCount = hasTxTable
+      ? Number(
+          (
+            db
+              .prepare('SELECT COUNT(*) AS cnt FROM local_udhar_transactions WHERE person_id = ?')
+              .get(existingLinked.id) as { cnt: number } | undefined
+          )?.cnt || 0
+        )
+      : 0;
+    const balance = Math.abs(Number(existingLinked.current_balance || 0));
+    if (txCount === 0 && balance < 0.01) {
+      db.prepare(`
+        UPDATE local_udhar_persons
+        SET status = 'Inactive', updated_at = datetime('now')
+        WHERE id = ?
+      `).run(existingLinked.id);
+    }
+  }
+}
+
+export function syncAllFlaggedPartyAccountsToLocalUdhar(db = getDatabase()): void {
+  ensureLocalUdharPartyLinkSchema(db);
+  const flagged = db
+    .prepare(`
+      SELECT id, account_name, account_group, phone, status, is_local_udhar
+      FROM accounts
+      WHERE COALESCE(is_local_udhar, 0) = 1
+        AND LOWER(COALESCE(status, 'active')) = 'active'
+        AND LOWER(TRIM(COALESCE(account_group, ''))) IN ('customer', 'customers', 'customer & supplier')
+    `)
+    .all() as Array<{
+      id: number;
+      account_name: string;
+      account_group: string;
+      phone: string | null;
+      status: string;
+      is_local_udhar: number;
+    }>;
+
+  for (const acc of flagged) {
+    syncPartyAccountToLocalUdhar(db, acc);
+  }
 }
 
 export const POSTED_INVOICE_JE_FILTER_SQL = `
@@ -622,6 +789,7 @@ accountsRouter.get('/', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     ensureCitiesTableAndSync(db);
+    ensureLocalUdharPartyLinkSchema(db);
     const {
       q,
       mainGroup,
@@ -805,14 +973,14 @@ accountsRouter.get('/', (req: Request, res: Response) => {
           SUM(CASE WHEN main_group = 'PARTY ACCOUNTS' THEN 1 ELSE 0 END) as party_accounts_count,
           SUM(CASE WHEN main_group = 'FINANCIAL ACCOUNTS' THEN 1 ELSE 0 END) as financial_accounts_count,
           SUM(CASE WHEN main_group = 'INCOME & EXPENSE ACCOUNTS' THEN 1 ELSE 0 END) as income_expense_count,
-          SUM(CASE WHEN account_group IN ('Customer', 'Customer & Supplier') THEN 1 ELSE 0 END) as customer_ledger_count,
-          SUM(CASE WHEN account_group IN ('Supplier', 'Customer & Supplier') THEN 1 ELSE 0 END) as supplier_ledger_count,
+          SUM(CASE WHEN account_group IN ('Customer', 'Customers', 'Customer & Supplier') THEN 1 ELSE 0 END) as customer_ledger_count,
+          SUM(CASE WHEN account_group IN ('Supplier', 'Suppliers', 'Customer & Supplier') THEN 1 ELSE 0 END) as supplier_ledger_count,
           COALESCE(SUM(CASE WHEN opening_balance_type = 'Debit' THEN COALESCE(opening_balance, 0) ELSE 0 END), 0) as total_opening_debit,
           COALESCE(SUM(CASE WHEN opening_balance_type = 'Credit' THEN COALESCE(opening_balance, 0) ELSE 0 END), 0) as total_opening_credit,
           COALESCE(SUM(total_debit), 0) as grand_total_debit,
           COALESCE(SUM(total_credit), 0) as grand_total_credit,
-          COALESCE(SUM(CASE WHEN account_group IN ('Customer', 'Customer & Supplier') AND current_balance_type = 'Debit' THEN current_balance ELSE 0 END), 0) as total_customer_receivables,
-          COALESCE(SUM(CASE WHEN account_group IN ('Supplier', 'Customer & Supplier') AND current_balance_type = 'Credit' THEN current_balance ELSE 0 END), 0) as total_supplier_payables
+          COALESCE(SUM(CASE WHEN account_group IN ('Customer', 'Customers', 'Customer & Supplier') AND current_balance_type = 'Debit' THEN current_balance ELSE 0 END), 0) as total_customer_receivables,
+          COALESCE(SUM(CASE WHEN account_group IN ('Supplier', 'Suppliers', 'Customer & Supplier') AND current_balance_type = 'Credit' THEN current_balance ELSE 0 END), 0) as total_supplier_payables
         FROM accounts
       `)
       .get() as {
@@ -982,7 +1150,7 @@ accountsRouter.get('/:id/balance-summary', (req: Request, res: Response) => {
         .prepare(`
           SELECT voucher_date as payment_date, amount, voucher_number as reference_no, payment_method as payment_mode
           FROM payment_vouchers
-          WHERE party_account_id = ? AND voucher_type IN ('Customer Receipt', 'receive_payment') AND status = 'completed'
+          WHERE party_account_id = ? AND voucher_type IN ('Customer Receipt', 'receive_payment', 'customer_receipt') AND status IN ('completed', 'posted')
           ORDER BY voucher_date DESC, id DESC
           LIMIT 1
         `)
@@ -1045,7 +1213,7 @@ accountsRouter.get('/:id/balance-summary', (req: Request, res: Response) => {
         .prepare(`
           SELECT voucher_date as payment_date, amount, voucher_number as reference_no, payment_method as payment_mode
           FROM payment_vouchers
-          WHERE party_account_id = ? AND voucher_type IN ('Supplier Payment', 'pay_supplier') AND status = 'completed'
+          WHERE party_account_id = ? AND voucher_type IN ('Supplier Payment', 'pay_supplier', 'cash_payment', 'bank_payment') AND status IN ('completed', 'posted')
           ORDER BY voucher_date DESC, id DESC
           LIMIT 1
         `)
@@ -1192,6 +1360,7 @@ accountsRouter.get('/:id', (req: Request, res: Response) => {
 accountsRouter.post('/', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
+    ensureLocalUdharPartyLinkSchema(db);
     const {
       account_code,
       account_name,
@@ -1258,16 +1427,17 @@ accountsRouter.post('/', (req: Request, res: Response) => {
     const cleanCity = normalizeCityName(city);
 
     const cleanAccountType = resolveCanonicalAccountType(cleanGroup, req.body.account_type, main_group);
+    const resolvedFinancialCategory = resolveFinancialPillar(cleanGroup, openType, cleanCode);
 
     const insertStmt = db.prepare(`
       INSERT INTO accounts (
-        account_code, account_name, main_group, account_group, account_type, parent_account_id,
+        account_code, account_name, main_group, account_group, account_type, financial_category, parent_account_id,
         opening_balance, opening_balance_type,
         total_debit, total_credit, current_balance, current_balance_type,
         contact_person, phone, email, ntn_cnic, ntn, strn, filer_status, tax_registration_details,
         address, city, credit_limit,
         is_system_account, status, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     `);
 
     const result = insertStmt.run(
@@ -1276,6 +1446,7 @@ accountsRouter.post('/', (req: Request, res: Response) => {
       main_group,
       cleanGroup,
       cleanAccountType,
+      resolvedFinancialCategory,
       parentId,
       openBal,
       openType,
@@ -1377,6 +1548,13 @@ accountsRouter.post('/', (req: Request, res: Response) => {
     if (finalCity) registerCityIfNew(db, finalCity);
     if (finalTownName && finalTownName !== finalCity) registerCityIfNew(db, finalTownName);
 
+    const isLocalUdharFlag =
+      CUSTOMER_LOCAL_UDHAR_GROUPS.has(cleanGroup.toLowerCase()) &&
+      Boolean(req.body.is_local_udhar)
+        ? 1
+        : 0;
+    db.prepare('UPDATE accounts SET is_local_udhar = ? WHERE id = ?').run(isLocalUdharFlag, newId);
+
     recalculateAccountBalance(newId);
 
     const created = db
@@ -1387,6 +1565,8 @@ accountsRouter.post('/', (req: Request, res: Response) => {
         WHERE a.id = ?
       `)
       .get(newId) as AccountRow;
+
+    syncPartyAccountToLocalUdhar(db, created);
 
     return res.status(201).json({
       success: true,
@@ -1406,6 +1586,7 @@ accountsRouter.post('/', (req: Request, res: Response) => {
 accountsRouter.put('/:id', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
+    ensureLocalUdharPartyLinkSchema(db);
     const id = parseInt(req.params.id, 10);
 
     const existing = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as AccountRow | undefined;
@@ -1600,6 +1781,12 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
       nextSalesmanName = '';
     }
 
+    const nextFinancialCategory = resolveFinancialPillar(
+      nextAccountGroup,
+      existing.current_balance_type || openType,
+      cleanCode
+    );
+
     db.prepare(`
       UPDATE accounts SET
         account_code = ?,
@@ -1607,6 +1794,7 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
         main_group = ?,
         account_group = ?,
         account_type = ?,
+        financial_category = ?,
         parent_account_id = ?,
         opening_balance = ?,
         opening_balance_type = ?,
@@ -1637,6 +1825,7 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
       nextMainGroup,
       nextAccountGroup,
       nextAccountType,
+      nextFinancialCategory,
       nextParentId,
       openBal,
       openType,
@@ -1682,6 +1871,15 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
       refreshSalesmanPartiesJson(db, Number(nextSalesmanId));
     }
 
+    const nextIsLocalUdhar = CUSTOMER_LOCAL_UDHAR_GROUPS.has(nextAccountGroup.toLowerCase())
+      ? req.body.is_local_udhar !== undefined
+        ? req.body.is_local_udhar
+          ? 1
+          : 0
+        : Number(existing.is_local_udhar ? 1 : 0)
+      : 0;
+    db.prepare('UPDATE accounts SET is_local_udhar = ? WHERE id = ?').run(nextIsLocalUdhar, id);
+
     recalculateAccountBalance(id);
 
     const updated = db
@@ -1692,6 +1890,8 @@ accountsRouter.put('/:id', (req: Request, res: Response) => {
         WHERE a.id = ?
       `)
       .get(id) as AccountRow;
+
+    syncPartyAccountToLocalUdhar(db, updated);
 
     return res.json({
       success: true,

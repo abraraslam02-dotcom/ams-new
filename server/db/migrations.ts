@@ -17,6 +17,7 @@ import { ensureItemCompaniesTableAndSync } from '../routes/items.ts';
 import { getDbResetEpoch } from './resetState.ts';
 import { classifyItemCategory } from '../utils/itemCategory.ts';
 import { convertEnglishItemNameToUrdu } from '../utils/urduTransliteration.ts';
+import { resolveFinancialPillar, resolveMainGroupFromPillar } from '../utils/accountPillar.ts';
 
 export interface MigrationResult {
   success: boolean;
@@ -5214,9 +5215,9 @@ export function runMigrations(): MigrationResult {
     }> = [
       { table: 'company_settings' },
       { table: 'advance_tax_settings' },
-      { table: 'cities', natKeyExpr: "NULLIF(TRIM(OLD.name), '')" },
+      { table: 'cities', natKeyExpr: "NULLIF(TRIM(OLD.city_name), '')" },
       { table: 'accounts', natKeyExpr: "NULLIF(TRIM(OLD.account_code), '')" },
-      { table: 'item_companies', natKeyExpr: "NULLIF(TRIM(OLD.name), '')" },
+      { table: 'item_companies', natKeyExpr: "NULLIF(TRIM(OLD.company_name), '')" },
       { table: 'items', natKeyExpr: "NULLIF(TRIM(OLD.item_code), '')" },
       { table: 'item_variants' },
       { table: 'item_variant_barcodes', natKeyExpr: "NULLIF(TRIM(OLD.barcode), '')" },
@@ -5234,7 +5235,7 @@ export function runMigrations(): MigrationResult {
       { table: 'employee_salary_structures' },
       { table: 'purchases', txCols: ['client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.bill_number), '')" },
       { table: 'purchase_items' },
-      { table: 'purchase_returns', txCols: ['client_tx_id', 'client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.return_number), '')" },
+      { table: 'purchase_returns', txCols: ['client_tx_id', 'client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.debit_note_number), '')" },
       { table: 'purchase_return_items' },
       { table: 'sales', txCols: ['client_request_id'], natKeyExpr: "NULLIF(TRIM(OLD.invoice_number), '')" },
       { table: 'sale_items' },
@@ -5264,7 +5265,7 @@ export function runMigrations(): MigrationResult {
       { table: 'supply_dispatches' },
       { table: 'supply_returns', natKeyExpr: "NULLIF(TRIM(OLD.return_number), '')" },
       { table: 'supply_return_items' },
-      { table: 'supply_recoveries', natKeyExpr: "NULLIF(TRIM(OLD.recovery_number), '')" },
+      { table: 'supply_recoveries', natKeyExpr: "NULLIF(TRIM(OLD.receipt_number), '')" },
       { table: 'supply_master', natKeyExpr: "NULLIF(TRIM(OLD.supply_no), '')" },
       { table: 'supply_invoice_links' },
       { table: 'supply_audit_log' },
@@ -6517,6 +6518,993 @@ export function runMigrations(): MigrationResult {
       );
     }
 
+    // -------------------------------------------------------------------------
+    // MIGRATION 55: Repair historical accounts.financial_category mismatches
+    // (e.g. Suppliers, Salary Payables, Tax Payables, Sales/Discount/Expense
+    // accounts defaulted to 'Assets' instead of Liabilities/Income/Expenses)
+    // -------------------------------------------------------------------------
+    const migrationName55 = '055_repair_account_financial_categories';
+    const applied55 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName55);
+
+    if (!applied55) {
+      const allAccounts = db
+        .prepare('SELECT id, account_code, account_group, current_balance_type, financial_category FROM accounts')
+        .all() as Array<{
+          id: number;
+          account_code: string;
+          account_group: string;
+          current_balance_type: string;
+          financial_category: string;
+        }>;
+      const updateCatStmt = db.prepare('UPDATE accounts SET financial_category = ? WHERE id = ?');
+      for (const acc of allAccounts) {
+        const expected = resolveFinancialPillar(
+          String(acc.account_group || ''),
+          String(acc.current_balance_type || 'Debit'),
+          String(acc.account_code || '')
+        );
+        if (acc.financial_category !== expected) {
+          updateCatStmt.run(expected, acc.id);
+        }
+      }
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName55,
+        55
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // MIGRATION 56: Repair any Local Udhar Cash receipts accidentally routed to
+    // non-Cash accounts (e.g. Walk-in Cash Customer) and point them to Cash in Hand
+    // -------------------------------------------------------------------------
+    const migrationName56 = '056_repair_local_udhar_cash_routing';
+    const applied56 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName56);
+
+    if (!applied56) {
+      const cashAcc = db
+        .prepare(
+          `SELECT id, account_code, account_name
+           FROM accounts
+           WHERE LOWER(status) = 'active'
+             AND (account_group = 'Cash in Hand' OR account_code IN ('FIN-1010', '1010'))
+           ORDER BY CASE WHEN account_code IN ('FIN-1010', '1010') THEN 0 ELSE 1 END, id ASC
+           LIMIT 1`
+        )
+        .get() as { id: number; account_code: string; account_name: string } | undefined;
+
+      const hasUdharTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_udhar_transactions'")
+        .get();
+      const hasCbvTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cash_book_vouchers'")
+        .get();
+
+      if (cashAcc && hasUdharTable && hasCbvTable) {
+        const misroutedTxs = db
+          .prepare(
+            `SELECT lut.id as tx_id, lut.cash_bank_account_id as old_acc_id, lut.cash_book_voucher_id as voucher_id,
+                    cbv.journal_entry_id as je_id
+             FROM local_udhar_transactions lut
+             LEFT JOIN accounts a ON a.id = lut.cash_bank_account_id
+             LEFT JOIN cash_book_vouchers cbv ON cbv.id = lut.cash_book_voucher_id
+             WHERE lut.entry_type = 'RECEIVE'
+               AND LOWER(COALESCE(lut.payment_mode, 'cash')) = 'cash'
+               AND (
+                 lut.cash_bank_account_id IS NULL
+                 OR (COALESCE(a.account_group, '') != 'Cash in Hand' AND COALESCE(a.account_code, '') NOT IN ('FIN-1010', '1010'))
+               )`
+          )
+          .all() as Array<{ tx_id: number; old_acc_id: number | null; voucher_id: number | null; je_id: number | null }>;
+
+        if (misroutedTxs.length > 0) {
+          const touchedAccIds = new Set<number>([Number(cashAcc.id)]);
+          const updTxStmt = db.prepare(
+            `UPDATE local_udhar_transactions SET cash_bank_account_id = ?, cash_bank_account_name = ? WHERE id = ?`
+          );
+          const updCbvStmt = db.prepare(
+            `UPDATE cash_book_vouchers SET cash_bank_account_id = ?, cash_bank_account_code = ?, cash_bank_account_name = ? WHERE id = ?`
+          );
+          const updJelStmt = db.prepare(
+            `UPDATE journal_entry_lines SET account_id = ? WHERE journal_entry_id = ? AND account_id = ? AND debit_amount > 0`
+          );
+
+          for (const row of misroutedTxs) {
+            const oldAccId = Number(row.old_acc_id || 0);
+            if (oldAccId > 0) touchedAccIds.add(oldAccId);
+            updTxStmt.run(cashAcc.id, cashAcc.account_name, row.tx_id);
+            if (row.voucher_id && Number(row.voucher_id) > 0) {
+              updCbvStmt.run(cashAcc.id, cashAcc.account_code, cashAcc.account_name, row.voucher_id);
+            }
+            if (row.je_id && Number(row.je_id) > 0 && oldAccId > 0 && oldAccId !== Number(cashAcc.id)) {
+              updJelStmt.run(cashAcc.id, row.je_id, oldAccId);
+            }
+          }
+
+          for (const accId of touchedAccIds) {
+            const acc = db
+              .prepare('SELECT id, opening_balance, opening_balance_type, account_group FROM accounts WHERE id = ?')
+              .get(accId) as
+              | { id: number; opening_balance: number; opening_balance_type: string; account_group: string }
+              | undefined;
+            if (!acc) continue;
+            const sums = db
+              .prepare(
+                `SELECT COALESCE(SUM(jl.debit_amount), 0) AS dr, COALESCE(SUM(jl.credit_amount), 0) AS cr
+                 FROM journal_entry_lines jl
+                 INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
+                 WHERE jl.account_id = ? AND LOWER(COALESCE(je.status, 'posted')) = 'posted'`
+              )
+              .get(accId) as { dr: number; cr: number };
+            const openAmt = Number(acc.opening_balance || 0);
+            const openSign = String(acc.opening_balance_type || 'Debit').toLowerCase().startsWith('cr') ? -openAmt : openAmt;
+            const net = Math.round((openSign + Number(sums.dr || 0) - Number(sums.cr || 0)) * 100) / 100;
+            const bal = Math.abs(net);
+            const balType =
+              net > 0 ? 'Debit' : net < 0 ? 'Credit' : String(acc.opening_balance_type || 'Debit');
+            db.prepare(
+              `UPDATE accounts SET total_debit = ?, total_credit = ?, current_balance = ?, current_balance_type = ? WHERE id = ?`
+            ).run(
+              Math.round(Number(sums.dr || 0) * 100) / 100,
+              Math.round(Number(sums.cr || 0) * 100) / 100,
+              bal,
+              balType,
+              accId
+            );
+          }
+        }
+      }
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName56,
+        56
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // MIGRATION 57: Comprehensive Chart of Accounts Pillar & Main Group Alignment
+    // (ensures all Loan accounts, Investment accounts, Supplier accounts, Expenses,
+    // and Capital accounts have exact standard financial_category and main_group)
+    // -------------------------------------------------------------------------
+    const migrationName57 = '057_comprehensive_accounts_pillar_repair';
+    const applied57 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName57);
+
+    if (!applied57) {
+      const allAccounts = db
+        .prepare('SELECT id, account_code, account_name, account_group, current_balance_type, financial_category, main_group FROM accounts')
+        .all() as Array<{
+          id: number;
+          account_code: string;
+          account_name: string;
+          account_group: string;
+          current_balance_type: string;
+          financial_category: string;
+          main_group: string;
+        }>;
+
+      const updStmt = db.prepare('UPDATE accounts SET financial_category = ?, main_group = ? WHERE id = ?');
+      for (const acc of allAccounts) {
+        const expectedPillar = resolveFinancialPillar(
+          String(acc.account_group || ''),
+          String(acc.current_balance_type || 'Debit'),
+          String(acc.account_code || '')
+        );
+        const expectedMainGroup = resolveMainGroupFromPillar(expectedPillar, String(acc.account_group || ''));
+        if (acc.financial_category !== expectedPillar || acc.main_group !== expectedMainGroup) {
+          updStmt.run(expectedPillar, expectedMainGroup, acc.id);
+        }
+      }
+
+      // Ensure system accounts for Loans & Running Finance & Investors are properly configured
+      const loanSystemAccounts = [
+        { code: 'FIN-2020', name: 'Business Loans & Financing', group: 'Loans', type: 'Loans', cat: 'Liabilities', desc: 'Long-term and short-term loan accounts' },
+        { code: '2160', name: 'Bank Running Finance Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Bank Running Finance' },
+        { code: '2170', name: 'RF Markup Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Running Finance Markup' },
+        { code: '2180', name: 'Individual Investor Investment Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Investor Capital' },
+        { code: '2190', name: 'Investor Profit Payable', group: 'Liabilities', type: 'Liability', cat: 'Liabilities', desc: 'System control account for Investor Profit' },
+        { code: '5250', name: 'Bank RF Markup Expense', group: 'Expenses', type: 'Expense', cat: 'Expenses', desc: 'Expense account for Running Finance Markup' },
+        { code: '5260', name: 'Investor Profit Expense', group: 'Expenses', type: 'Expense', cat: 'Expenses', desc: 'Expense account for Investor Monthly Profit' },
+        { code: '5270', name: 'Bank Processing & Other Charges', group: 'Expenses', type: 'Expense', cat: 'Expenses', desc: 'Expense account for Bank Charges & Fees' },
+        { code: 'AST-1070', name: 'Employee Loans Receivable', group: 'Assets', type: 'Asset', cat: 'Assets', desc: 'Control account for employee loan balances' },
+        { code: 'AST-1060', name: 'Employee Salary Advances', group: 'Assets', type: 'Asset', cat: 'Assets', desc: 'Control account for employee salary advances' },
+      ];
+
+      for (const lAcc of loanSystemAccounts) {
+        const targetMainGroup = lAcc.cat === 'Expenses' ? 'INCOME & EXPENSE ACCOUNTS' : 'FINANCIAL ACCOUNTS';
+        const existing = db
+          .prepare('SELECT id, main_group, financial_category FROM accounts WHERE account_code = ? OR account_name = ? LIMIT 1')
+          .get(lAcc.code, lAcc.name) as { id: number; main_group: string; financial_category: string } | undefined;
+
+        if (!existing) {
+          const normalType = lAcc.cat === 'Expenses' || lAcc.cat === 'Assets' ? 'Debit' : 'Credit';
+          db.prepare(`
+            INSERT OR IGNORE INTO accounts (
+              account_code, account_name, main_group, account_group, account_type, financial_category,
+              opening_balance, opening_balance_type, current_balance, current_balance_type,
+              filer_status, is_system_account, status, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, 0.0, ?, 0.0, ?, 'Filer', 1, 'Active', ?)
+          `).run(lAcc.code, lAcc.name, targetMainGroup, lAcc.group, lAcc.type, lAcc.cat, normalType, normalType, lAcc.desc);
+        } else if (existing.financial_category !== lAcc.cat || existing.main_group !== targetMainGroup) {
+          db.prepare('UPDATE accounts SET financial_category = ?, main_group = ? WHERE id = ?').run(
+            lAcc.cat,
+            targetMainGroup,
+            existing.id
+          );
+        }
+      }
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName57,
+        57
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 58: Make Sales Return Optional / Standalone (Customer & Other-Store Returns)
+    // Rebuild sale_returns & sale_return_items so original_sale_id, original_sale_item_id,
+    // and item_id are nullable while preserving all existing data, indexes & triggers.
+    // -------------------------------------------------------------------------
+    const migrationName58 = '058_optional_standalone_sale_returns';
+    const applied58 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName58);
+
+    if (!applied58) {
+      const srCols = db
+        .prepare('PRAGMA table_info(sale_returns)')
+        .all() as Array<{ name: string; notnull: number }>;
+      const sriCols = db
+        .prepare('PRAGMA table_info(sale_return_items)')
+        .all() as Array<{ name: string; notnull: number }>;
+
+      const needsRebuildSr = srCols.some(
+        (c) => (c.name === 'original_sale_id' || c.name === 'original_invoice_number') && c.notnull === 1
+      );
+      const needsRebuildSri = sriCols.some(
+        (c) => (c.name === 'original_sale_item_id' || c.name === 'item_id') && c.notnull === 1
+      );
+
+      if (needsRebuildSr || needsRebuildSri) {
+        db.pragma('foreign_keys = OFF');
+        try {
+          const rebuildTx = db.transaction(() => {
+            if (needsRebuildSr) {
+              const existingSrColNames = srCols.map((c) => c.name);
+              db.exec('DROP TRIGGER IF EXISTS trg_sale_returns_assign_record_uuid;');
+              db.exec('DROP TRIGGER IF EXISTS trg_sync_tombstone_sale_returns_del;');
+              db.exec('DROP INDEX IF EXISTS idx_sale_returns_number;');
+              db.exec('DROP INDEX IF EXISTS idx_sale_returns_orig_sale;');
+              db.exec('DROP INDEX IF EXISTS idx_sale_returns_cust_date;');
+              db.exec('DROP INDEX IF EXISTS uq_sale_returns_record_uuid;');
+
+              db.exec(`
+                CREATE TABLE sale_returns_new (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  return_number TEXT NOT NULL UNIQUE,
+                  return_date TEXT NOT NULL,
+                  original_sale_id INTEGER,
+                  original_invoice_number TEXT NOT NULL DEFAULT '',
+                  return_source TEXT NOT NULL DEFAULT 'invoice' CHECK(return_source IN ('invoice', 'direct', 'other_store')),
+                  customer_account_id INTEGER,
+                  customer_name TEXT NOT NULL DEFAULT 'Walk-in Cash Customer',
+                  refund_mode TEXT NOT NULL DEFAULT 'Cash Refund' CHECK(refund_mode IN ('Account Adjustment', 'Cash Refund', 'Bank Refund')),
+                  refund_account_id INTEGER,
+                  gross_return_amount REAL NOT NULL DEFAULT 0.0,
+                  return_discount_amount REAL NOT NULL DEFAULT 0.0,
+                  taxable_return_amount REAL NOT NULL DEFAULT 0.0,
+                  gst_adjustment_amount REAL NOT NULL DEFAULT 0.0,
+                  advance_tax_adjustment_amount REAL NOT NULL DEFAULT 0.0,
+                  total_refund_amount REAL NOT NULL DEFAULT 0.0,
+                  return_reason TEXT,
+                  remarks TEXT DEFAULT '',
+                  journal_entry_id INTEGER,
+                  processed_by_user_id INTEGER,
+                  status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('draft', 'completed', 'cancelled')),
+                  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                  created_by TEXT DEFAULT 'Super Admin',
+                  client_tx_id TEXT,
+                  record_uuid TEXT,
+                  FOREIGN KEY (original_sale_id) REFERENCES sales (id) ON DELETE SET NULL,
+                  FOREIGN KEY (customer_account_id) REFERENCES accounts (id) ON DELETE SET NULL,
+                  FOREIGN KEY (refund_account_id) REFERENCES accounts (id) ON DELETE SET NULL,
+                  FOREIGN KEY (journal_entry_id) REFERENCES journal_entries (id) ON DELETE SET NULL
+                );
+              `);
+
+              const targetSrCols = [
+                'id',
+                'return_number',
+                'return_date',
+                'original_sale_id',
+                'original_invoice_number',
+                'return_source',
+                'customer_account_id',
+                'customer_name',
+                'refund_mode',
+                'refund_account_id',
+                'gross_return_amount',
+                'return_discount_amount',
+                'taxable_return_amount',
+                'gst_adjustment_amount',
+                'advance_tax_adjustment_amount',
+                'total_refund_amount',
+                'return_reason',
+                'remarks',
+                'journal_entry_id',
+                'processed_by_user_id',
+                'status',
+                'created_at',
+                'updated_at',
+                'created_by',
+                'client_tx_id',
+                'record_uuid',
+              ];
+              const copySrCols = targetSrCols.filter((col) => existingSrColNames.includes(col));
+              const colListSr = copySrCols.map((c) => `"${c}"`).join(', ');
+              db.exec(`INSERT INTO sale_returns_new (${colListSr}) SELECT ${colListSr} FROM sale_returns;`);
+              db.exec('DROP TABLE sale_returns;');
+              db.exec('ALTER TABLE sale_returns_new RENAME TO sale_returns;');
+
+              db.exec('CREATE INDEX IF NOT EXISTS idx_sale_returns_number ON sale_returns(return_number);');
+              db.exec('CREATE INDEX IF NOT EXISTS idx_sale_returns_orig_sale ON sale_returns(original_sale_id);');
+              db.exec('CREATE INDEX IF NOT EXISTS idx_sale_returns_cust_date ON sale_returns(customer_account_id, return_date DESC);');
+              db.exec(`
+                CREATE UNIQUE INDEX IF NOT EXISTS "uq_sale_returns_record_uuid"
+                ON "sale_returns"("record_uuid")
+                WHERE "record_uuid" IS NOT NULL AND TRIM("record_uuid") != '';
+              `);
+            }
+
+            if (needsRebuildSri) {
+              const existingSriColNames = sriCols.map((c) => c.name);
+              db.exec('DROP TRIGGER IF EXISTS trg_sale_return_items_assign_record_uuid;');
+              db.exec('DROP TRIGGER IF EXISTS trg_sync_tombstone_sale_return_items_del;');
+              db.exec('DROP INDEX IF EXISTS idx_sale_return_items_ret_id;');
+              db.exec('DROP INDEX IF EXISTS idx_sale_return_items_item_id;');
+              db.exec('DROP INDEX IF EXISTS uq_sale_return_items_record_uuid;');
+
+              db.exec(`
+                CREATE TABLE sale_return_items_new (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  sale_return_id INTEGER NOT NULL,
+                  original_sale_item_id INTEGER,
+                  item_id INTEGER,
+                  inventory_id INTEGER,
+                  variant_id INTEGER DEFAULT NULL,
+                  variant_code TEXT DEFAULT NULL,
+                  variant_name TEXT DEFAULT NULL,
+                  item_code TEXT NOT NULL DEFAULT '',
+                  company_name TEXT NOT NULL DEFAULT '',
+                  item_name TEXT NOT NULL,
+                  packing TEXT NOT NULL DEFAULT '1x1',
+                  units_per_pack INTEGER NOT NULL DEFAULT 1,
+                  batch_number TEXT NOT NULL DEFAULT 'RET-BATCH',
+                  expiry_date TEXT NOT NULL DEFAULT '',
+                  sold_pack_qty REAL NOT NULL DEFAULT 0.0,
+                  sold_bonus_qty REAL NOT NULL DEFAULT 0.0,
+                  sold_loose_qty REAL NOT NULL DEFAULT 0.0,
+                  sold_total_units REAL NOT NULL DEFAULT 0.0,
+                  return_pack_qty REAL NOT NULL DEFAULT 0.0,
+                  return_bonus_qty REAL NOT NULL DEFAULT 0.0,
+                  return_loose_qty REAL NOT NULL DEFAULT 0.0,
+                  returned_units REAL NOT NULL DEFAULT 0.0,
+                  return_rate REAL NOT NULL DEFAULT 0.0,
+                  loose_return_rate REAL NOT NULL DEFAULT 0.0,
+                  cost_price_per_unit REAL NOT NULL DEFAULT 0.0,
+                  discount_1_percent REAL NOT NULL DEFAULT 0.0,
+                  discount_2_percent REAL NOT NULL DEFAULT 0.0,
+                  net_rate REAL NOT NULL DEFAULT 0.0,
+                  discount_percent REAL NOT NULL DEFAULT 0.0,
+                  discount_amount REAL NOT NULL DEFAULT 0.0,
+                  tax_type TEXT NOT NULL DEFAULT 'percentage',
+                  tax_value REAL NOT NULL DEFAULT 0.0,
+                  tax_percent REAL NOT NULL DEFAULT 0.0,
+                  tax_amount REAL NOT NULL DEFAULT 0.0,
+                  line_total REAL NOT NULL DEFAULT 0.0,
+                  return_reason TEXT,
+                  restock_status TEXT NOT NULL DEFAULT 'restocked' CHECK(restock_status IN ('restocked', 'quarantine_damaged', 'expired_disposed')),
+                  record_uuid TEXT,
+                  FOREIGN KEY (sale_return_id) REFERENCES sale_returns (id) ON DELETE CASCADE,
+                  FOREIGN KEY (original_sale_item_id) REFERENCES sale_items (id) ON DELETE SET NULL,
+                  FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE SET NULL
+                );
+              `);
+
+              const targetSriCols = [
+                'id',
+                'sale_return_id',
+                'original_sale_item_id',
+                'item_id',
+                'inventory_id',
+                'variant_id',
+                'variant_code',
+                'variant_name',
+                'item_code',
+                'company_name',
+                'item_name',
+                'packing',
+                'units_per_pack',
+                'batch_number',
+                'expiry_date',
+                'sold_pack_qty',
+                'sold_bonus_qty',
+                'sold_loose_qty',
+                'sold_total_units',
+                'return_pack_qty',
+                'return_bonus_qty',
+                'return_loose_qty',
+                'returned_units',
+                'return_rate',
+                'loose_return_rate',
+                'cost_price_per_unit',
+                'discount_1_percent',
+                'discount_2_percent',
+                'net_rate',
+                'discount_percent',
+                'discount_amount',
+                'tax_type',
+                'tax_value',
+                'tax_percent',
+                'tax_amount',
+                'line_total',
+                'return_reason',
+                'restock_status',
+                'record_uuid',
+              ];
+              const copySriCols = targetSriCols.filter((col) => existingSriColNames.includes(col));
+              const colListSri = copySriCols.map((c) => `"${c}"`).join(', ');
+              db.exec(`INSERT INTO sale_return_items_new (${colListSri}) SELECT ${colListSri} FROM sale_return_items;`);
+              db.exec('DROP TABLE sale_return_items;');
+              db.exec('ALTER TABLE sale_return_items_new RENAME TO sale_return_items;');
+
+              db.exec('CREATE INDEX IF NOT EXISTS idx_sale_return_items_ret_id ON sale_return_items(sale_return_id);');
+              db.exec('CREATE INDEX IF NOT EXISTS idx_sale_return_items_item_id ON sale_return_items(item_id);');
+              db.exec(`
+                CREATE UNIQUE INDEX IF NOT EXISTS "uq_sale_return_items_record_uuid"
+                ON "sale_return_items"("record_uuid")
+                WHERE "record_uuid" IS NOT NULL AND TRIM("record_uuid") != '';
+              `);
+            }
+          });
+          rebuildTx();
+        } finally {
+          db.pragma('foreign_keys = ON');
+        }
+      }
+
+      // Ensure auxiliary columns exist even if table didn't need rebuild
+      const addColIfMissing58 = (table: string, colName: string, colDef: string) => {
+        const cols = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === colName)) {
+          db.exec(`ALTER TABLE "${table}" ADD COLUMN "${colName}" ${colDef};`);
+        }
+      };
+      addColIfMissing58('sale_returns', 'return_source', "TEXT NOT NULL DEFAULT 'invoice'");
+      addColIfMissing58('sale_returns', 'remarks', "TEXT DEFAULT ''");
+      addColIfMissing58('sale_return_items', 'cost_price_per_unit', 'REAL NOT NULL DEFAULT 0.0');
+      addColIfMissing58('sale_return_items', 'tax_type', "TEXT NOT NULL DEFAULT 'percentage'");
+      addColIfMissing58('sale_return_items', 'tax_value', 'REAL NOT NULL DEFAULT 0.0');
+
+      // Re-ensure UUID triggers on sale_returns and sale_return_items
+      db.exec(`
+        CREATE TRIGGER IF NOT EXISTS "trg_sale_returns_assign_record_uuid"
+        AFTER INSERT ON "sale_returns"
+        WHEN NEW.record_uuid IS NULL OR TRIM(NEW.record_uuid) = ''
+        BEGIN
+          UPDATE "sale_returns"
+          SET record_uuid = COALESCE(NULLIF(TRIM(NEW."client_tx_id"), ''), (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random()) % 4 + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))))
+          WHERE rowid = NEW.rowid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS "trg_sync_tombstone_sale_returns_del"
+        AFTER DELETE ON "sale_returns"
+        BEGIN
+          INSERT INTO sync_tombstones (table_name, record_id, client_tx_id, record_uuid, natural_key, deleted_at)
+          VALUES ('sale_returns', CAST(OLD.id AS TEXT), COALESCE(NULLIF(TRIM(OLD."client_tx_id"), ''), OLD.record_uuid), OLD.record_uuid, NULLIF(TRIM(OLD.return_number), ''), CURRENT_TIMESTAMP);
+        END;
+        CREATE TRIGGER IF NOT EXISTS "trg_sale_return_items_assign_record_uuid"
+        AFTER INSERT ON "sale_return_items"
+        WHEN NEW.record_uuid IS NULL OR TRIM(NEW.record_uuid) = ''
+        BEGIN
+          UPDATE "sale_return_items"
+          SET record_uuid = (lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' || substr('89ab', abs(random()) % 4 + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))))
+          WHERE rowid = NEW.rowid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS "trg_sync_tombstone_sale_return_items_del"
+        AFTER DELETE ON "sale_return_items"
+        BEGIN
+          INSERT INTO sync_tombstones (table_name, record_id, client_tx_id, record_uuid, natural_key, deleted_at)
+          VALUES ('sale_return_items', CAST(OLD.id AS TEXT), OLD.record_uuid, OLD.record_uuid, NULL, CURRENT_TIMESTAMP);
+        END;
+      `);
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName58,
+        58
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 59: Hand Carry Management System
+    // -------------------------------------------------------------------------
+    const migrationName59 = '059_hand_carry_management_system';
+    const applied59 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName59);
+
+    if (!applied59) {
+      const salesColsInfo = db.prepare('PRAGMA table_info(sales)').all() as Array<{ name: string }>;
+      const salesColNames = new Set(salesColsInfo.map((c) => c.name));
+
+      if (!salesColNames.has('is_hand_carry')) {
+        db.exec("ALTER TABLE sales ADD COLUMN is_hand_carry INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (!salesColNames.has('hand_carry_person_type')) {
+        db.exec("ALTER TABLE sales ADD COLUMN hand_carry_person_type TEXT DEFAULT NULL;");
+      }
+      if (!salesColNames.has('hand_carry_person_id')) {
+        db.exec("ALTER TABLE sales ADD COLUMN hand_carry_person_id INTEGER DEFAULT NULL;");
+      }
+      if (!salesColNames.has('hand_carry_person_name')) {
+        db.exec("ALTER TABLE sales ADD COLUMN hand_carry_person_name TEXT DEFAULT '';");
+      }
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS hand_carry_settlements (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          hand_carry_sale_id INTEGER NOT NULL,
+          settlement_date TEXT NOT NULL,
+          settlement_type TEXT NOT NULL CHECK(settlement_type IN ('Cash', 'Bank', 'Return')),
+          amount_settled REAL NOT NULL DEFAULT 0.0,
+          sale_return_id INTEGER DEFAULT NULL,
+          remarks TEXT DEFAULT '',
+          created_by TEXT DEFAULT 'Super Admin',
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          record_uuid TEXT,
+          FOREIGN KEY (hand_carry_sale_id) REFERENCES sales(id) ON DELETE RESTRICT,
+          FOREIGN KEY (sale_return_id) REFERENCES sale_returns(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hand_carry_settlements_sale ON hand_carry_settlements(hand_carry_sale_id);
+        CREATE INDEX IF NOT EXISTS idx_sales_hand_carry ON sales(is_hand_carry, hand_carry_person_type, hand_carry_person_id);
+      `);
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName59,
+        59
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 60: Enable Hand Carry Setting in company_settings
+    // -------------------------------------------------------------------------
+    const migrationName60 = '060_enable_hand_carry_setting';
+    const applied60 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName60);
+
+    if (!applied60) {
+      const csCols = db.prepare('PRAGMA table_info(company_settings)').all() as Array<{ name: string }>;
+      if (!csCols.some((c) => c.name === 'enable_hand_carry')) {
+        db.exec("ALTER TABLE company_settings ADD COLUMN enable_hand_carry INTEGER NOT NULL DEFAULT 0;");
+      }
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName60,
+        60
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 61: Item Availability for Stores / Parties
+    // -------------------------------------------------------------------------
+    const migrationName61 = '061_item_party_availability';
+    const applied61 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName61);
+
+    if (!applied61) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS item_party_availability (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          item_id INTEGER NOT NULL,
+          party_account_id INTEGER NOT NULL,
+          availability_status TEXT NOT NULL DEFAULT 'available' CHECK(availability_status IN ('available', 'unavailable')),
+          notes TEXT DEFAULT '',
+          updated_by TEXT DEFAULT '',
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          record_uuid TEXT,
+          UNIQUE(item_id, party_account_id),
+          FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE,
+          FOREIGN KEY (party_account_id) REFERENCES accounts (id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS item_availability_settings (
+          item_id INTEGER PRIMARY KEY,
+          mode TEXT NOT NULL DEFAULT 'all' CHECK(mode IN ('all', 'restricted')),
+          updated_by TEXT DEFAULT '',
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_item_party_avail_item ON item_party_availability(item_id);
+        CREATE INDEX IF NOT EXISTS idx_item_party_avail_party ON item_party_availability(party_account_id);
+      `);
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName61,
+        61
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 62: Availability Invoices (Promotional Placement / Non-Ledger Bills)
+    // -------------------------------------------------------------------------
+    const migrationName62 = '062_availability_invoices_module';
+    const applied62 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName62);
+
+    if (!applied62) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS availability_invoices (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          availability_number TEXT NOT NULL UNIQUE,
+          invoice_date TEXT NOT NULL,
+          due_date TEXT,
+          customer_account_id INTEGER,
+          customer_name TEXT NOT NULL,
+          customer_city TEXT DEFAULT '',
+          customer_phone TEXT DEFAULT '',
+          buyer_name TEXT DEFAULT '',
+          salesman_id INTEGER,
+          salesman_name TEXT DEFAULT 'Counter Pharmacist',
+          company_name TEXT DEFAULT '',
+          invoice_type TEXT NOT NULL DEFAULT 'Wholesale' CHECK(invoice_type IN ('Retail', 'Wholesale')),
+          gross_total REAL NOT NULL DEFAULT 0.0,
+          discount_amount REAL NOT NULL DEFAULT 0.0,
+          tax_amount REAL NOT NULL DEFAULT 0.0,
+          net_total REAL NOT NULL DEFAULT 0.0,
+          returned_amount REAL NOT NULL DEFAULT 0.0,
+          converted_amount REAL NOT NULL DEFAULT 0.0,
+          amount_received REAL NOT NULL DEFAULT 0.0,
+          remaining_amount REAL NOT NULL DEFAULT 0.0,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'partially_settled', 'converted', 'returned', 'settled', 'cancelled')),
+          remarks TEXT DEFAULT '',
+          created_by TEXT DEFAULT '',
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          record_uuid TEXT,
+          FOREIGN KEY (customer_account_id) REFERENCES accounts (id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS availability_invoice_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          availability_id INTEGER NOT NULL,
+          item_id INTEGER NOT NULL,
+          inventory_id INTEGER,
+          item_code TEXT NOT NULL,
+          company_name TEXT DEFAULT '',
+          item_name TEXT NOT NULL,
+          packing TEXT DEFAULT '1x1',
+          units_per_pack INTEGER NOT NULL DEFAULT 1,
+          batch_number TEXT DEFAULT 'DEFAULT-BATCH',
+          expiry_date TEXT DEFAULT '',
+          quantity REAL NOT NULL DEFAULT 0.0,
+          bonus_quantity REAL NOT NULL DEFAULT 0.0,
+          loose_quantity REAL NOT NULL DEFAULT 0.0,
+          total_units REAL NOT NULL DEFAULT 0.0,
+          unit_price REAL NOT NULL DEFAULT 0.0,
+          discount_percent REAL NOT NULL DEFAULT 0.0,
+          discount_amount REAL NOT NULL DEFAULT 0.0,
+          net_rate REAL NOT NULL DEFAULT 0.0,
+          loose_rate REAL NOT NULL DEFAULT 0.0,
+          tax_percent REAL NOT NULL DEFAULT 0.0,
+          tax_amount REAL NOT NULL DEFAULT 0.0,
+          line_total REAL NOT NULL DEFAULT 0.0,
+          cost_price_per_unit REAL NOT NULL DEFAULT 0.0,
+          returned_pack_qty REAL NOT NULL DEFAULT 0.0,
+          returned_loose_qty REAL NOT NULL DEFAULT 0.0,
+          returned_total_units REAL NOT NULL DEFAULT 0.0,
+          converted_pack_qty REAL NOT NULL DEFAULT 0.0,
+          converted_loose_qty REAL NOT NULL DEFAULT 0.0,
+          converted_total_units REAL NOT NULL DEFAULT 0.0,
+          fifo_batches_json TEXT DEFAULT '[]',
+          remarks TEXT DEFAULT '',
+          FOREIGN KEY (availability_id) REFERENCES availability_invoices (id) ON DELETE CASCADE,
+          FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE RESTRICT
+        );
+
+        CREATE TABLE IF NOT EXISTS availability_invoice_settlements (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          availability_id INTEGER NOT NULL,
+          settlement_date TEXT NOT NULL,
+          settlement_type TEXT NOT NULL CHECK(settlement_type IN ('return', 'convert_to_sale')),
+          amount REAL NOT NULL DEFAULT 0.0,
+          received_amount REAL NOT NULL DEFAULT 0.0,
+          payment_mode TEXT DEFAULT '',
+          payment_account_id INTEGER,
+          converted_sale_id INTEGER,
+          converted_invoice_number TEXT DEFAULT '',
+          items_json TEXT DEFAULT '[]',
+          remarks TEXT DEFAULT '',
+          created_by TEXT DEFAULT '',
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (availability_id) REFERENCES availability_invoices (id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_avail_inv_date ON availability_invoices(invoice_date);
+        CREATE INDEX IF NOT EXISTS idx_avail_inv_customer ON availability_invoices(customer_account_id);
+        CREATE INDEX IF NOT EXISTS idx_avail_inv_salesman ON availability_invoices(salesman_id);
+        CREATE INDEX IF NOT EXISTS idx_avail_inv_status ON availability_invoices(status);
+        CREATE INDEX IF NOT EXISTS idx_avail_items_parent ON availability_invoice_items(availability_id);
+        CREATE INDEX IF NOT EXISTS idx_avail_settle_parent ON availability_invoice_settlements(availability_id);
+      `);
+
+      const salesCols = db.prepare('PRAGMA table_info(sales)').all() as Array<{ name: string }>;
+      if (!salesCols.some((c) => c.name === 'source_availability_id')) {
+        db.exec('ALTER TABLE sales ADD COLUMN source_availability_id INTEGER;');
+      }
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName62,
+        62
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 63: MR Managers & Multi-Level Hierarchy (NSM > SM > RSM > ASM > AM > MR)
+    // -------------------------------------------------------------------------
+    const migrationName63 = '063_mr_managers_hierarchy';
+    const applied63 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName63);
+
+    if (!applied63) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS mr_managers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          manager_code TEXT UNIQUE NOT NULL,
+          manager_name TEXT NOT NULL,
+          designation TEXT NOT NULL DEFAULT 'Area Manager',
+          hierarchy_level INTEGER NOT NULL DEFAULT 3,
+          mobile_number TEXT NOT NULL,
+          whatsapp_number TEXT,
+          email TEXT,
+          principal_id INTEGER,
+          territory TEXT,
+          parent_manager_id INTEGER,
+          joining_date TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Active',
+          remarks TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          created_by TEXT,
+          updated_by TEXT,
+          record_uuid TEXT,
+          FOREIGN KEY (parent_manager_id) REFERENCES mr_managers(id) ON DELETE SET NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_mr_managers_code ON mr_managers(manager_code);
+        CREATE INDEX IF NOT EXISTS idx_mr_managers_status ON mr_managers(status);
+        CREATE INDEX IF NOT EXISTS idx_mr_managers_parent ON mr_managers(parent_manager_id);
+        CREATE INDEX IF NOT EXISTS idx_mr_managers_designation ON mr_managers(designation);
+        CREATE INDEX IF NOT EXISTS idx_mr_managers_principal ON mr_managers(principal_id);
+      `);
+
+      const mrRepCols = db.prepare('PRAGMA table_info(mr_representatives)').all() as Array<{ name: string }>;
+      if (!mrRepCols.some((c) => c.name === 'manager_id')) {
+        db.exec('ALTER TABLE mr_representatives ADD COLUMN manager_id INTEGER;');
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_mr_reps_manager ON mr_representatives(manager_id);');
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName63,
+        63
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 64: Pakistan FBR 2026-27 Item Sales Tax Modes & Further Tax
+    // -------------------------------------------------------------------------
+    const migrationName64 = '064_pakistan_fbr_item_tax_modes';
+    const applied64 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName64);
+
+    if (!applied64) {
+      const addColumnIfMissing = (tableName: string, columnDef: string, columnName: string) => {
+        const exists = db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+          .get(tableName);
+        if (!exists) return;
+        const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === columnName)) {
+          db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnDef};`);
+        }
+      };
+
+      // Master items & variants
+      addColumnIfMissing('items', "tax_mode TEXT NOT NULL DEFAULT 'qty'", 'tax_mode');
+      addColumnIfMissing('items', 'further_tax_percent REAL NOT NULL DEFAULT 0.0', 'further_tax_percent');
+      addColumnIfMissing('item_variants', "tax_mode TEXT NOT NULL DEFAULT 'qty'", 'tax_mode');
+      addColumnIfMissing('item_variants', 'further_tax_percent REAL NOT NULL DEFAULT 0.0', 'further_tax_percent');
+
+      // Sales & returns line items
+      addColumnIfMissing('sale_items', "tax_mode TEXT NOT NULL DEFAULT 'qty'", 'tax_mode');
+      addColumnIfMissing('sale_items', 'tax_base_amount REAL NOT NULL DEFAULT 0.0', 'tax_base_amount');
+      addColumnIfMissing('sale_items', 'further_tax_percent REAL NOT NULL DEFAULT 0.0', 'further_tax_percent');
+      addColumnIfMissing('sale_items', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+
+      addColumnIfMissing('sale_return_items', "tax_mode TEXT NOT NULL DEFAULT 'qty'", 'tax_mode');
+      addColumnIfMissing('sale_return_items', 'tax_base_amount REAL NOT NULL DEFAULT 0.0', 'tax_base_amount');
+      addColumnIfMissing('sale_return_items', 'further_tax_percent REAL NOT NULL DEFAULT 0.0', 'further_tax_percent');
+      addColumnIfMissing('sale_return_items', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+
+      // Purchases & returns line items
+      addColumnIfMissing('purchase_items', "tax_mode TEXT NOT NULL DEFAULT 'qty'", 'tax_mode');
+      addColumnIfMissing('purchase_items', 'tax_base_amount REAL NOT NULL DEFAULT 0.0', 'tax_base_amount');
+      addColumnIfMissing('purchase_items', 'further_tax_percent REAL NOT NULL DEFAULT 0.0', 'further_tax_percent');
+      addColumnIfMissing('purchase_items', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+
+      addColumnIfMissing('purchase_return_items', "tax_mode TEXT NOT NULL DEFAULT 'qty'", 'tax_mode');
+      addColumnIfMissing('purchase_return_items', 'tax_base_amount REAL NOT NULL DEFAULT 0.0', 'tax_base_amount');
+      addColumnIfMissing('purchase_return_items', 'further_tax_percent REAL NOT NULL DEFAULT 0.0', 'further_tax_percent');
+      addColumnIfMissing('purchase_return_items', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+
+      // Availability invoice lines
+      addColumnIfMissing('availability_invoice_items', "tax_mode TEXT NOT NULL DEFAULT 'qty'", 'tax_mode');
+      addColumnIfMissing('availability_invoice_items', 'further_tax_percent REAL NOT NULL DEFAULT 0.0', 'further_tax_percent');
+      addColumnIfMissing('availability_invoice_items', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+
+      // Header further_tax_amount totals
+      addColumnIfMissing('sales', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+      addColumnIfMissing('sale_returns', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+      addColumnIfMissing('purchases', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+      addColumnIfMissing('purchase_returns', 'further_tax_amount REAL NOT NULL DEFAULT 0.0', 'further_tax_amount');
+
+      // Helpful indexes for tax policy reporting
+      db.exec('CREATE INDEX IF NOT EXISTS idx_items_tax_mode ON items(tax_mode);');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_sale_items_tax_mode ON sale_items(tax_mode);');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_purchase_items_tax_mode ON purchase_items(tax_mode);');
+
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName64,
+        64
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 65: Mobile App & Main App Offline/Online Sync Settings
+    // -------------------------------------------------------------------------
+    const migrationName65 = '065_mobile_app_sync_settings';
+    const applied65 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName65);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS mobile_sync_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        sync_mode TEXT NOT NULL DEFAULT 'hybrid' CHECK(sync_mode IN ('offline_only', 'online_auto', 'hybrid')),
+        auto_sync_catalog_on_login INTEGER NOT NULL DEFAULT 1,
+        auto_sync_catalog_interval_mins INTEGER NOT NULL DEFAULT 30,
+        auto_upload_on_finalize INTEGER NOT NULL DEFAULT 1,
+        auto_upload_on_reconnect INTEGER NOT NULL DEFAULT 1,
+        auto_pull_status_when_online INTEGER NOT NULL DEFAULT 1,
+        auto_import_to_supply_bookings INTEGER NOT NULL DEFAULT 0,
+        auto_generate_supply_on_auto_import INTEGER NOT NULL DEFAULT 0,
+        require_super_admin_review INTEGER NOT NULL DEFAULT 1,
+        allow_offline_export_files INTEGER NOT NULL DEFAULT 1,
+        mobile_stock_visibility TEXT NOT NULL DEFAULT 'exact_qty' CHECK(mobile_stock_visibility IN ('exact_qty', 'in_stock_only', 'hide_stock')),
+        allow_overstock_booking INTEGER NOT NULL DEFAULT 1,
+        public_app_url TEXT NOT NULL DEFAULT '',
+        updated_by TEXT NOT NULL DEFAULT 'System',
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT OR IGNORE INTO mobile_sync_settings (id) VALUES (1);
+    `);
+
+    if (!applied65) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName65,
+        65
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Migration 66: Strict Draft-Until-Posted Support Across All Transactions
+    // -------------------------------------------------------------------------
+    const migrationName66 = '066_transaction_draft_support';
+    const applied66 = db
+      .prepare('SELECT id FROM database_migrations WHERE migration_name = ?')
+      .get(migrationName66);
+
+    const draftStatusTargets: Array<{ tableName: string; allowedStatuses: string[] }> = [
+      { tableName: 'purchase_returns', allowedStatuses: ['draft', 'completed', 'cancelled'] },
+      { tableName: 'payment_vouchers', allowedStatuses: ['draft', 'posted', 'cancelled'] },
+      { tableName: 'cash_book_vouchers', allowedStatuses: ['draft', 'posted', 'cancelled'] },
+    ];
+
+    for (const target of draftStatusTargets) {
+      const tblMeta = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1")
+        .get(target.tableName) as { sql: string } | undefined;
+
+      if (!tblMeta?.sql) continue;
+      if (tblMeta.sql.toLowerCase().includes("'draft'")) continue;
+
+      const tempTableName = `${target.tableName}_draft_rebuild`;
+      const checkReplacement = `CHECK(status IN (${target.allowedStatuses.map((s) => `'${s}'`).join(', ')}))`;
+
+      let rebuiltSql = tblMeta.sql.replace(
+        new RegExp(`CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["\`]?${target.tableName}["\`]?`, 'i'),
+        `CREATE TABLE "${tempTableName}"`
+      );
+      rebuiltSql = rebuiltSql.replace(
+        /CHECK\s*\(\s*status\s+IN\s*\([^)]+\)\s*\)/i,
+        checkReplacement
+      );
+
+      if (rebuiltSql === tblMeta.sql || !rebuiltSql.includes(tempTableName)) {
+        throw new Error(`Unable to build draft migration DDL for table ${target.tableName}`);
+      }
+
+      const existingIndexes = db
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name = ? AND sql IS NOT NULL")
+        .all(target.tableName) as Array<{ name: string; sql: string }>;
+      const existingTriggers = db
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name = ? AND sql IS NOT NULL")
+        .all(target.tableName) as Array<{ name: string; sql: string }>;
+      const colNames = (
+        db.prepare(`PRAGMA table_info("${target.tableName}")`).all() as Array<{ name: string }>
+      ).map((c) => `"${c.name}"`);
+
+      const prevFk = Number(db.pragma('foreign_keys', { simple: true }) || 0);
+      db.pragma('foreign_keys = OFF');
+      try {
+        const tx = db.transaction(() => {
+          db.exec(`DROP TABLE IF EXISTS "${tempTableName}";`);
+          for (const trg of existingTriggers) {
+            db.exec(`DROP TRIGGER IF EXISTS "${trg.name}";`);
+          }
+          db.exec(rebuiltSql);
+          if (colNames.length > 0) {
+            const colsList = colNames.join(', ');
+            db.exec(
+              `INSERT INTO "${tempTableName}" (${colsList}) SELECT ${colsList} FROM "${target.tableName}";`
+            );
+          }
+          db.exec(`DROP TABLE "${target.tableName}";`);
+          db.exec(`ALTER TABLE "${tempTableName}" RENAME TO "${target.tableName}";`);
+          for (const idx of existingIndexes) {
+            db.exec(idx.sql);
+          }
+          for (const trg of existingTriggers) {
+            db.exec(trg.sql);
+          }
+        });
+        tx();
+      } finally {
+        db.pragma(`foreign_keys = ${prevFk ? 'ON' : 'OFF'}`);
+      }
+
+      const fkCheck = db.pragma(`foreign_key_check("${target.tableName}")`) as Array<Record<string, unknown>>;
+      if (fkCheck.length > 0) {
+        throw new Error(`Foreign key check failed after rebuilding ${target.tableName}: ${JSON.stringify(fkCheck[0])}`);
+      }
+    }
+
+    if (!applied66) {
+      db.prepare('INSERT INTO database_migrations (migration_name, batch) VALUES (?, ?)').run(
+        migrationName66,
+        66
+      );
+    }
+
     const tables = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
@@ -6530,7 +7518,7 @@ export function runMigrations(): MigrationResult {
 
     return {
       success: true,
-      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}, ${migrationName48}, ${migrationName53}, ${migrationName54}`,
+      appliedMigration: `${migrationName1}, ${migrationName2}, ${migrationName3}, ${migrationName4}, ${migrationName5}, ${migrationName6}, ${migrationName7}, ${migrationName8}, ${migrationName9}, ${migrationName10}, ${migrationName11}, ${migrationName12}, ${migrationName13}, ${migrationName14}, ${migrationName15}, ${migrationName16}, ${migrationName17}, ${migrationName18}, ${migrationName19}, ${migrationName20}, ${migrationName21}, ${migrationName22}, ${migrationName23}, ${migrationName24}, ${migrationName25}, ${migrationName26}, ${migrationName27}, ${migrationName28}, ${migrationName29}, ${migrationName30}, ${migrationName31}, ${migrationName32}, ${migrationName33}, ${migrationName34}, ${migrationName35}, ${migrationName36}, ${migrationName37}, ${migrationName38}, ${migrationName39}, ${migrationName40}, ${migrationName41}, ${migrationName42}, ${migrationName43}, ${migrationName44}, ${migrationName45}, ${migrationName46}, ${migrationName47}, ${migrationName48}, ${migrationName53}, ${migrationName54}, ${migrationName55}, ${migrationName56}, ${migrationName57}, ${migrationName58}, ${migrationName59}, ${migrationName60}, ${migrationName61}, ${migrationName62}, ${migrationName63}, ${migrationName64}, ${migrationName65}, ${migrationName66}`,
       tablesVerified: tables.length,
       newlyAppliedCount,
       preMigrationBackupPath,

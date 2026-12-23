@@ -20,6 +20,8 @@ import {
   Clock,
   Zap,
   X,
+  Smartphone,
+  Palette,
 } from 'lucide-react';
 import {
   CompanySettings,
@@ -38,10 +40,12 @@ import { offlineSyncManager } from '../../services/offlineSyncManager';
 import { MasterResetAndLocalBackupPanel } from '../admin/MasterResetAndLocalBackupPanel';
 import { SuperAdminOperatingModePanel } from '../admin/SuperAdminOperatingModePanel';
 import { FirebaseCloudPanel } from '../firebase/FirebaseCloudPanel';
+import { MobileSyncSettingsPanel } from '../admin/MobileSyncSettingsPanel';
+import { ColorThemePicker } from '../settings/ColorThemePicker';
 import { APP_VERSION, CLIENT_BUILD_ID } from '../../utils/appVersion';
 import { formatAppDateTime } from '../../utils/formatters';
 
-export type AdminSubTab = 'store-printing' | 'backup-restore' | 'system-admin';
+export type AdminSubTab = 'store-printing' | 'backup-restore' | 'system-admin' | 'mobile-sync' | 'color-themes';
 
 interface SystemSettingsViewProps {
   settings: CompanySettings | null;
@@ -132,6 +136,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       allow_negative_stock: Number(s.allow_negative_stock ?? 1),
       batch_wise_sales: Number(s.batch_wise_sales ?? 1),
       batch_wise_purchase: Number(s.batch_wise_purchase ?? 1),
+      enable_hand_carry: Number(s.enable_hand_carry ?? 0),
     });
     try {
       localStorage.setItem(
@@ -141,6 +146,10 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
       localStorage.setItem(
         'ams_batch_wise_purchase',
         Number(s.batch_wise_purchase ?? 1) !== 0 ? 'true' : 'false'
+      );
+      localStorage.setItem(
+        'ams_enable_hand_carry',
+        Number(s.enable_hand_carry ?? 0) === 1 ? 'true' : 'false'
       );
     } catch {}
     setFieldVisibility(parseFieldVisibility(s.field_visibility_json));
@@ -286,6 +295,10 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             'ams_batch_wise_purchase',
             Number(res.data.batch_wise_purchase ?? 1) !== 0 ? 'true' : 'false'
           );
+          localStorage.setItem(
+            'ams_enable_hand_carry',
+            Number(res.data.enable_hand_carry ?? 0) === 1 ? 'true' : 'false'
+          );
         } catch {}
         onSettingsUpdated?.(res.data);
       }
@@ -393,11 +406,11 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
     setBoostStageLabel('Verifying SQLite database connection & integrity...');
 
     const stages: Array<{ pct: number; label: string }> = [
-      { pct: 28, label: 'Tuning SQLite cache, memory-mapped I/O & connection PRAGMAs...' },
-      { pct: 48, label: 'Auditing & creating missing query indexes for invoices, items, ledgers & stock...' },
-      { pct: 66, label: 'Clearing temporary caches & expired session tokens safely...' },
-      { pct: 84, label: 'Executing ANALYZE, PRAGMA optimize & safe WAL checkpoint...' },
-      { pct: 94, label: 'Benchmarking Item Search, Customer Search, Invoices, Ledgers & Stock queries...' },
+      { pct: 22, label: 'Tuning 128 MB SQLite cache, 512 MB mmap I/O & WAL cap...' },
+      { pct: 44, label: 'Benchmarking baseline speed for Items, Invoices, Ledgers & Stock...' },
+      { pct: 64, label: 'Auditing & creating missing query indexes across 6 core modules...' },
+      { pct: 80, label: 'Running ANALYZE, PRAGMA optimize & non-blocking WAL cleanup...' },
+      { pct: 92, label: 'Measuring after-boost query speed & warming client read caches...' },
     ];
 
     let stageIdx = 0;
@@ -412,9 +425,11 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
 
     try {
       const result = await api.boostDatabase();
+      // Immediately pre-warm core client caches so Items, Accounts, Sales & Purchases open instantly
+      void api.warmFastCaches();
       window.clearInterval(progressTimer);
       setBoostProgressPct(100);
-      setBoostStageLabel('Optimization completed safely.');
+      setBoostStageLabel('Turbo optimization & cache warm-up completed safely.');
       setBoostResult(result);
       setSuccessMsg(result.message);
       await fetchAdminData();
@@ -432,15 +447,15 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
   return (
     <div className="space-y-5 max-w-7xl mx-auto pb-12 text-xs">
       {/* Top Sub-Navigation */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-2.5 shadow-2xs flex flex-wrap items-center justify-between gap-2">
+      <div className="bg-[var(--app-surface)] rounded-2xl border border-[var(--app-border)] p-2.5 shadow-2xs flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => setSubTab('store-printing')}
             className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition-all cursor-pointer ${
               subTab === 'store-printing'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                ? 'bg-[var(--app-primary)] text-[var(--app-primary-text)] shadow-xs'
+                : 'text-[var(--app-text-muted)] hover:bg-[var(--app-surface-hover)] hover:text-[var(--app-text)]'
             }`}
           >
             <Printer className="w-4 h-4" />
@@ -452,8 +467,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             onClick={() => setSubTab('backup-restore')}
             className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition-all cursor-pointer ${
               subTab === 'backup-restore'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                ? 'bg-[var(--app-primary)] text-[var(--app-primary-text)] shadow-xs'
+                : 'text-[var(--app-text-muted)] hover:bg-[var(--app-surface-hover)] hover:text-[var(--app-text)]'
             }`}
           >
             <Database className="w-4 h-4" />
@@ -465,12 +480,38 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             onClick={() => setSubTab('system-admin')}
             className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition-all cursor-pointer ${
               subTab === 'system-admin'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                ? 'bg-[var(--app-primary)] text-[var(--app-primary-text)] shadow-xs'
+                : 'text-[var(--app-text-muted)] hover:bg-[var(--app-surface-hover)] hover:text-[var(--app-text)]'
             }`}
           >
             <Trash2 className="w-4 h-4" />
             <span>3. Clear Demo Data &amp; System Logs</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('mobile-sync')}
+            className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              subTab === 'mobile-sync'
+                ? 'bg-[var(--app-primary)] text-[var(--app-primary-text)] shadow-xs'
+                : 'text-[var(--app-text-muted)] hover:bg-[var(--app-surface-hover)] hover:text-[var(--app-text)]'
+            }`}
+          >
+            <Smartphone className="w-4 h-4" />
+            <span>4. Mobile App &amp; Offline/Online Sync</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('color-themes')}
+            className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              subTab === 'color-themes'
+                ? 'bg-[var(--app-primary)] text-[var(--app-primary-text)] shadow-xs'
+                : 'text-[var(--app-text-muted)] hover:bg-[var(--app-surface-hover)] hover:text-[var(--app-text)]'
+            }`}
+          >
+            <Palette className="w-4 h-4" />
+            <span>5. Color Themes (20)</span>
           </button>
         </div>
 
@@ -479,8 +520,8 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
             type="button"
             onClick={handleBoostDatabase}
             disabled={boostingDb}
-            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-500 hover:to-blue-500 text-white font-bold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-            title="Optimize SQLite query planner, indexes, connections, and temporary caches safely offline"
+            className="px-3.5 py-2 rounded-xl bg-[var(--app-primary)] hover:bg-[var(--app-primary-hover)] text-[var(--app-primary-text)] font-bold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            title="Optimize SQLite query planner, indexes, 128 MB cache, mmap I/O, gzip API compression, and fast client caches safely"
           >
             {boostingDb ? (
               <>
@@ -488,14 +529,17 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                 <span>BOOSTING DATABASE...</span>
               </>
             ) : (
-              <span>🚀 BOOST DATABASE</span>
+              <>
+                <Zap className="w-3.5 h-3.5" />
+                <span>BOOST DATABASE</span>
+              </>
             )}
           </button>
 
           <button
             type="button"
             onClick={fetchAdminData}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer"
+            className="px-3 py-1.5 rounded-lg border border-[var(--app-border)] bg-[var(--app-surface)] hover:bg-[var(--app-surface-hover)] font-semibold text-[var(--app-text)] flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Refresh</span>
@@ -529,18 +573,18 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
 
       {/* Database Boost Progress, Error & Optimization Summary Panel */}
       {(boostingDb || boostError || boostResult) && (
-        <div className="bg-white rounded-2xl border border-indigo-200 shadow-xs overflow-hidden">
-          <div className="px-4 py-3 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+        <div className="bg-[var(--app-surface)] rounded-2xl border border-[var(--app-border)] shadow-xs overflow-hidden">
+          <div className="px-4 py-3 bg-[var(--app-surface-alt)] border-b border-[var(--app-border)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
-              <div className="p-1.5 rounded-lg bg-indigo-600/80">
-                <Zap className="w-4 h-4 text-amber-300" />
+              <div className="p-1.5 rounded-lg bg-[var(--app-primary)] text-[var(--app-primary-text)]">
+                <Zap className="w-4 h-4" />
               </div>
               <div>
-                <h3 className="text-xs sm:text-sm font-bold">
-                  AMS Database Boost &amp; Query Optimization
+                <h3 className="text-xs sm:text-sm font-bold text-[var(--app-text)]">
+                  AMS Turbo Database Boost &amp; Speed Report
                 </h3>
-                <p className="text-[11px] text-indigo-200">
-                  Offline SQLite PRAGMA optimize, ANALYZE, index tuning &amp; safe cache cleanup (100% non-destructive)
+                <p className="text-[11px] text-[var(--app-text-muted)]">
+                  128 MB SQLite Cache · 512 MB mmap I/O · Gzip API Compression · Non-blocking WAL · Instant Menu Keep-Alive
                 </p>
               </div>
             </div>
@@ -551,7 +595,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                   setBoostResult(null);
                   setBoostError(null);
                 }}
-                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 cursor-pointer"
+                className="p-1.5 rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-text)] hover:bg-[var(--app-surface-hover)] cursor-pointer"
                 title="Close optimization report"
               >
                 <X className="w-4 h-4" />
@@ -562,20 +606,20 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           <div className="p-4 space-y-4">
             {boostingDb && (
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between text-xs font-bold text-indigo-950">
+                <div className="flex items-center justify-between text-xs font-bold text-[var(--app-text)]">
                   <span className="flex items-center gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                    <Loader2 className="w-4 h-4 animate-spin text-[var(--app-primary)]" />
                     <span>{boostStageLabel || 'Running safe database optimization...'}</span>
                   </span>
-                  <span className="font-mono text-indigo-700">{boostProgressPct}%</span>
+                  <span className="font-mono text-[var(--app-primary)]">{boostProgressPct}%</span>
                 </div>
-                <div className="w-full h-2.5 bg-slate-100 rounded-lg overflow-hidden border border-slate-200">
+                <div className="w-full h-2.5 bg-[var(--app-surface-alt)] rounded-lg overflow-hidden border border-[var(--app-border)]">
                   <div
-                    className="h-full bg-gradient-to-r from-indigo-600 to-emerald-500 transition-all duration-200"
+                    className="h-full bg-[var(--app-primary)] transition-all duration-200"
                     style={{ width: `${boostProgressPct}%` }}
                   />
                 </div>
-                <div className="text-[11px] text-slate-500">
+                <div className="text-[11px] text-[var(--app-text-muted)]">
                   Safety guarantee: No business records, invoice numbers, customer/supplier balances, stock, or ledgers will be modified or deleted.
                 </div>
               </div>
@@ -613,56 +657,76 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                   </span>
                 </div>
 
+                {/* Active Engine Tuning Strip */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                  <div className="px-3 py-2 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase text-[var(--app-text-muted)]">SQLite Cache</span>
+                    <span className="font-mono font-extrabold text-[var(--app-text)]">{boostResult.cacheSizeMb || 128} MB</span>
+                  </div>
+                  <div className="px-3 py-2 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase text-[var(--app-text-muted)]">mmap Fast I/O</span>
+                    <span className="font-mono font-extrabold text-[var(--app-text)]">{boostResult.mmapSizeMb || 512} MB</span>
+                  </div>
+                  <div className="px-3 py-2 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase text-[var(--app-text-muted)]">API Compression</span>
+                    <span className="font-mono font-extrabold text-emerald-700">{boostResult.compressionEnabled !== false ? 'Gzip ON' : 'Standard'}</span>
+                  </div>
+                  <div className="px-3 py-2 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase text-[var(--app-text-muted)]">WAL Flush Mode</span>
+                    <span className="font-mono font-extrabold text-emerald-700">Non-blocking</span>
+                  </div>
+                </div>
+
                 {/* Before / After Size, Duration & Index Metrics */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  <div className="p-3 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--app-text-muted)]">
                       Database Size Before
                     </div>
-                    <div className="text-base font-extrabold font-mono text-slate-900">
+                    <div className="text-base font-extrabold font-mono text-[var(--app-text)]">
                       {formatBytes(boostResult.sizeBeforeBytes)}
                     </div>
-                    <div className="text-[10px] font-mono text-slate-500">
+                    <div className="text-[10px] font-mono text-[var(--app-text-muted)]">
                       DB: {formatBytes(boostResult.mainDbBeforeBytes)} | WAL:{' '}
                       {formatBytes(boostResult.walBeforeBytes)}
                     </div>
                   </div>
 
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  <div className="p-3 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--app-text-muted)]">
                       Database Size After
                     </div>
                     <div className="text-base font-extrabold font-mono text-emerald-700">
                       {formatBytes(boostResult.sizeAfterBytes)}
                     </div>
-                    <div className="text-[10px] font-mono text-slate-500">
+                    <div className="text-[10px] font-mono text-[var(--app-text-muted)]">
                       {boostResult.sizeSavedBytes > 0
                         ? `Reclaimed ${formatBytes(boostResult.sizeSavedBytes)} (WAL ${boostResult.walCheckpointMode})`
                         : `DB: ${formatBytes(boostResult.mainDbAfterBytes)} | WAL: ${boostResult.walCheckpointMode}`}
                     </div>
                   </div>
 
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                  <div className="p-3 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--app-text-muted)] flex items-center gap-1">
                       <Clock className="w-3 h-3" />
                       <span>Optimization Duration</span>
                     </div>
-                    <div className="text-base font-extrabold font-mono text-indigo-700">
+                    <div className="text-base font-extrabold font-mono text-[var(--app-primary)]">
                       {boostResult.durationMs.toFixed(0)} ms
                     </div>
-                    <div className="text-[10px] font-mono text-slate-500">
+                    <div className="text-[10px] font-mono text-[var(--app-text-muted)]">
                       {(boostResult.durationMs / 1000).toFixed(2)} sec ({boostResult.tablesAnalyzed} tables)
                     </div>
                   </div>
 
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  <div className="p-3 rounded-xl bg-[var(--app-surface-alt)] border border-[var(--app-border)] space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--app-text-muted)]">
                       Query Indexes &amp; Cleanup
                     </div>
-                    <div className="text-base font-extrabold font-mono text-slate-900">
+                    <div className="text-base font-extrabold font-mono text-[var(--app-text)]">
                       {boostResult.indexesTotalAfter} Active
                     </div>
-                    <div className="text-[10px] font-mono text-slate-500">
+                    <div className="text-[10px] font-mono text-[var(--app-text-muted)]">
                       +{boostResult.indexesCreatedCount} added •{' '}
                       {boostResult.expiredRecordsCleaned.totalCleaned} expired tokens cleared
                     </div>
@@ -732,36 +796,62 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                   </div>
                 )}
 
-                {/* Core Query Performance Verification */}
+                {/* Core Query Performance Verification (Before vs After) */}
                 {boostResult.queryBenchmarks.length > 0 && (
                   <div className="space-y-2">
-                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                      Verified Core Query Speed (Offline SQLite)
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-[var(--app-text-muted)]">
+                      Before vs After Query Speed Across Core Modules (SQLite)
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
-                      {boostResult.queryBenchmarks.map((bm) => (
-                        <div
-                          key={bm.name}
-                          className="p-2.5 rounded-xl border border-slate-200 bg-slate-50 space-y-1"
-                          title={bm.planDetail}
-                        >
-                          <div className="font-bold text-slate-800 truncate">{bm.name}</div>
-                          <div className="flex items-center justify-between font-mono text-[11px]">
-                            <span className="text-indigo-700 font-bold">
-                              {bm.durationMs.toFixed(2)} ms
-                            </span>
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                bm.planUsesIndex
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : 'bg-slate-200 text-slate-700'
-                              }`}
-                            >
-                              {bm.planUsesIndex ? 'Indexed' : 'Verified'}
-                            </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {boostResult.queryBenchmarks.map((bm) => {
+                        const hasBefore =
+                          typeof bm.durationBeforeMs === 'number' &&
+                          Number.isFinite(bm.durationBeforeMs);
+                        const hasSpeedup =
+                          typeof bm.speedupPct === 'number' && bm.speedupPct > 0;
+                        return (
+                          <div
+                            key={bm.name}
+                            className="p-3 rounded-xl border border-[var(--app-border)] bg-[var(--app-surface-alt)] space-y-1.5"
+                            title={bm.planDetail}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="font-bold text-[var(--app-text)] truncate">
+                                {bm.name}
+                              </div>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                  bm.planUsesIndex
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-slate-200 text-slate-700'
+                                }`}
+                              >
+                                {bm.planUsesIndex ? 'Indexed' : 'Verified'}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between font-mono text-[11px]">
+                              <div className="flex items-center gap-1.5">
+                                {hasBefore && (
+                                  <>
+                                    <span className="text-[var(--app-text-muted)] line-through">
+                                      {bm.durationBeforeMs!.toFixed(2)} ms
+                                    </span>
+                                    <span className="text-[var(--app-text-muted)]">&rarr;</span>
+                                  </>
+                                )}
+                                <span className="text-[var(--app-primary)] font-extrabold">
+                                  {bm.durationMs.toFixed(2)} ms
+                                </span>
+                              </div>
+                              {hasSpeedup && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                  +{bm.speedupPct}% faster
+                                </span>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1256,6 +1346,46 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                       setForm({ ...form, auto_whatsapp_on_save: e.target.checked ? 1 : 0 })
                     }
                     className="w-4 h-4 rounded border-green-400 text-green-600 focus:ring-green-500"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-amber-50/60 border border-amber-200 cursor-pointer md:col-span-2">
+                  <div>
+                    <div className="font-bold text-slate-900 flex items-center gap-2">
+                      <span>Hand Carry Management (Sales)</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                          Number(form.enable_hand_carry ?? 0) === 1
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-slate-400 text-white'
+                        }`}
+                      >
+                        {Number(form.enable_hand_carry ?? 0) === 1 ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 mt-0.5">
+                      When ON: Show the Hand Carry option on Sales Invoices and enable the Hand
+                      Carry Register &amp; Settlement menu. When OFF: Hide Hand Carry from the
+                      sales invoice form and sidebar while preserving all existing records.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Number(form.enable_hand_carry ?? 0) === 1}
+                    onChange={(e) => {
+                      const nextVal = e.target.checked ? 1 : 0;
+                      setForm((prev) => ({ ...prev, enable_hand_carry: nextVal }));
+                      try {
+                        localStorage.setItem('ams_enable_hand_carry', nextVal === 1 ? 'true' : 'false');
+                      } catch {}
+                      api
+                        .updateBatchSettings({ enable_hand_carry: nextVal })
+                        .then((r) => {
+                          if (r?.data) onSettingsUpdated?.(r.data);
+                        })
+                        .catch(() => {});
+                    }}
+                    className="w-4 h-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
                   />
                 </label>
               </div>
@@ -1999,6 +2129,16 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
           )}
         </div>
       )}
+
+      {/* =====================================================================
+          TAB 4: SALESMAN MOBILE APP & OFFLINE/ONLINE SYNC SETTINGS
+      ===================================================================== */}
+      {subTab === 'mobile-sync' && <MobileSyncSettingsPanel />}
+
+      {/* =====================================================================
+          TAB 5: 20 APP COLOR THEMES
+      ===================================================================== */}
+      {subTab === 'color-themes' && <ColorThemePicker />}
     </div>
   );
 };

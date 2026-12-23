@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { config } from './server/config.ts';
 import { systemRouter } from './server/routes/system.ts';
 import { itemsRouter } from './server/routes/items.ts';
@@ -36,6 +37,7 @@ import {
   getWasDatabaseQuarantinedOnBoot,
 } from './server/db/connection.ts';
 import { ensureAuthTables } from './server/services/authService.ts';
+import { ensurePerformanceIndexesOnStartup } from './server/services/databaseBoostService.ts';
 import { reconcileHeldAndDuplicateLedgerEntries } from './server/services/ledgerIntegrityService.ts';
 import {
   initCloudPersistence,
@@ -47,6 +49,7 @@ import { isOfflineOperatingMode, getSystemOperatingMode } from './server/service
 import { syncModeMetadataToDb } from './server/services/operatingModeService.ts';
 import { handleServeProductImage } from './server/services/productMediaService.ts';
 import { getBuildMetadata } from './server/utils/buildInfo.ts';
+import { startHourlyBackupScheduler } from './server/services/hourlyBackupScheduler.ts';
 
 async function startServer() {
   const app = express();
@@ -117,6 +120,14 @@ async function startServer() {
     }
 
     ensureAuthTables(getDatabase());
+    try {
+      const idxBoot = ensurePerformanceIndexesOnStartup();
+      if (idxBoot.created > 0) {
+        console.log(`[AMS DB Boost] Auto-created ${idxBoot.created} missing performance indexes on startup.`);
+      }
+    } catch (idxErr) {
+      console.warn('[AMS DB Boost] Startup index check warning:', idxErr instanceof Error ? idxErr.message : String(idxErr));
+    }
     const auditReport = reconcileHeldAndDuplicateLedgerEntries();
     if (
       auditReport.removedNonPostedSaleJEs > 0 ||
@@ -155,11 +166,33 @@ async function startServer() {
   }
 
   function getDynamicSwScript(): string {
+    if (!serveStaticDist) {
+      return `// AMS Dev Mode Pass-Through Service Worker (prevents dev-server request bursts & proxy 429 throttling)
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.allSettled(
+        keys
+          .filter((k) => k.startsWith('ams-runtime-'))
+          .map((k) => caches.delete(k))
+      );
+      await self.clients.claim();
+    } catch (e) {}
+  })());
+});
+`;
+    }
+
     const { buildHash, assetUrls } = getBuildMetadata(serveStaticDist);
     const baseUrls = [
       '/',
       '/index.html',
       '/salesman',
+      '/salesman/',
       '/manifest.json',
       '/salesman-manifest.json',
       '/pwa-192x192.png',
@@ -176,6 +209,13 @@ const SW_VERSION = 'ams-sw-v17-${buildHash}';
 const RUNTIME_CACHE = 'ams-runtime-v17-${buildHash}';
 const FONT_CACHE = 'ams-fonts-v17';
 const PRECACHE_URLS = ${JSON.stringify(uniqueUrls, null, 2)};
+
+async function fetchUrlsInBatches(urls, worker, batchSize = 4) {
+  for (let i = 0; i < urls.length; i += batchSize) {
+    const chunk = urls.slice(i, i + batchSize);
+    await Promise.allSettled(chunk.map((url) => worker(url)));
+  }
+}
 
 async function migrateExistingRuntimeCache(targetCache) {
   try {
@@ -227,21 +267,21 @@ self.addEventListener('install', (event) => {
     try {
       const cache = await caches.open(RUNTIME_CACHE);
       await migrateExistingRuntimeCache(cache);
-      await Promise.allSettled(
-        PRECACHE_URLS.map(async (url) => {
-          try {
-            const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
-            if (
-              res &&
-              res.status === 200 &&
-              !res.redirected &&
-              !String(res.url || '').includes('__cookie_check')
-            ) {
-              await cache.put(url, res.clone());
-            }
-          } catch (e) {}
-        })
-      );
+      await fetchUrlsInBatches(PRECACHE_URLS, async (url) => {
+        try {
+          const existing = await cache.match(url);
+          if (existing) return;
+          const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+          if (
+            res &&
+            res.status === 200 &&
+            !res.redirected &&
+            !String(res.url || '').includes('__cookie_check')
+          ) {
+            await cache.put(url, res.clone());
+          }
+        } catch (e) {}
+      }, 4);
     } catch (e) {}
     await self.skipWaiting();
   })());
@@ -282,19 +322,17 @@ self.addEventListener('message', (event) => {
     event.waitUntil((async () => {
       try {
         const cache = await caches.open(RUNTIME_CACHE);
-        await Promise.allSettled(
-          event.data.urls.map(async (u) => {
-            try {
-              const existing = await cache.match(u);
-              if (!existing) {
-                const res = await fetch(u, { credentials: 'same-origin' });
-                if (res && res.status === 200 && !res.redirected) {
-                  await cache.put(u, res.clone());
-                }
+        await fetchUrlsInBatches(event.data.urls, async (u) => {
+          try {
+            const existing = await cache.match(u);
+            if (!existing) {
+              const res = await fetch(u, { credentials: 'same-origin' });
+              if (res && res.status === 200 && !res.redirected) {
+                await cache.put(u, res.clone());
               }
-            } catch (e) {}
-          })
-        );
+            }
+          } catch (e) {}
+        }, 4);
       } catch (e) {}
     })());
   }
@@ -306,7 +344,7 @@ self.addEventListener('fetch', (event) => {
   if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
   const url = new URL(req.url);
 
-  // Cache cross-origin Google Fonts with safe offline fallback so offline startup never stalls on font requests
+  // Cache cross-origin Google Fonts and CDN-hosted Tesseract OCR assets for offline reuse
   if (url.origin !== self.location.origin) {
     if (url.hostname.includes('fonts.googleapis.com') || url.hostname.includes('fonts.gstatic.com')) {
       event.respondWith((async () => {
@@ -325,6 +363,17 @@ self.addEventListener('fetch', (event) => {
             headers: { 'Content-Type': 'text/css; charset=utf-8' },
           });
         }
+      })());
+    } else if (url.hostname === 'cdn.jsdelivr.net' && url.pathname.includes('tesseract')) {
+      event.respondWith((async () => {
+        const ocrCache = await caches.open(FONT_CACHE);
+        const cached = await ocrCache.match(req);
+        if (cached) return cached;
+        const res = await fetch(req);
+        if (res && res.ok) {
+          await ocrCache.put(req, res.clone());
+        }
+        return res;
       })());
     }
     return;
@@ -462,6 +511,47 @@ self.addEventListener('fetch', (event) => {
     res.status(200).end(getDynamicSwScript());
   });
 
+  // Fast zero-dependency gzip compression for /api JSON responses (>= 1 KB)
+  app.use('/api', (req, res, next) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (!/\bgzip\b/i.test(acceptEncoding)) {
+      return next();
+    }
+    const originalJson = res.json.bind(res);
+    res.json = (body: unknown) => {
+      if (res.headersSent || res.getHeader('Content-Encoding')) {
+        return originalJson(body);
+      }
+      let jsonStr: string;
+      try {
+        jsonStr = JSON.stringify(body);
+      } catch {
+        return originalJson(body);
+      }
+      const rawBuf = Buffer.from(jsonStr, 'utf8');
+      if (rawBuf.length < 1024) {
+        return originalJson(body);
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Vary', 'Accept-Encoding');
+      zlib.gzip(rawBuf, { level: 1 }, (err, compressed) => {
+        if (err || res.headersSent) {
+          if (!res.headersSent) {
+            res.setHeader('Content-Length', String(rawBuf.length));
+            res.end(rawBuf);
+          }
+          return;
+        }
+        res.removeHeader('Content-Length');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(compressed.length));
+        res.end(compressed);
+      });
+      return res;
+    };
+    next();
+  });
+
   // Synchronize all API operations with permanent Cloud SQL database across Dev, Published, Computer & Mobile
   app.use('/api', cloudPersistenceMiddleware);
 
@@ -561,7 +651,7 @@ self.addEventListener('fetch', (event) => {
     short_name: 'AMS Booking',
     description: 'Offline-First Mobile Salesman Order Booking & Sync PWA for Abrar Medical Store',
     start_url: '/salesman',
-    scope: '/',
+    scope: '/salesman',
     display: 'standalone',
     orientation: 'portrait',
     background_color: '#022c22',
@@ -658,6 +748,7 @@ self.addEventListener('fetch', (event) => {
     );
 
     syncModeMetadataToDb();
+    startHourlyBackupScheduler();
 
     if (isOfflineOperatingMode()) {
       console.log(

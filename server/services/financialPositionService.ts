@@ -340,27 +340,7 @@ export function resolveAccuratePillar(
   accountCode: string,
   balanceType: string = 'Debit'
 ): FinancialPillar {
-  const code = String(accountCode || '').trim().toUpperCase();
-  const grp = String(accountGroup || '').trim();
-
-  // Explicit code overrides for known system heads whose legacy group/type might be unusual
-  if (/^(FIN-20\d\d|LIA-\d+|TAX-20\d\d|2150|2160|2170|2180|2190|FIN-00\d)$/.test(code)) {
-    return 'Liabilities';
-  }
-  if (/^(FIN-30\d\d|EQT-\d+)$/.test(code)) {
-    return 'Capital / Equity';
-  }
-  if (/^(INC-\d+|SAL-\d+|ADJ-4\d+)$/.test(code)) {
-    return 'Income';
-  }
-  if (/^(EXP-\d+|DIS-\d+|PUR-\d+|ADJ-5\d+|5250|5260|5270)$/.test(code)) {
-    return 'Expenses';
-  }
-  if (/^(FIN-10\d\d|INV-1030|TAX-10\d\d|AST-\d+|1155|1160)$/.test(code)) {
-    return 'Assets';
-  }
-
-  return resolveFinancialPillar(grp, balanceType);
+  return resolveFinancialPillar(accountGroup, balanceType, accountCode);
 }
 
 function getAllActiveAccountsAsOf(
@@ -1892,7 +1872,7 @@ export function computeFinancialPositionAsOf(asOfDateInput?: string): FinancialP
     }
 
     // Customers & Suppliers
-    if (grp === 'Customer') {
+    if (grp === 'Customer' || grp === 'Customers') {
       if (signed > 0.005) {
         customerReceivables += signed;
         customerParties.push({
@@ -1914,7 +1894,7 @@ export function computeFinancialPositionAsOf(asOfDateInput?: string): FinancialP
       continue;
     }
 
-    if (grp === 'Supplier') {
+    if (grp === 'Supplier' || grp === 'Suppliers') {
       if (signed < -0.005) {
         supplierPayables += Math.abs(signed);
         supplierParties.push({
@@ -2007,25 +1987,42 @@ export function computeFinancialPositionAsOf(asOfDateInput?: string): FinancialP
 
   // Local Udhar Receivables as of `asOfDate` (reconstructed from local_udhar_transactions <= asOfDate)
   let localUdharReceivables = 0;
+  let localUdharPartyCount = 0;
   if (settings.include_local_udhar_in_assets) {
     const luRows = db
       .prepare(
         `
         SELECT
-          p.id, p.person_name,
+          p.id, p.person_name, p.current_balance,
+          COUNT(t.id) AS tx_count,
           COALESCE(SUM(t.udhar_amount), 0) - COALESCE(SUM(t.received_amount), 0) AS bal
         FROM local_udhar_persons p
-        JOIN local_udhar_transactions t ON t.person_id = p.id
-        WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
+        LEFT JOIN local_udhar_transactions t
+          ON t.person_id = p.id
           AND DATE(t.entry_date) <= DATE(?)
+        WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
         GROUP BY p.id
       `
       )
-      .all(asOfDate) as Array<{ id: number; person_name: string; bal: number }>;
+      .all(asOfDate) as Array<{ id: number; person_name: string; current_balance: number; tx_count: number; bal: number }>;
 
     for (const r of luRows) {
-      if (Number(r.bal || 0) > 0.005) {
-        localUdharReceivables += round2(Number(r.bal));
+      const effectiveBal = Number(r.tx_count || 0) > 0
+        ? Number(r.bal || 0)
+        : !asOfDateInput
+        ? Number(r.current_balance || 0)
+        : 0;
+      if (effectiveBal > 0.005) {
+        const roundedBal = round2(effectiveBal);
+        localUdharReceivables += roundedBal;
+        localUdharPartyCount++;
+        customerParties.push({
+          account_id: 900000 + Number(r.id),
+          account_code: `LU-${String(r.id).padStart(3, '0')}`,
+          account_name: String(r.person_name || 'Local Udhar Party'),
+          balance: roundedBal,
+          source: 'Local Udhar Register',
+        });
       }
     }
   }
@@ -2197,8 +2194,8 @@ export function computeFinancialPositionAsOf(asOfDateInput?: string): FinancialP
     { key: 'cash_in_hand', label: 'Cash in Hand', category: 'Liquid Cash', amount: finalCashInHand, source: 'COA', notes: `${cashBankAccounts.filter((c) => c.account_group === 'Cash in Hand').length} active cash account(s)` },
     { key: 'bank_balances', label: 'Bank Balances', category: 'Bank & Liquidity', amount: finalBankBalances, source: 'COA', notes: `${cashBankAccounts.filter((c) => c.account_group !== 'Cash in Hand').length} active bank account(s)` },
     { key: 'inventory_stock', label: 'Inventory / Stock Value (WAC)', category: 'Current Assets', amount: finalInventoryValue, source: 'WAC_INVENTORY', notes: `${stockVal.inStockItems} items in stock (${stockVal.totalAvailablePacks.toLocaleString()} packs)` },
-    { key: 'customer_receivables', label: 'Customer Receivables (Ledger)', category: 'Receivables', amount: finalCustomerRecv, source: 'COA', notes: `${customerParties.length} customer account(s) with debit balance` },
-    { key: 'local_udhar_receivables', label: 'Local Udhar Receivables', category: 'Receivables', amount: finalLocalUdhar, source: 'MODULE', notes: 'Occasional local credit register' },
+    { key: 'customer_receivables', label: 'Customer Receivables (Ledger)', category: 'Receivables', amount: finalCustomerRecv, source: 'COA', notes: `${customerParties.filter((p) => p.source !== 'Local Udhar Register').length} customer account(s) with debit balance` },
+    { key: 'local_udhar_receivables', label: 'Local Udhar Receivables', category: 'Receivables', amount: finalLocalUdhar, source: 'MODULE', notes: `${localUdharPartyCount} active local udhar account(s)` },
     { key: 'supplier_advances', label: 'Supplier Advances', category: 'Receivables', amount: finalSupplierAdv, source: 'COA', notes: `${supplierAdvanceParties.length} supplier advance balance(s)` },
     { key: 'other_receivables', label: 'Other Receivables (Advance Tax / Loans / BC)', category: 'Receivables', amount: finalOtherRecv, source: 'MODULE', notes: 'Includes Advance Tax, Employee Advances & BC receivable' },
     { key: 'fixed_assets', label: 'Fixed Assets', category: 'Fixed Assets', amount: finalFixedAssets, source: 'REGISTER', notes: 'COA Fixed Assets + unlinked Asset Register' },

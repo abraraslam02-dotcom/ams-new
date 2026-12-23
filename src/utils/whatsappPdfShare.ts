@@ -89,9 +89,16 @@ export function triggerPdfDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
 }
 
+function truncateWhatsAppUriMessage(message?: string, maxChars = 1800): string {
+  const clean = String(message || '').trim();
+  if (!clean) return '';
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars - 3)}...`;
+}
+
 /**
- * Builds the direct WhatsApp Desktop protocol URI (whatsapp://send?...) so the OS opens
- * the installed WhatsApp app directly without opening Google Chrome or a browser chooser.
+ * Builds the direct WhatsApp protocol URI (whatsapp://send?...) so Desktop & Mobile
+ * open the installed WhatsApp app directly without opening a browser or OS share sheet.
  */
 export function buildWhatsAppDesktopUri(
   normalizedPhone?: string | null,
@@ -101,8 +108,9 @@ export function buildWhatsAppDesktopUri(
   if (normalizedPhone && normalizedPhone.trim()) {
     params.set('phone', normalizedPhone.trim());
   }
-  if (message && message.trim()) {
-    params.set('text', message);
+  const safeMessage = truncateWhatsAppUriMessage(message);
+  if (safeMessage) {
+    params.set('text', safeMessage);
   }
   const qs = params.toString();
   return qs ? `whatsapp://send?${qs}` : 'whatsapp://send';
@@ -121,8 +129,9 @@ export function buildWhatsAppWebUrl(
   if (normalizedPhone && normalizedPhone.trim()) {
     params.set('phone', normalizedPhone.trim());
   }
-  if (message && message.trim()) {
-    params.set('text', message);
+  const safeMessage = truncateWhatsAppUriMessage(message);
+  if (safeMessage) {
+    params.set('text', safeMessage);
   }
   const qs = params.toString();
   return qs ? `https://web.whatsapp.com/send?${qs}` : 'https://web.whatsapp.com/';
@@ -411,15 +420,9 @@ export async function generatePdfFromPrintElement(
 }
 
 /**
- * Shares a generated PDF File directly to WhatsApp:
- * 1. Primary (Direct PDF Attachment — Desktop & Mobile): Uses Web Share API Level 2
- *    (`navigator.share({ files: [file], title, text })`) on EVERY platform that supports
- *    file sharing (Windows 10/11 Edge & Chrome, macOS Safari & Chrome, Android, iOS).
- *    This attaches the actual PDF directly to WhatsApp without opening Chrome or requiring
- *    manual download & attach.
- * 2. Fallback (when OS file sharing is unavailable in the browser):
- *    Saves the PDF file automatically and opens installed WhatsApp Desktop directly via
- *    `whatsapp://send?...` (avoiding `https://wa.me/...` browser-selection prompts).
+ * Opens WhatsApp directly (`whatsapp://send?...`) for any shared document or report:
+ * - Downloads the generated PDF automatically so it is ready to attach if needed.
+ * - Immediately opens installed WhatsApp directly (no OS Share Picker, no browser/wa.me chooser).
  */
 export async function sharePdfFileViaWhatsApp(params: {
   file: File;
@@ -429,80 +432,11 @@ export async function sharePdfFileViaWhatsApp(params: {
   message: string;
   normalizedPhone?: string | null;
 }): Promise<DirectWhatsAppShareResult> {
-  const { file, blob, filename, title, message, normalizedPhone } = params;
+  const { blob, filename, message, normalizedPhone } = params;
   const webFallbackUrl = buildWhatsAppWebUrl(normalizedPhone, message);
 
-  const nav = navigator as Navigator & {
-    canShare?: (data?: ShareData) => boolean;
-  };
-
-  // 1. Direct native file sharing (works on desktop Windows/macOS AND mobile Android/iOS)
-  if (typeof nav.share === 'function' && typeof nav.canShare === 'function') {
-    let canShareFiles = false;
-    try {
-      canShareFiles = nav.canShare({ files: [file] });
-    } catch {
-      canShareFiles = false;
-    }
-
-    if (canShareFiles) {
-      try {
-        await nav.share({
-          title,
-          text: message,
-          files: [file],
-        });
-        return {
-          method: 'web_share_file',
-          filename,
-          webFallbackUrl,
-        };
-      } catch (err: unknown) {
-        // User explicitly cancelled the native Share Sheet -> exit cleanly, never open browser!
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          return {
-            method: 'cancelled',
-            filename,
-            webFallbackUrl,
-          };
-        }
-        // Try sharing file only if OS rejected combining text + files
-        try {
-          await nav.share({
-            title,
-            files: [file],
-          });
-          return {
-            method: 'web_share_file',
-            filename,
-            webFallbackUrl,
-          };
-        } catch (err2: unknown) {
-          if (err2 instanceof DOMException && err2.name === 'AbortError') {
-            return {
-              method: 'cancelled',
-              filename,
-              webFallbackUrl,
-            };
-          }
-          // Fall through to WhatsApp Desktop protocol fallback
-        }
-      }
-    }
-  }
-
-  // 2. Simplest Desktop Fallback when OS Web Share with files is not supported:
-  //    Save the generated PDF + invoke whatsapp:// protocol directly (NO Chrome/browser picker!).
   try {
-    const objectUrl = URL.createObjectURL(blob);
-    const downloadLink = document.createElement('a');
-    downloadLink.href = objectUrl;
-    downloadLink.download = filename;
-    downloadLink.style.display = 'none';
-    document.body.appendChild(downloadLink);
-    downloadLink.click();
-    document.body.removeChild(downloadLink);
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+    triggerPdfDownload(blob, filename);
   } catch {
     // ignore download error
   }

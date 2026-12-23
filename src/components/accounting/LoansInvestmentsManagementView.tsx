@@ -198,7 +198,17 @@ export function LoansInvestmentsManagementView() {
 
   const cashBankAccounts = accounts.filter((a: any) => {
     const grp = getAccGroup(a);
-    return grp === 'Cash in Hand' || grp === 'Bank';
+    const code = getAccCode(a).toUpperCase();
+    return (
+      grp === 'Cash in Hand' ||
+      grp === 'Bank' ||
+      grp === 'Bank Accounts' ||
+      code === '1010' ||
+      code === 'FIN-1010' ||
+      code === '1020' ||
+      code === 'FIN-1020' ||
+      code === 'FIN-1021'
+    );
   });
 
   const handleAddRf = async (e: React.FormEvent) => {

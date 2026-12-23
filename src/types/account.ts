@@ -73,6 +73,7 @@ export interface Account {
   assigned_salesman_name: string | null;
   credit_limit: number;
   is_system_account: number;
+  is_local_udhar?: number;
   status: 'Active' | 'Inactive';
   notes: string | null;
   sub_accounts_count?: number;
@@ -106,6 +107,7 @@ export interface AccountFormData {
   assigned_salesman_id: number | null;
   assigned_salesman_name: string;
   credit_limit: number;
+  is_local_udhar?: number | boolean;
   status: 'Active' | 'Inactive';
   notes: string;
 }

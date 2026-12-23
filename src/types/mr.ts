@@ -6,6 +6,12 @@ export interface MedicalRepresentative {
   whatsapp_number?: string | null;
   principal_id?: number | null;
   default_principal_name?: string | null;
+  manager_id?: number | null;
+  manager_code?: string | null;
+  manager_name?: string | null;
+  manager_designation?: string | null;
+  manager_territory?: string | null;
+  manager_chain?: string | null;
   joining_date: string;
   status: 'Active' | 'Inactive';
   remarks?: string | null;
@@ -125,6 +131,12 @@ export interface MRPerformanceRow {
   excessValue: number;
   excessQty: number;
   requiredDailyAvgValue: number;
+  managerId?: number | null;
+  managerCode?: string | null;
+  managerName?: string | null;
+  managerDesignation?: string | null;
+  managerTerritory?: string | null;
+  managerChain?: string | null;
   rank?: number;
 }
 
@@ -241,4 +253,95 @@ export interface MRAuditLog {
   entity_id?: string;
   details_json?: string;
   created_at: string;
+}
+
+export interface MRManager {
+  id: number;
+  manager_code: string;
+  manager_name: string;
+  designation: string;
+  hierarchy_level: number;
+  mobile_number: string;
+  whatsapp_number?: string | null;
+  email?: string | null;
+  principal_id?: number | null;
+  principal_name?: string | null;
+  territory?: string | null;
+  parent_manager_id?: number | null;
+  parent_manager_name?: string | null;
+  parent_manager_code?: string | null;
+  parent_manager_designation?: string | null;
+  manager_chain?: string | null;
+  joining_date: string;
+  status: 'Active' | 'Inactive';
+  remarks?: string | null;
+  direct_sub_managers_count?: number;
+  total_sub_managers_count?: number;
+  direct_mrs_count?: number;
+  active_direct_mrs_count?: number;
+  total_team_mrs_count?: number;
+  active_team_mrs_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface MRManagerTeamMember {
+  id: number;
+  mr_code: string;
+  mr_name: string;
+  mobile_number: string;
+  whatsapp_number?: string | null;
+  status: string;
+  manager_id?: number | null;
+  default_principal_name?: string | null;
+  todaySalesValue: number;
+  mtdSalesValue: number;
+  monthlyTargetValue: number;
+  pendingTargetValue: number;
+  mtdNetQty: number;
+  valueAchievementPercent: number | null;
+}
+
+export interface MRManagerHierarchyNode extends MRManager {
+  directMRs: MRManagerTeamMember[];
+  subManagers: MRManagerHierarchyNode[];
+  directMRsCount: number;
+  subManagersCount: number;
+  totalTeamMRsCount: number;
+  activeTeamMRsCount: number;
+  teamTodaySales: number;
+  teamActualSales: number;
+  teamTargetValue: number;
+  teamPendingTarget: number;
+  teamQtySold: number;
+  teamAchievementPercent: number | null;
+}
+
+export interface MRManagerPerformanceRow {
+  managerId: number;
+  managerCode: string;
+  managerName: string;
+  designation: string;
+  hierarchyLevel: number;
+  territory: string;
+  principalId?: number | null;
+  principalName: string;
+  mobileNumber: string;
+  whatsappNumber?: string | null;
+  parentManagerName?: string | null;
+  parentManagerDesignation?: string | null;
+  managerChain?: string | null;
+  directMRsCount: number;
+  totalTeamMRsCount: number;
+  subManagersCount: number;
+  todaySalesValue: number;
+  mtdSalesValue: number;
+  mtdReturnVal: number;
+  mtdNetQty: number;
+  monthlyTargetValue: number;
+  pendingTargetValue: number;
+  achievementPercent: number | null;
+  requiredDailyAvgValue: number;
+  rank: number;
+  teamMRs: Array<MRPerformanceRow & { isDirect: boolean }>;
 }

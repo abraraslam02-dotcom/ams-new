@@ -5,6 +5,7 @@ import {
   addDaysToIsoDate,
   formatPKR,
   formatAppDate,
+  formatAppDateTime,
 } from '../../utils/formatters';
 import {
   ShoppingCart,
@@ -20,7 +21,6 @@ import {
   RefreshCw,
   Users,
   FileText,
-  ArrowRight,
   Filter,
   Activity,
   ShieldAlert,
@@ -29,10 +29,18 @@ import {
   Sparkles,
   Receipt,
   CreditCard,
-  Layers,
+  HardDrive,
+  CheckCircle2,
+  X,
 } from 'lucide-react';
 import { NavTabId } from '../layout/Sidebar';
 import { api } from '../../services/api';
+import {
+  HOURLY_BACKUP_EVENT,
+  loadLocalHourlyBackupState,
+  runDDriveBackupJob,
+  type HourlyBackupState,
+} from '../../utils/hourlyBackupManager';
 
 const DashboardCharts = React.lazy(() => import('./DashboardCharts'));
 import Colorful3DDigitalClock from '../dashboard/Colorful3DDigitalClock';
@@ -157,6 +165,7 @@ interface Tilt3DCardProps {
   onClick?: () => void;
   reducedMotion: boolean;
   className?: string;
+  style?: React.CSSProperties;
 }
 
 const Tilt3DCard: React.FC<Tilt3DCardProps> = ({
@@ -164,6 +173,7 @@ const Tilt3DCard: React.FC<Tilt3DCardProps> = ({
   onClick,
   reducedMotion,
   className = '',
+  style,
 }) => {
   const [tilt, setTilt] = useState<{ rx: number; ry: number; mx: number; my: number; active: boolean }>({
     rx: 0,
@@ -180,8 +190,8 @@ const Tilt3DCard: React.FC<Tilt3DCardProps> = ({
     const px = (e.clientX - rect.left) / rect.width;
     const py = (e.clientY - rect.top) / rect.height;
     setTilt({
-      rx: (0.5 - py) * 7,
-      ry: (px - 0.5) * 8,
+      rx: (0.5 - py) * 4.5,
+      ry: (px - 0.5) * 5.5,
       mx: px * 100,
       my: py * 100,
       active: true,
@@ -196,7 +206,7 @@ const Tilt3DCard: React.FC<Tilt3DCardProps> = ({
 
   const transformStyle =
     !reducedMotion && tilt.active
-      ? `perspective(1100px) rotateX(${tilt.rx.toFixed(2)}deg) rotateY(${tilt.ry.toFixed(2)}deg) translateY(-3px)`
+      ? `perspective(1100px) rotateX(${tilt.rx.toFixed(2)}deg) rotateY(${tilt.ry.toFixed(2)}deg) translateY(-2px)`
       : 'perspective(1100px) rotateX(0deg) rotateY(0deg) translateY(0px)';
 
   return (
@@ -206,8 +216,12 @@ const Tilt3DCard: React.FC<Tilt3DCardProps> = ({
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
       style={{
+        ...style,
+        borderColor: tilt.active ? 'var(--app-primary-border)' : style?.borderColor || 'var(--app-border)',
         transform: transformStyle,
-        transition: reducedMotion ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease, border-color 220ms ease',
+        transition: reducedMotion
+          ? 'none'
+          : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease, border-color 200ms ease',
       }}
       className={`relative overflow-hidden text-left cursor-pointer will-change-transform ${className}`}
     >
@@ -216,7 +230,7 @@ const Tilt3DCard: React.FC<Tilt3DCardProps> = ({
           aria-hidden="true"
           className="pointer-events-none absolute inset-0"
           style={{
-            background: `radial-gradient(240px circle at ${tilt.mx}% ${tilt.my}%, rgba(34,211,238,0.16), transparent 65%)`,
+            background: `radial-gradient(220px circle at ${tilt.mx}% ${tilt.my}%, var(--app-primary-soft), transparent 70%)`,
           }}
         />
       )}
@@ -260,6 +274,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [data, setData] = useState<any | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [backupState, setBackupState] = useState<HourlyBackupState>(loadLocalHourlyBackupState);
+  const [backupRunning, setBackupRunning] = useState<boolean>(false);
+  const [backupNotice, setBackupNotice] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const onHourlyUpdated = (e: Event) => {
+      const custom = e as CustomEvent<HourlyBackupState>;
+      if (custom?.detail) setBackupState(custom.detail);
+    };
+    window.addEventListener(HOURLY_BACKUP_EVENT, onHourlyUpdated);
+    return () => window.removeEventListener(HOURLY_BACKUP_EVENT, onHourlyUpdated);
+  }, []);
+
+  const handleQuickBackup = useCallback(async () => {
+    if (backupRunning) return;
+    setBackupRunning(true);
+    setBackupNotice(null);
+    try {
+      const res = await runDDriveBackupJob({ isAuto: false });
+      setBackupNotice({
+        type: res.success ? 'success' : 'error',
+        message: res.message,
+      });
+    } finally {
+      setBackupRunning(false);
+    }
+  }, [backupRunning]);
 
   const toggleReducedMotion = () => {
     setReducedMotion((prev) => {
@@ -383,7 +427,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   );
 
   // 8 Required Summary Cards
-  const summaryCardsList = [
+  const summaryCardsList: Array<{
+    id: string;
+    title: string;
+    numValue: number;
+    isCurrency: boolean;
+    subLabel: string;
+    delta: { pct: number; positive: boolean } | null;
+    deltaLabel: string;
+    icon: React.ComponentType<{ className?: string }>;
+    iconStyle: React.CSSProperties;
+    targetTab: NavTabId;
+  }> = [
     {
       id: 'today-sales',
       title: "Today's Sales",
@@ -393,9 +448,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: salesDelta,
       deltaLabel: 'vs yesterday',
       icon: ShoppingCart,
-      iconTone: 'from-cyan-500/25 to-blue-600/25 border-cyan-400/35 text-cyan-300',
-      glowTone: 'hover:border-cyan-400/45 hover:shadow-[0_22px_45px_-18px_rgba(34,211,238,0.42)]',
-      targetTab: 'sales-register' as NavTabId,
+      iconStyle: {
+        background: 'var(--app-primary-soft)',
+        borderColor: 'var(--app-primary-border)',
+        color: 'var(--app-primary)',
+      },
+      targetTab: 'sales-register',
     },
     {
       id: 'today-purchase',
@@ -406,9 +464,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: purchasesDelta,
       deltaLabel: 'vs yesterday',
       icon: ShoppingBag,
-      iconTone: 'from-blue-500/25 to-indigo-600/25 border-blue-400/35 text-blue-300',
-      glowTone: 'hover:border-blue-400/45 hover:shadow-[0_22px_45px_-18px_rgba(59,130,246,0.42)]',
-      targetTab: 'purchase-history' as NavTabId,
+      iconStyle: {
+        background: 'var(--app-secondary-soft)',
+        borderColor: 'var(--app-border-strong)',
+        color: 'var(--app-secondary)',
+      },
+      targetTab: 'purchase-history',
     },
     {
       id: 'today-profit',
@@ -419,12 +480,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: profitDelta,
       deltaLabel: 'vs yesterday',
       icon: TrendingUp,
-      iconTone:
+      iconStyle:
         Number(cards.todayGrossProfit || 0) >= 0
-          ? 'from-teal-500/25 to-cyan-600/25 border-teal-400/35 text-teal-300'
-          : 'from-rose-500/25 to-orange-600/25 border-rose-400/35 text-rose-300',
-      glowTone: 'hover:border-teal-400/45 hover:shadow-[0_22px_45px_-18px_rgba(20,184,166,0.4)]',
-      targetTab: 'sales-profit-report' as NavTabId,
+          ? { background: '#ecfdf5', borderColor: '#a7f3d0', color: '#047857' }
+          : { background: '#fff1f2', borderColor: '#fecdd3', color: '#be123c' },
+      targetTab: 'sales-profit-report',
     },
     {
       id: 'cash-in-hand',
@@ -435,9 +495,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: null,
       deltaLabel: '',
       icon: Wallet,
-      iconTone: 'from-sky-500/25 to-cyan-600/25 border-sky-400/35 text-sky-300',
-      glowTone: 'hover:border-sky-400/45 hover:shadow-[0_22px_45px_-18px_rgba(56,189,248,0.4)]',
-      targetTab: 'cash-book-unified' as NavTabId,
+      iconStyle: {
+        background: 'var(--app-primary-soft)',
+        borderColor: 'var(--app-primary-border)',
+        color: 'var(--app-primary)',
+      },
+      targetTab: 'cash-book-unified',
     },
     {
       id: 'customer-receivables',
@@ -451,9 +514,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: null,
       deltaLabel: '',
       icon: ArrowDownLeft,
-      iconTone: 'from-amber-500/25 to-orange-600/25 border-amber-400/35 text-amber-300',
-      glowTone: 'hover:border-amber-400/45 hover:shadow-[0_22px_45px_-18px_rgba(245,158,11,0.35)]',
-      targetTab: 'local-udhar-register' as NavTabId,
+      iconStyle: { background: '#fffbeb', borderColor: '#fde68a', color: '#b45309' },
+      targetTab: 'local-udhar-register',
     },
     {
       id: 'supplier-payables',
@@ -464,9 +526,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: null,
       deltaLabel: '',
       icon: ArrowUpRight,
-      iconTone: 'from-rose-500/25 to-pink-600/25 border-rose-400/35 text-rose-300',
-      glowTone: 'hover:border-rose-400/45 hover:shadow-[0_22px_45px_-18px_rgba(244,63,94,0.35)]',
-      targetTab: 'aging-payables' as NavTabId,
+      iconStyle: { background: '#fff1f2', borderColor: '#fecdd3', color: '#be123c' },
+      targetTab: 'aging-payables',
     },
     {
       id: 'stock-valuation',
@@ -477,9 +538,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: null,
       deltaLabel: '',
       icon: Vault,
-      iconTone: 'from-indigo-500/25 to-blue-600/25 border-indigo-400/35 text-indigo-300',
-      glowTone: 'hover:border-indigo-400/45 hover:shadow-[0_22px_45px_-18px_rgba(99,102,241,0.4)]',
-      targetTab: 'stock-valuation' as NavTabId,
+      iconStyle: {
+        background: 'var(--app-secondary-soft)',
+        borderColor: 'var(--app-border-strong)',
+        color: 'var(--app-secondary)',
+      },
+      targetTab: 'stock-valuation',
     },
     {
       id: 'total-items',
@@ -490,9 +554,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       delta: null,
       deltaLabel: '',
       icon: Package,
-      iconTone: 'from-cyan-500/25 to-teal-600/25 border-cyan-400/35 text-cyan-200',
-      glowTone: 'hover:border-cyan-400/45 hover:shadow-[0_22px_45px_-18px_rgba(34,211,238,0.38)]',
-      targetTab: 'items-master' as NavTabId,
+      iconStyle: {
+        background: 'var(--app-primary-soft)',
+        borderColor: 'var(--app-primary-border)',
+        color: 'var(--app-primary)',
+      },
+      targetTab: 'items-master',
     },
   ];
 
@@ -505,7 +572,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       isCurrency: false,
       detail: 'Below reorder level',
       icon: AlertTriangle,
-      tone: 'border-amber-400/30 text-amber-300 bg-amber-500/10',
+      tone: 'border-amber-200 text-amber-700 bg-amber-50',
       targetTab: 'low-stock' as NavTabId,
     },
     {
@@ -515,7 +582,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       isCurrency: false,
       detail: 'Zero available units',
       icon: ShieldAlert,
-      tone: 'border-rose-400/30 text-rose-300 bg-rose-500/10',
+      tone: 'border-rose-200 text-rose-700 bg-rose-50',
       targetTab: 'low-stock' as NavTabId,
     },
     {
@@ -525,7 +592,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       isCurrency: false,
       detail: 'Expiring within 90 days',
       icon: Clock,
-      tone: 'border-orange-400/30 text-orange-300 bg-orange-500/10',
+      tone: 'border-orange-200 text-orange-700 bg-orange-50',
       targetTab: 'near-expiry' as NavTabId,
     },
     {
@@ -535,7 +602,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       isCurrency: false,
       detail: 'Past expiry date in stock',
       icon: Ban,
-      tone: 'border-red-400/35 text-red-300 bg-red-500/12',
+      tone: 'border-red-200 text-red-700 bg-red-50',
       targetTab: 'expired-items' as NavTabId,
     },
     {
@@ -545,53 +612,69 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       isCurrency: true,
       detail: `Retail: ${formatPKR(Number(cards.totalStockValuationRetail || 0))}`,
       icon: Vault,
-      tone: 'border-cyan-400/35 text-cyan-300 bg-cyan-500/12',
+      tone: 'border-[var(--app-primary-border)] text-[var(--app-primary)] bg-[var(--app-primary-soft)]',
       targetTab: 'stock-valuation' as NavTabId,
     },
   ];
 
-  const glassSurface =
-    'relative rounded-2xl bg-[#0b1530]/85 backdrop-blur-md border border-cyan-400/18 shadow-[0_20px_45px_-22px_rgba(6,182,212,0.32),inset_0_1px_0_0_rgba(165,243,252,0.14)] overflow-hidden';
+  const surfaceStyle: React.CSSProperties = {
+    background: 'var(--app-surface)',
+    borderColor: 'var(--app-border)',
+  };
+
+  const surfaceHeaderStyle: React.CSSProperties = {
+    background: 'var(--app-surface-alt)',
+    borderColor: 'var(--app-divider)',
+  };
+
+  const tableHeadStyle: React.CSSProperties = {
+    background: 'var(--app-table-head-bg)',
+    borderColor: 'var(--app-divider)',
+    color: 'var(--app-text-muted)',
+  };
+
+  const surfaceCls =
+    'relative rounded-2xl border shadow-[0_1px_3px_rgba(15,23,42,0.04)] overflow-hidden';
 
   const transitionCls = reducedMotion ? '' : 'transition-all duration-200';
 
   return (
-    <div className="relative -mx-2 sm:-mx-3 md:-mx-4 -mt-2 px-3 sm:px-5 pt-4 pb-12 min-h-full bg-[#060b19] text-slate-100 rounded-2xl overflow-hidden">
-      {/* Subtle 3D Pharmaceutical Spatial Ambient Lighting */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 overflow-hidden"
-      >
-        <div
-          className="absolute -top-28 -left-24 w-[480px] h-[480px] rounded-full opacity-25 blur-3xl"
-          style={{ background: 'radial-gradient(circle, rgba(37,99,235,0.55), transparent 70%)' }}
-        />
-        <div
-          className="absolute top-40 -right-24 w-[420px] h-[420px] rounded-full opacity-20 blur-3xl"
-          style={{ background: 'radial-gradient(circle, rgba(6,182,212,0.55), transparent 70%)' }}
-        />
-        <div
-          className="absolute inset-0 opacity-[0.06]"
-          style={{
-            backgroundImage:
-              'linear-gradient(to right, rgba(34,211,238,0.4) 1px, transparent 1px), linear-gradient(to bottom, rgba(34,211,238,0.4) 1px, transparent 1px)',
-            backgroundSize: '44px 44px',
-          }}
-        />
-      </div>
-
-      <div className="relative z-10 space-y-5">
+    <div
+      className="relative pb-10 min-h-full"
+      style={{ color: 'var(--app-text)' }}
+    >
+      <div className="space-y-4">
         {/* TOP COMMAND HEADER */}
-        <div className={`${glassSurface} p-4 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3`}>
+        <div
+          className={`${surfaceCls} p-4 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3`}
+          style={{
+            background:
+              'linear-gradient(135deg, var(--app-hero-from) 0%, var(--app-hero-via) 55%, var(--app-hero-to) 100%)',
+            borderColor: 'var(--app-hero-border)',
+          }}
+        >
           <div className="flex flex-wrap items-center gap-3.5">
-            <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-blue-600/35 to-cyan-500/25 border border-cyan-400/40 text-cyan-300 flex items-center justify-center shrink-0 shadow-[0_0_24px_rgba(34,211,238,0.28)]">
+            <div
+              className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0"
+              style={{
+                background: 'var(--app-primary-soft)',
+                borderColor: 'var(--app-primary-border)',
+                color: 'var(--app-primary)',
+              }}
+            >
               <Activity className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-extrabold tracking-tight text-white">
+              <h2
+                className="text-base font-extrabold tracking-tight"
+                style={{ color: 'var(--app-text)' }}
+              >
                 ABRAR MEDICAL STORE DAULATOUR
               </h2>
-              <p className="text-xs text-slate-400 mt-0.5 font-mono">
+              <p
+                className="text-xs mt-0.5 font-mono"
+                style={{ color: 'var(--app-text-muted)' }}
+              >
                 {startDate} to {endDate}
                 {data?.offline ? ' · Offline IndexedDB Mode' : ' · Local SQLite Ledger'}
               </p>
@@ -601,7 +684,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Date Range Presets */}
-            <div className="flex flex-wrap items-center bg-[#071024] p-1 rounded-xl border border-cyan-400/18 gap-0.5">
+            <div
+              className="flex flex-wrap items-center p-1 rounded-xl border gap-0.5"
+              style={{
+                background: 'var(--app-preset-track)',
+                borderColor: 'var(--app-border)',
+              }}
+            >
               {(
                 [
                   { id: 'today', label: 'Today' },
@@ -612,25 +701,39 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   { id: 'this_year', label: 'This Year' },
                   { id: 'custom', label: 'Custom' },
                 ] as Array<{ id: DatePreset; label: string }>
-              ).map((btn) => (
-                <button
-                  key={btn.id}
-                  type="button"
-                  onClick={() => handleSelectPreset(btn.id)}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${transitionCls} ${
-                    preset === btn.id
-                      ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-[0_0_16px_rgba(34,211,238,0.3)]'
-                      : 'text-slate-400 hover:text-cyan-200 hover:bg-white/5'
-                  }`}
-                >
-                  {btn.label}
-                </button>
-              ))}
+              ).map((btn) => {
+                const active = preset === btn.id;
+                return (
+                  <button
+                    key={btn.id}
+                    type="button"
+                    onClick={() => handleSelectPreset(btn.id)}
+                    style={
+                      active
+                        ? {
+                            background: 'var(--app-surface)',
+                            color: 'var(--app-primary)',
+                            boxShadow: '0 1px 2px rgba(15,23,42,0.08)',
+                          }
+                        : { color: 'var(--app-text-muted)' }
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${transitionCls}`}
+                  >
+                    {btn.label}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Custom Dates */}
-            <div className="flex items-center gap-1.5 bg-[#071024] px-2.5 py-1.5 rounded-xl border border-cyan-400/18">
-              <Filter className="w-3.5 h-3.5 text-cyan-400/80" />
+            <div
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border"
+              style={{
+                background: 'var(--app-surface)',
+                borderColor: 'var(--app-border)',
+              }}
+            >
+              <Filter className="w-3.5 h-3.5" style={{ color: 'var(--app-primary)' }} />
               <input
                 type="date"
                 value={startDate}
@@ -639,9 +742,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   setStartDate(e.target.value);
                 }}
                 aria-label="Start date"
-                className="text-xs font-mono text-slate-200 bg-transparent focus:outline-none [color-scheme:dark]"
+                className="text-xs font-mono bg-transparent focus:outline-none [color-scheme:light]"
+                style={{ color: 'var(--app-text)' }}
               />
-              <span className="text-slate-500 text-xs">to</span>
+              <span className="text-xs" style={{ color: 'var(--app-text-subtle)' }}>
+                to
+              </span>
               <input
                 type="date"
                 value={endDate}
@@ -650,7 +756,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   setEndDate(e.target.value);
                 }}
                 aria-label="End date"
-                className="text-xs font-mono text-slate-200 bg-transparent focus:outline-none [color-scheme:dark]"
+                className="text-xs font-mono bg-transparent focus:outline-none [color-scheme:light]"
+                style={{ color: 'var(--app-text)' }}
               />
             </div>
 
@@ -660,14 +767,54 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               onClick={toggleReducedMotion}
               aria-pressed={reducedMotion}
               title="Toggle subtle 3D perspective & motion effects"
-              className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${transitionCls} ${
+              style={
                 reducedMotion
-                  ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
-                  : 'bg-[#071024] border-cyan-400/18 text-slate-300 hover:border-cyan-400/40 hover:text-cyan-200'
-              }`}
+                  ? {
+                      background: 'var(--app-primary-soft)',
+                      borderColor: 'var(--app-primary-border)',
+                      color: 'var(--app-primary)',
+                    }
+                  : {
+                      background: 'var(--app-surface)',
+                      borderColor: 'var(--app-border)',
+                      color: 'var(--app-text-muted)',
+                    }
+              }
+              className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${transitionCls}`}
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>{reducedMotion ? 'Reduced Motion: On' : '3D Motion'}</span>
+            </button>
+
+            {/* Quick D: Backup Shortcut */}
+            <button
+              type="button"
+              onClick={() => void handleQuickBackup()}
+              disabled={backupRunning}
+              title={
+                backupState.lastRunAt
+                  ? `Backup to D: • Last: ${formatAppDateTime(backupState.lastRunAt)}${
+                      backupState.enabled ? ` • Auto every ${backupState.intervalMinutes} min` : ''
+                    }`
+                  : 'Create verified backup to D: drive'
+              }
+              style={{
+                background:
+                  'linear-gradient(135deg, var(--app-primary) 0%, var(--app-primary-2) 100%)',
+                color: 'var(--app-primary-text)',
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm hover:opacity-95 cursor-pointer disabled:opacity-60 ${transitionCls}`}
+            >
+              <HardDrive
+                className={`w-3.5 h-3.5 ${backupRunning && !reducedMotion ? 'animate-pulse' : ''}`}
+              />
+              <span>{backupRunning ? 'Backing up...' : 'Backup Now'}</span>
+              {backupState.enabled && !backupRunning && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-white/90 ring-2 ring-white/40 shrink-0"
+                  title={`Auto backup ON (every ${backupState.intervalMinutes} min)`}
+                />
+              )}
             </button>
 
             {/* Refresh */}
@@ -675,90 +822,76 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               type="button"
               onClick={() => fetchAnalytics(startDate, endDate)}
               disabled={loading}
-              className={`px-3 py-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white text-xs font-bold flex items-center gap-1.5 shadow-[0_0_20px_rgba(34,211,238,0.28)] cursor-pointer disabled:opacity-60 ${transitionCls}`}
+              style={{
+                background: 'var(--app-surface)',
+                borderColor: 'var(--app-border-strong)',
+                color: 'var(--app-text)',
+              }}
+              className={`px-3 py-1.5 rounded-xl border hover:bg-[var(--app-surface-hover)] text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${transitionCls}`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading && !reducedMotion ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loading && !reducedMotion ? 'animate-spin' : ''}`}
+                style={{ color: 'var(--app-primary)' }}
+              />
               <span>Refresh</span>
             </button>
           </div>
         </div>
 
-        {/* QUICK OPERATIONAL SHORTCUTS */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          {[
-            {
-              label: 'New Sales Invoice',
-              tab: 'sales-pos' as NavTabId,
-              icon: ShoppingCart,
-              primary: true,
-            },
-            {
-              label: 'New Purchase Bill',
-              tab: 'purchases-bill' as NavTabId,
-              icon: ShoppingBag,
-              primary: false,
-            },
-            {
-              label: 'Cash Book Entry',
-              tab: 'cash-book-unified' as NavTabId,
-              icon: Wallet,
-              primary: false,
-            },
-            {
-              label: 'Item Master',
-              tab: 'items-master' as NavTabId,
-              icon: Package,
-              primary: false,
-            },
-            {
-              label: 'Party Ledgers',
-              tab: 'party-ledger' as NavTabId,
-              icon: Users,
-              primary: false,
-            },
-            {
-              label: 'Crosstab & Analytics',
-              tab: 'crosstab-analytics' as NavTabId,
-              icon: Layers,
-              primary: false,
-            },
-          ].map((action) => {
-            const Icon = action.icon;
-            return (
+        {backupNotice && (
+          <div
+            className={`p-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 ${
+              backupNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border-rose-200 text-rose-900'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {backupNotice.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+              )}
+              <span className="truncate">{backupNotice.message}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
               <button
-                key={action.tab}
                 type="button"
-                onClick={() => onSelectTab(action.tab)}
-                className={`flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-bold cursor-pointer ${transitionCls} ${
-                  action.primary
-                    ? 'bg-gradient-to-r from-blue-600 to-cyan-500 hover:from-blue-500 hover:to-cyan-400 text-white shadow-[0_10px_25px_-10px_rgba(34,211,238,0.6)]'
-                    : 'bg-[#0b1530]/85 hover:bg-[#101f44] text-slate-200 border border-cyan-400/18 hover:border-cyan-400/40'
+                onClick={() => onSelectTab('backup-restore')}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer border ${
+                  backupNotice.type === 'success'
+                    ? 'bg-white border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                    : 'bg-white border-rose-200 text-rose-800 hover:bg-rose-100'
                 }`}
               >
-                <span className="flex items-center gap-2 truncate">
-                  <Icon className={`w-4 h-4 shrink-0 ${action.primary ? 'text-white' : 'text-cyan-300'}`} />
-                  <span className="truncate">{action.label}</span>
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                Schedule Settings
               </button>
-            );
-          })}
-        </div>
+              <button
+                type="button"
+                onClick={() => setBackupNotice(null)}
+                aria-label="Dismiss backup notice"
+                className="p-1 rounded-lg hover:bg-black/5 text-slate-500 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {error && (
-          <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-400/40 text-rose-200 text-xs font-medium flex items-center justify-between">
+          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs font-medium flex items-center justify-between">
             <span>Unable to refresh analytics: {error}</span>
             <button
               type="button"
               onClick={() => fetchAnalytics(startDate, endDate)}
-              className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+              className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold cursor-pointer"
             >
               Retry
             </button>
           </div>
         )}
 
-        {/* 8 FLOATING 3D SUMMARY CARDS */}
+        {/* 8 SUMMARY KPI CARDS */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           {summaryCardsList.map((card) => {
             const Icon = card.icon;
@@ -767,14 +900,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 key={card.id}
                 onClick={() => onSelectTab(card.targetTab)}
                 reducedMotion={reducedMotion}
-                className={`rounded-2xl bg-gradient-to-br from-[#0e1b3b]/95 via-[#0a132c]/95 to-[#070e21]/95 backdrop-blur-md border border-cyan-400/20 p-4 shadow-[0_18px_40px_-20px_rgba(6,182,212,0.38),inset_0_1px_0_0_rgba(165,243,252,0.18)] flex flex-col justify-between group ${card.glowTone}`}
+                style={surfaceStyle}
+                className="rounded-2xl border p-4 shadow-[0_1px_3px_rgba(15,23,42,0.04)] hover:shadow-[0_10px_24px_-12px_rgba(15,23,42,0.14)] flex flex-col justify-between group"
               >
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="min-w-0">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
+                    <span
+                      className="text-[11px] font-bold uppercase tracking-wider block"
+                      style={{ color: 'var(--app-text-subtle)' }}
+                    >
                       {card.title}
                     </span>
-                    <div className="text-xl font-extrabold text-white mt-1.5 tracking-tight">
+                    <div
+                      className="text-xl font-extrabold mt-1.5 tracking-tight"
+                      style={{ color: 'var(--app-text)' }}
+                    >
                       <AnimatedMetric
                         value={card.numValue}
                         isCurrency={card.isCurrency}
@@ -783,18 +923,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </div>
                   </div>
                   <div
-                    className={`w-10 h-10 rounded-xl bg-gradient-to-br border flex items-center justify-center shrink-0 shadow-[0_8px_20px_-8px_rgba(34,211,238,0.45)] ${card.iconTone}`}
+                    className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0"
+                    style={card.iconStyle}
                   >
                     <Icon className="w-4 h-4" />
                   </div>
                 </div>
 
-                <div className="mt-3.5 pt-2.5 border-t border-cyan-400/12 flex items-center justify-between gap-2 text-[11px]">
-                  <span className="text-slate-400 truncate">{card.subLabel}</span>
+                <div
+                  className="mt-3.5 pt-2.5 border-t flex items-center justify-between gap-2 text-[11px]"
+                  style={{ borderColor: 'var(--app-divider)' }}
+                >
+                  <span className="truncate" style={{ color: 'var(--app-text-muted)' }}>
+                    {card.subLabel}
+                  </span>
                   {card.delta ? (
                     <span
                       className={`inline-flex items-center gap-0.5 font-mono font-bold shrink-0 tabular-nums ${
-                        card.delta.positive ? 'text-cyan-300' : 'text-rose-300'
+                        card.delta.positive ? 'text-emerald-700' : 'text-rose-700'
                       }`}
                     >
                       {card.delta.positive ? (
@@ -806,7 +952,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       {card.delta.pct}% {card.deltaLabel}
                     </span>
                   ) : (
-                    <span className="text-cyan-300/80 group-hover:text-cyan-200 font-semibold shrink-0">
+                    <span
+                      className="font-semibold shrink-0 group-hover:translate-x-0.5 transition-transform"
+                      style={{ color: 'var(--app-primary)' }}
+                    >
                       Open →
                     </span>
                   )}
@@ -820,10 +969,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <Suspense
           fallback={
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-              <div className={`${glassSurface} h-72 p-4 flex items-center justify-center text-xs text-cyan-300/70`}>
+              <div
+                className={`${surfaceCls} h-72 p-4 flex items-center justify-center text-xs`}
+                style={{ ...surfaceStyle, color: 'var(--app-text-muted)' }}
+              >
                 Loading interactive analytics charts...
               </div>
-              <div className={`${glassSurface} h-72 p-4 flex items-center justify-center text-xs text-cyan-300/70`}>
+              <div
+                className={`${surfaceCls} h-72 p-4 flex items-center justify-center text-xs`}
+                style={{ ...surfaceStyle, color: 'var(--app-text-muted)' }}
+              >
                 Preparing database series...
               </div>
             </div>
@@ -839,23 +994,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </Suspense>
 
         {/* INVENTORY INTELLIGENCE SECTION */}
-        <div className={glassSurface}>
-          <div className="px-4 py-3.5 border-b border-cyan-400/12 flex flex-wrap items-center justify-between gap-3 bg-gradient-to-r from-[#0e1c3f]/75 to-transparent">
+        <div className={surfaceCls} style={surfaceStyle}>
+          <div
+            className="px-4 py-3.5 border-b flex flex-wrap items-center justify-between gap-3"
+            style={surfaceHeaderStyle}
+          >
             <div className="flex items-center gap-2.5">
-              <span className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-400/30 text-cyan-300 flex items-center justify-center">
+              <span
+                className="w-8 h-8 rounded-lg border flex items-center justify-center"
+                style={{
+                  background: 'var(--app-primary-soft)',
+                  borderColor: 'var(--app-primary-border)',
+                  color: 'var(--app-primary)',
+                }}
+              >
                 <Package className="w-4 h-4" />
               </span>
               <div>
-                <h3 className="text-sm font-bold text-slate-100 tracking-tight">
+                <h3
+                  className="text-sm font-bold tracking-tight"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Inventory Status & Stock Risk Matrix
                 </h3>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px]" style={{ color: 'var(--app-text-subtle)' }}>
                   Click any inventory metric or alert row to open the full pharmacy report
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center bg-[#071024] p-0.5 rounded-lg border border-cyan-400/20">
+            <div
+              className="flex flex-wrap items-center p-0.5 rounded-lg border"
+              style={{
+                background: 'var(--app-preset-track)',
+                borderColor: 'var(--app-border)',
+              }}
+            >
               {(
                 [
                   { id: 'low_stock', label: `Low / Out (${tables.lowStockItems.length})` },
@@ -863,20 +1037,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   { id: 'expired', label: `Expired (${tables.expiredItems?.length || 0})` },
                   { id: 'slow_moving', label: `Slow Moving (${tables.slowMovingItems.length})` },
                 ] as Array<{ id: InventoryTab; label: string }>
-              ).map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setInventoryTab(t.id)}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${transitionCls} ${
-                    inventoryTab === t.id
-                      ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white'
-                      : 'text-slate-400 hover:text-cyan-200'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
+              ).map((t) => {
+                const active = inventoryTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setInventoryTab(t.id)}
+                    style={
+                      active
+                        ? {
+                            background: 'var(--app-surface)',
+                            color: 'var(--app-primary)',
+                            boxShadow: '0 1px 2px rgba(15,23,42,0.08)',
+                          }
+                        : { color: 'var(--app-text-muted)' }
+                    }
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${transitionCls}`}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -890,14 +1072,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     key={ic.id}
                     onClick={() => onSelectTab(ic.targetTab)}
                     reducedMotion={reducedMotion}
-                    className="rounded-xl bg-[#071024]/90 border border-cyan-400/18 hover:border-cyan-400/45 p-3.5 flex flex-col justify-between group"
+                    style={{
+                      background: 'var(--app-surface-alt)',
+                      borderColor: 'var(--app-border)',
+                    }}
+                    className="rounded-xl border p-3.5 flex flex-col justify-between group"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                        <span
+                          className="text-[10px] font-bold uppercase tracking-wider block"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           {ic.title}
                         </span>
-                        <div className="text-lg font-extrabold text-white mt-1">
+                        <div
+                          className="text-lg font-extrabold mt-1"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           <AnimatedMetric
                             value={ic.value}
                             isCurrency={ic.isCurrency}
@@ -911,9 +1103,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <Icon className="w-4 h-4" />
                       </span>
                     </div>
-                    <div className="mt-2.5 pt-2 border-t border-cyan-400/10 flex items-center justify-between text-[11px] text-slate-400">
+                    <div
+                      className="mt-2.5 pt-2 border-t flex items-center justify-between text-[11px]"
+                      style={{
+                        borderColor: 'var(--app-divider)',
+                        color: 'var(--app-text-muted)',
+                      }}
+                    >
                       <span className="truncate">{ic.detail}</span>
-                      <span className="text-cyan-300 group-hover:translate-x-0.5 transition-transform shrink-0">
+                      <span
+                        className="group-hover:translate-x-0.5 transition-transform shrink-0 font-bold"
+                        style={{ color: 'var(--app-primary)' }}
+                      >
                         →
                       </span>
                     </div>
@@ -923,21 +1124,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             {/* Active Inventory Drilldown Table */}
-            <div className="rounded-xl bg-[#071024]/70 border border-cyan-400/15 overflow-x-auto">
+            <div
+              className="rounded-xl border overflow-x-auto"
+              style={{
+                background: 'var(--app-surface)',
+                borderColor: 'var(--app-border)',
+              }}
+            >
               {inventoryTab === 'low_stock' && (
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-cyan-400/15 text-[10px] font-bold uppercase text-slate-400">
+                    <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                       <th className="py-2.5 px-3">Medicine</th>
                       <th className="py-2.5 px-3 text-right">Current Stock</th>
                       <th className="py-2.5 px-3 text-right">Reorder Level</th>
                       <th className="py-2.5 px-3 text-right">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-cyan-400/10">
+                  <tbody>
                     {tables.lowStockItems.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="py-6 text-center text-slate-400">
+                        <td
+                          colSpan={4}
+                          className="py-6 text-center"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           All active medicines are above reorder thresholds.
                         </td>
                       </tr>
@@ -946,27 +1157,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <tr
                           key={item.id}
                           onClick={() => onSelectTab('low-stock')}
-                          className="hover:bg-cyan-500/10 cursor-pointer"
+                          className="hover:bg-[var(--app-surface-hover)] cursor-pointer border-b last:border-b-0"
+                          style={{ borderColor: 'var(--app-divider)' }}
                         >
                           <td className="py-2 px-3">
-                            <div className="font-semibold text-slate-100">{item.item_name}</div>
-                            <div className="text-[10px] text-slate-400 font-mono">
+                            <div className="font-semibold" style={{ color: 'var(--app-text)' }}>
+                              {item.item_name}
+                            </div>
+                            <div
+                              className="text-[10px] font-mono"
+                              style={{ color: 'var(--app-text-subtle)' }}
+                            >
                               {item.item_code}
                               {item.company_name ? ` · ${item.company_name}` : ''}
                             </div>
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-rose-300 tabular-nums">
+                          <td className="py-2 px-3 text-right font-mono font-bold text-rose-700 tabular-nums">
                             {item.current_stock_units}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-slate-300 tabular-nums">
+                          <td
+                            className="py-2 px-3 text-right font-mono tabular-nums"
+                            style={{ color: 'var(--app-text-muted)' }}
+                          >
                             {item.reorder_level}
                           </td>
                           <td className="py-2 px-3 text-right font-mono text-[11px] font-bold">
                             <span
                               className={
                                 Number(item.current_stock_units || 0) <= 0
-                                  ? 'text-rose-300'
-                                  : 'text-amber-300'
+                                  ? 'text-rose-700'
+                                  : 'text-amber-700'
                               }
                             >
                               {Number(item.current_stock_units || 0) <= 0
@@ -984,17 +1204,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {inventoryTab === 'near_expiry' && (
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-cyan-400/15 text-[10px] font-bold uppercase text-slate-400">
+                    <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                       <th className="py-2.5 px-3">Medicine & Batch</th>
                       <th className="py-2.5 px-3">Expiry Date</th>
                       <th className="py-2.5 px-3 text-right">Stock Units</th>
                       <th className="py-2.5 px-3 text-right">Days Remaining</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-cyan-400/10">
+                  <tbody>
                     {tables.nearExpiryItems.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="py-6 text-center text-slate-400">
+                        <td
+                          colSpan={4}
+                          className="py-6 text-center"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           No stocked batches expiring within the next 90 days.
                         </td>
                       </tr>
@@ -1003,21 +1227,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <tr
                           key={batch.batch_id}
                           onClick={() => onSelectTab('near-expiry')}
-                          className="hover:bg-cyan-500/10 cursor-pointer"
+                          className="hover:bg-[var(--app-surface-hover)] cursor-pointer border-b last:border-b-0"
+                          style={{ borderColor: 'var(--app-divider)' }}
                         >
                           <td className="py-2 px-3">
-                            <div className="font-semibold text-slate-100">{batch.item_name}</div>
-                            <div className="text-[10px] text-slate-400 font-mono">
+                            <div className="font-semibold" style={{ color: 'var(--app-text)' }}>
+                              {batch.item_name}
+                            </div>
+                            <div
+                              className="text-[10px] font-mono"
+                              style={{ color: 'var(--app-text-subtle)' }}
+                            >
                               Batch: {batch.batch_number}
                             </div>
                           </td>
-                          <td className="py-2 px-3 font-mono text-slate-300">
+                          <td
+                            className="py-2 px-3 font-mono"
+                            style={{ color: 'var(--app-text-muted)' }}
+                          >
                             {formatAppDate(batch.expiry_date)}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-slate-200 tabular-nums">
+                          <td
+                            className="py-2 px-3 text-right font-mono tabular-nums"
+                            style={{ color: 'var(--app-text)' }}
+                          >
                             {batch.total_stock_units}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-amber-300 tabular-nums">
+                          <td className="py-2 px-3 text-right font-mono font-bold text-amber-700 tabular-nums">
                             {batch.days_remaining}d
                           </td>
                         </tr>
@@ -1030,17 +1266,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {inventoryTab === 'expired' && (
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-cyan-400/15 text-[10px] font-bold uppercase text-slate-400">
+                    <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                       <th className="py-2.5 px-3">Medicine & Batch</th>
                       <th className="py-2.5 px-3">Expiry Date</th>
                       <th className="py-2.5 px-3 text-right">Units</th>
                       <th className="py-2.5 px-3 text-right">Cost Value</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-cyan-400/10">
+                  <tbody>
                     {!tables.expiredItems || tables.expiredItems.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="py-6 text-center text-slate-400">
+                        <td
+                          colSpan={4}
+                          className="py-6 text-center"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           No expired medicine batches remaining in active stock.
                         </td>
                       </tr>
@@ -1049,21 +1289,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <tr
                           key={batch.batch_id}
                           onClick={() => onSelectTab('expired-items')}
-                          className="hover:bg-rose-500/10 cursor-pointer"
+                          className="hover:bg-rose-50 cursor-pointer border-b last:border-b-0"
+                          style={{ borderColor: 'var(--app-divider)' }}
                         >
                           <td className="py-2 px-3">
-                            <div className="font-semibold text-slate-100">{batch.item_name}</div>
-                            <div className="text-[10px] text-slate-400 font-mono">
+                            <div className="font-semibold" style={{ color: 'var(--app-text)' }}>
+                              {batch.item_name}
+                            </div>
+                            <div
+                              className="text-[10px] font-mono"
+                              style={{ color: 'var(--app-text-subtle)' }}
+                            >
                               Batch: {batch.batch_number}
                             </div>
                           </td>
-                          <td className="py-2 px-3 font-mono text-rose-300">
+                          <td className="py-2 px-3 font-mono font-semibold text-rose-700">
                             {formatAppDate(batch.expiry_date)}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-slate-200 tabular-nums">
+                          <td
+                            className="py-2 px-3 text-right font-mono tabular-nums"
+                            style={{ color: 'var(--app-text)' }}
+                          >
                             {batch.total_stock_units}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-rose-300 tabular-nums">
+                          <td className="py-2 px-3 text-right font-mono font-bold text-rose-700 tabular-nums">
                             {formatPKR(Number(batch.cost_value || 0))}
                           </td>
                         </tr>
@@ -1076,17 +1325,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {inventoryTab === 'slow_moving' && (
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-cyan-400/15 text-[10px] font-bold uppercase text-slate-400">
+                    <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                       <th className="py-2.5 px-3">Item</th>
                       <th className="py-2.5 px-3 text-right">Current Stock</th>
                       <th className="py-2.5 px-3 text-right">Sold in Period</th>
                       <th className="py-2.5 px-3 text-right">Last Sold</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-cyan-400/10">
+                  <tbody>
                     {tables.slowMovingItems.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="py-6 text-center text-slate-400">
+                        <td
+                          colSpan={4}
+                          className="py-6 text-center"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           No stocked items found.
                         </td>
                       </tr>
@@ -1095,22 +1348,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <tr
                           key={item.itemId}
                           onClick={() => onSelectTab('stock-datasheet')}
-                          className="hover:bg-cyan-500/10 cursor-pointer"
+                          className="hover:bg-[var(--app-surface-hover)] cursor-pointer border-b last:border-b-0"
+                          style={{ borderColor: 'var(--app-divider)' }}
                         >
                           <td className="py-2 px-3">
-                            <div className="font-semibold text-slate-100">{item.itemName}</div>
-                            <div className="text-[10px] text-slate-400 font-mono">
+                            <div className="font-semibold" style={{ color: 'var(--app-text)' }}>
+                              {item.itemName}
+                            </div>
+                            <div
+                              className="text-[10px] font-mono"
+                              style={{ color: 'var(--app-text-subtle)' }}
+                            >
                               {item.itemCode}
                               {item.companyName ? ` · ${item.companyName}` : ''}
                             </div>
                           </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-slate-200 tabular-nums">
+                          <td
+                            className="py-2 px-3 text-right font-mono font-bold tabular-nums"
+                            style={{ color: 'var(--app-text)' }}
+                          >
                             {item.stockUnits} u
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-amber-300 tabular-nums">
+                          <td className="py-2 px-3 text-right font-mono font-semibold text-amber-700 tabular-nums">
                             {item.unitsSoldInPeriod} u
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-slate-400">
+                          <td
+                            className="py-2 px-3 text-right font-mono"
+                            style={{ color: 'var(--app-text-subtle)' }}
+                          >
                             {item.lastSoldDate || 'No sales'}
                           </td>
                         </tr>
@@ -1126,18 +1391,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         {/* RECENT ACTIVITY MATRIX (4 LIVE TRANSACTION STREAMS) */}
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
           {/* 1. Recent Sales */}
-          <div className={glassSurface}>
-            <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+          <div className={surfaceCls} style={surfaceStyle}>
+            <div
+              className="px-4 py-3 border-b flex items-center justify-between"
+              style={surfaceHeaderStyle}
+            >
               <div className="flex items-center gap-2">
-                <FileText className="w-4 h-4 text-cyan-300" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                <FileText className="w-4 h-4" style={{ color: 'var(--app-primary)' }} />
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Recent Sales
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => onSelectTab('sales-register')}
-                className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                className="text-[11px] font-semibold cursor-pointer hover:underline"
+                style={{ color: 'var(--app-primary)' }}
               >
                 Sales Register →
               </button>
@@ -1145,17 +1417,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-cyan-400/12 text-[10px] font-bold uppercase text-slate-400">
+                  <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                     <th className="py-2 px-3">Invoice #</th>
                     <th className="py-2 px-3">Date</th>
                     <th className="py-2 px-3">Customer</th>
                     <th className="py-2 px-3 text-right">Net Total</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-cyan-400/10">
+                <tbody>
                   {tables.recentSales.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-400">
+                      <td
+                        colSpan={4}
+                        className="py-6 text-center"
+                        style={{ color: 'var(--app-text-subtle)' }}
+                      >
                         No completed sales recorded yet.
                       </td>
                     </tr>
@@ -1168,17 +1444,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             ? onOpenSalesInvoice(Number(sale.id))
                             : onSelectTab('sales-register')
                         }
-                        className="hover:bg-cyan-500/10 cursor-pointer"
+                        className="hover:bg-[var(--app-surface-hover)] cursor-pointer border-b last:border-b-0"
+                        style={{ borderColor: 'var(--app-divider)' }}
                         title="Open original sales invoice"
                       >
-                        <td className="py-2 px-3 font-mono font-bold text-cyan-300">
+                        <td
+                          className="py-2 px-3 font-mono font-bold"
+                          style={{ color: 'var(--app-primary)' }}
+                        >
                           {sale.invoiceNumber}
                         </td>
-                        <td className="py-2 px-3 font-mono text-slate-400">{sale.invoiceDate}</td>
-                        <td className="py-2 px-3 font-medium text-slate-200 truncate max-w-[180px]">
+                        <td
+                          className="py-2 px-3 font-mono"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
+                          {sale.invoiceDate}
+                        </td>
+                        <td
+                          className="py-2 px-3 font-medium truncate max-w-[180px]"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {sale.customerName}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-white tabular-nums">
+                        <td
+                          className="py-2 px-3 text-right font-mono font-bold tabular-nums"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {formatPKR(sale.netTotal)}
                         </td>
                       </tr>
@@ -1190,18 +1481,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           {/* 2. Recent Purchases */}
-          <div className={glassSurface}>
-            <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+          <div className={surfaceCls} style={surfaceStyle}>
+            <div
+              className="px-4 py-3 border-b flex items-center justify-between"
+              style={surfaceHeaderStyle}
+            >
               <div className="flex items-center gap-2">
-                <ShoppingBag className="w-4 h-4 text-blue-300" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                <ShoppingBag className="w-4 h-4" style={{ color: 'var(--app-secondary)' }} />
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Recent Purchases
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => onSelectTab('purchase-history')}
-                className="text-[11px] font-semibold text-blue-300 hover:text-blue-200 cursor-pointer"
+                className="text-[11px] font-semibold cursor-pointer hover:underline"
+                style={{ color: 'var(--app-secondary)' }}
               >
                 Purchase History →
               </button>
@@ -1209,17 +1507,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-cyan-400/12 text-[10px] font-bold uppercase text-slate-400">
+                  <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                     <th className="py-2 px-3">Bill #</th>
                     <th className="py-2 px-3">Date</th>
                     <th className="py-2 px-3">Supplier</th>
                     <th className="py-2 px-3 text-right">Net Total</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-cyan-400/10">
+                <tbody>
                   {tables.recentPurchases.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-400">
+                      <td
+                        colSpan={4}
+                        className="py-6 text-center"
+                        style={{ color: 'var(--app-text-subtle)' }}
+                      >
                         No purchase bills recorded yet.
                       </td>
                     </tr>
@@ -1232,17 +1534,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             ? onOpenPurchaseInvoice(Number(bill.id))
                             : onSelectTab('purchase-history')
                         }
-                        className="hover:bg-blue-500/10 cursor-pointer"
+                        className="hover:bg-[var(--app-surface-hover)] cursor-pointer border-b last:border-b-0"
+                        style={{ borderColor: 'var(--app-divider)' }}
                         title="Open original purchase bill"
                       >
-                        <td className="py-2 px-3 font-mono font-bold text-blue-300">
+                        <td
+                          className="py-2 px-3 font-mono font-bold"
+                          style={{ color: 'var(--app-secondary)' }}
+                        >
                           {bill.billNumber}
                         </td>
-                        <td className="py-2 px-3 font-mono text-slate-400">{bill.billDate}</td>
-                        <td className="py-2 px-3 font-medium text-slate-200 truncate max-w-[180px]">
+                        <td
+                          className="py-2 px-3 font-mono"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
+                          {bill.billDate}
+                        </td>
+                        <td
+                          className="py-2 px-3 font-medium truncate max-w-[180px]"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {bill.supplierName}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-white tabular-nums">
+                        <td
+                          className="py-2 px-3 text-right font-mono font-bold tabular-nums"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {formatPKR(bill.netTotal)}
                         </td>
                       </tr>
@@ -1254,18 +1571,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           {/* 3. Recent Payments */}
-          <div className={glassSurface}>
-            <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+          <div className={surfaceCls} style={surfaceStyle}>
+            <div
+              className="px-4 py-3 border-b flex items-center justify-between"
+              style={surfaceHeaderStyle}
+            >
               <div className="flex items-center gap-2">
-                <CreditCard className="w-4 h-4 text-rose-300" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                <CreditCard className="w-4 h-4 text-rose-600" />
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Recent Payments
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => onSelectTab('payment-voucher')}
-                className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                className="text-[11px] font-semibold cursor-pointer hover:underline"
+                style={{ color: 'var(--app-primary)' }}
               >
                 Payment Vouchers →
               </button>
@@ -1273,17 +1597,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-cyan-400/12 text-[10px] font-bold uppercase text-slate-400">
+                  <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                     <th className="py-2 px-3">Voucher #</th>
                     <th className="py-2 px-3">Date</th>
                     <th className="py-2 px-3">Paid To</th>
                     <th className="py-2 px-3 text-right">Amount</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-cyan-400/10">
+                <tbody>
                   {!tables.recentPayments || tables.recentPayments.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-400">
+                      <td
+                        colSpan={4}
+                        className="py-6 text-center"
+                        style={{ color: 'var(--app-text-subtle)' }}
+                      >
                         No payment vouchers recorded yet.
                       </td>
                     </tr>
@@ -1294,22 +1622,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         onClick={() =>
                           onSelectTab((pay.sourceRoute as NavTabId) || 'cash-book-unified')
                         }
-                        className="hover:bg-rose-500/10 cursor-pointer"
+                        className="hover:bg-rose-50/70 cursor-pointer border-b last:border-b-0"
+                        style={{ borderColor: 'var(--app-divider)' }}
                         title="Open voucher ledger"
                       >
-                        <td className="py-2 px-3 font-mono font-bold text-rose-300">
+                        <td className="py-2 px-3 font-mono font-bold text-rose-700">
                           {pay.voucherNumber}
                         </td>
-                        <td className="py-2 px-3 font-mono text-slate-400">{pay.voucherDate}</td>
+                        <td
+                          className="py-2 px-3 font-mono"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
+                          {pay.voucherDate}
+                        </td>
                         <td className="py-2 px-3">
-                          <div className="font-medium text-slate-200 truncate max-w-[180px]">
+                          <div
+                            className="font-medium truncate max-w-[180px]"
+                            style={{ color: 'var(--app-text)' }}
+                          >
                             {pay.partyName}
                           </div>
-                          <div className="text-[10px] text-slate-400 font-mono">
+                          <div
+                            className="text-[10px] font-mono"
+                            style={{ color: 'var(--app-text-subtle)' }}
+                          >
                             {pay.modeLabel}
                           </div>
                         </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-rose-200 tabular-nums">
+                        <td className="py-2 px-3 text-right font-mono font-bold text-rose-700 tabular-nums">
                           {formatPKR(Number(pay.amount || 0))}
                         </td>
                       </tr>
@@ -1321,18 +1661,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           {/* 4. Recent Receipts */}
-          <div className={glassSurface}>
-            <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+          <div className={surfaceCls} style={surfaceStyle}>
+            <div
+              className="px-4 py-3 border-b flex items-center justify-between"
+              style={surfaceHeaderStyle}
+            >
               <div className="flex items-center gap-2">
-                <Receipt className="w-4 h-4 text-teal-300" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                <Receipt className="w-4 h-4 text-emerald-600" />
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Recent Receipts
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => onSelectTab('receipt-voucher')}
-                className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                className="text-[11px] font-semibold cursor-pointer hover:underline"
+                style={{ color: 'var(--app-primary)' }}
               >
                 Receipt Vouchers →
               </button>
@@ -1340,17 +1687,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-cyan-400/12 text-[10px] font-bold uppercase text-slate-400">
+                  <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                     <th className="py-2 px-3">Voucher #</th>
                     <th className="py-2 px-3">Date</th>
                     <th className="py-2 px-3">Received From</th>
                     <th className="py-2 px-3 text-right">Amount</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-cyan-400/10">
+                <tbody>
                   {!tables.recentReceipts || tables.recentReceipts.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-400">
+                      <td
+                        colSpan={4}
+                        className="py-6 text-center"
+                        style={{ color: 'var(--app-text-subtle)' }}
+                      >
                         No receipt vouchers recorded yet.
                       </td>
                     </tr>
@@ -1361,22 +1712,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         onClick={() =>
                           onSelectTab((rec.sourceRoute as NavTabId) || 'cash-book-unified')
                         }
-                        className="hover:bg-teal-500/10 cursor-pointer"
+                        className="hover:bg-emerald-50/70 cursor-pointer border-b last:border-b-0"
+                        style={{ borderColor: 'var(--app-divider)' }}
                         title="Open receipt ledger"
                       >
-                        <td className="py-2 px-3 font-mono font-bold text-teal-300">
+                        <td className="py-2 px-3 font-mono font-bold text-emerald-700">
                           {rec.voucherNumber}
                         </td>
-                        <td className="py-2 px-3 font-mono text-slate-400">{rec.voucherDate}</td>
+                        <td
+                          className="py-2 px-3 font-mono"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
+                          {rec.voucherDate}
+                        </td>
                         <td className="py-2 px-3">
-                          <div className="font-medium text-slate-200 truncate max-w-[180px]">
+                          <div
+                            className="font-medium truncate max-w-[180px]"
+                            style={{ color: 'var(--app-text)' }}
+                          >
                             {rec.partyName}
                           </div>
-                          <div className="text-[10px] text-slate-400 font-mono">
+                          <div
+                            className="text-[10px] font-mono"
+                            style={{ color: 'var(--app-text-subtle)' }}
+                          >
                             {rec.modeLabel}
                           </div>
                         </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-teal-200 tabular-nums">
+                        <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700 tabular-nums">
                           {formatPKR(Number(rec.amount || 0))}
                         </td>
                       </tr>
@@ -1388,21 +1751,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        {/* CUSTOMER INTELLIGENCE & RECEIVABLES ROW (PRESERVED UTILITY) */}
+        {/* CUSTOMER INTELLIGENCE & RECEIVABLES ROW */}
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
           {/* Top Customers */}
-          <div className={glassSurface}>
-            <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+          <div className={surfaceCls} style={surfaceStyle}>
+            <div
+              className="px-4 py-3 border-b flex items-center justify-between"
+              style={surfaceHeaderStyle}
+            >
               <div className="flex items-center gap-2">
-                <Users className="w-4 h-4 text-cyan-300" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                <Users className="w-4 h-4" style={{ color: 'var(--app-primary)' }} />
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Top Customers ({startDate} to {endDate})
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => onSelectTab('sales-customer-wise')}
-                className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 cursor-pointer"
+                className="text-[11px] font-semibold cursor-pointer hover:underline"
+                style={{ color: 'var(--app-primary)' }}
               >
                 Customer Sales →
               </button>
@@ -1410,36 +1780,55 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-cyan-400/12 text-[10px] font-bold uppercase text-slate-400">
+                  <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                     <th className="py-2 px-3">Customer</th>
                     <th className="py-2 px-3 text-right">Invoices</th>
                     <th className="py-2 px-3 text-right">Total Sales</th>
                     <th className="py-2 px-3 text-right">Paid</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-cyan-400/10">
+                <tbody>
                   {tables.topCustomers.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-400">
+                      <td
+                        colSpan={4}
+                        className="py-6 text-center"
+                        style={{ color: 'var(--app-text-subtle)' }}
+                      >
                         No customer sales in selected period.
                       </td>
                     </tr>
                   ) : (
                     tables.topCustomers.map((cust: any, i: number) => (
-                      <tr key={`${cust.accountId}-${i}`} className="hover:bg-cyan-500/5">
+                      <tr
+                        key={`${cust.accountId}-${i}`}
+                        className="hover:bg-[var(--app-surface-hover)] border-b last:border-b-0"
+                        style={{ borderColor: 'var(--app-divider)' }}
+                      >
                         <td className="py-2 px-3">
-                          <div className="font-semibold text-slate-200">{cust.customerName}</div>
-                          <div className="text-[10px] text-slate-400 font-mono">
+                          <div className="font-semibold" style={{ color: 'var(--app-text)' }}>
+                            {cust.customerName}
+                          </div>
+                          <div
+                            className="text-[10px] font-mono"
+                            style={{ color: 'var(--app-text-subtle)' }}
+                          >
                             {cust.accountCode}
                           </div>
                         </td>
-                        <td className="py-2 px-3 text-right font-mono text-slate-300 tabular-nums">
+                        <td
+                          className="py-2 px-3 text-right font-mono tabular-nums"
+                          style={{ color: 'var(--app-text-muted)' }}
+                        >
                           {cust.invoiceCount}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-white tabular-nums">
+                        <td
+                          className="py-2 px-3 text-right font-mono font-bold tabular-nums"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {formatPKR(cust.totalSales)}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono text-teal-300 tabular-nums">
+                        <td className="py-2 px-3 text-right font-mono font-semibold text-emerald-700 tabular-nums">
                           {formatPKR(cust.totalPaid)}
                         </td>
                       </tr>
@@ -1451,11 +1840,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           {/* Outstanding Customer Balances */}
-          <div className={glassSurface}>
-            <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+          <div className={surfaceCls} style={surfaceStyle}>
+            <div
+              className="px-4 py-3 border-b flex items-center justify-between gap-2 flex-wrap"
+              style={surfaceHeaderStyle}
+            >
               <div className="flex items-center gap-2">
-                <ArrowDownLeft className="w-4 h-4 text-amber-300" />
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                <ArrowDownLeft className="w-4 h-4 text-amber-600" />
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Outstanding Customer Receivables
                 </h3>
               </div>
@@ -1463,41 +1858,60 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <button
                   type="button"
                   onClick={() => onSelectTab('local-udhar-register')}
-                  className="text-[11px] font-semibold text-emerald-300 hover:text-emerald-200 cursor-pointer"
+                  className="text-[11px] font-semibold cursor-pointer hover:underline"
+                  style={{ color: 'var(--app-primary)' }}
                 >
                   Local Udhar Register →
                 </button>
                 <button
                   type="button"
                   onClick={() => onSelectTab('aging-receivables')}
-                  className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 cursor-pointer"
+                  className="text-[11px] font-semibold text-amber-700 hover:underline cursor-pointer"
                 >
                   Aging Report →
                 </button>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-2 px-3 py-2.5 border-b border-cyan-400/12 bg-[#0b1633]/60 text-xs">
+            <div
+              className="grid grid-cols-3 gap-2 px-3 py-2.5 border-b text-xs"
+              style={{
+                background: 'var(--app-surface-alt)',
+                borderColor: 'var(--app-divider)',
+              }}
+            >
               <div>
-                <div className="text-[10px] text-slate-400 uppercase font-semibold">
+                <div
+                  className="text-[10px] uppercase font-semibold"
+                  style={{ color: 'var(--app-text-subtle)' }}
+                >
                   Monthly Customer Receivable
                 </div>
-                <div className="font-mono font-bold text-slate-100 mt-0.5">
+                <div
+                  className="font-mono font-bold mt-0.5 tabular-nums"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   {formatPKR(Number(cards.monthlyCustomerReceivable ?? cards.totalReceivables ?? 0))}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-amber-300 uppercase font-semibold">
+                <div className="text-[10px] text-amber-700 uppercase font-semibold">
                   Local Udhar Receivable
                 </div>
-                <div className="font-mono font-bold text-amber-300 mt-0.5">
+                <div className="font-mono font-bold text-amber-800 mt-0.5 tabular-nums">
                   {formatPKR(Number(cards.localUdharReceivable || 0))}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] text-emerald-300 uppercase font-semibold">
+                <div
+                  className="text-[10px] uppercase font-semibold"
+                  style={{ color: 'var(--app-primary)' }}
+                >
                   Grand Total Receivable
                 </div>
-                <div className="font-mono font-bold text-emerald-300 mt-0.5">
+                <div
+                  className="font-mono font-bold mt-0.5 tabular-nums"
+                  style={{ color: 'var(--app-primary)' }}
+                >
                   {formatPKR(
                     Number(
                       cards.grandTotalReceivable ??
@@ -1510,17 +1924,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-cyan-400/12 text-[10px] font-bold uppercase text-slate-400">
+                  <tr className="border-b text-[10px] font-bold uppercase" style={tableHeadStyle}>
                     <th className="py-2 px-3">Code</th>
                     <th className="py-2 px-3">Customer</th>
                     <th className="py-2 px-3">Town / Contact</th>
                     <th className="py-2 px-3 text-right">Balance</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-cyan-400/10">
+                <tbody>
                   {tables.outstandingCustomers.length === 0 ? (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-400">
+                      <td
+                        colSpan={4}
+                        className="py-6 text-center"
+                        style={{ color: 'var(--app-text-subtle)' }}
+                      >
                         No outstanding customer receivables.
                       </td>
                     </tr>
@@ -1529,16 +1947,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <tr
                         key={c.accountId}
                         onClick={() => onSelectTab('party-ledger')}
-                        className="hover:bg-amber-500/10 cursor-pointer"
+                        className="hover:bg-amber-50/70 cursor-pointer border-b last:border-b-0"
+                        style={{ borderColor: 'var(--app-divider)' }}
                       >
-                        <td className="py-2 px-3 font-mono text-slate-400">{c.accountCode}</td>
-                        <td className="py-2 px-3 font-semibold text-slate-200">
+                        <td
+                          className="py-2 px-3 font-mono"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
+                          {c.accountCode}
+                        </td>
+                        <td
+                          className="py-2 px-3 font-semibold"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {c.customerName}
                         </td>
-                        <td className="py-2 px-3 text-slate-400">
+                        <td className="py-2 px-3" style={{ color: 'var(--app-text-muted)' }}>
                           {c.city || c.mobile || c.phone || '—'}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-amber-300 tabular-nums">
+                        <td className="py-2 px-3 text-right font-mono font-bold text-amber-700 tabular-nums">
                           {formatPKR(c.outstandingBalance)} Dr
                         </td>
                       </tr>

@@ -598,12 +598,12 @@ export function createSession(
   db.prepare("DELETE FROM user_sessions WHERE expires_at < datetime('now')").run();
 
   const token = generateSessionToken();
-  const durationSql = rememberMe ? "'+30 days'" : "'+8 hours'";
+  const durationModifier = rememberMe ? '+30 days' : '+1 days';
 
   const row = db
     .prepare(
       `INSERT INTO user_sessions (user_id, session_token, ip_address, user_agent, remember_me, expires_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now', ${durationSql}))
+       VALUES (?, ?, ?, ?, ?, datetime('now', ?))
        RETURNING session_token, expires_at`
     )
     .get(
@@ -611,7 +611,8 @@ export function createSession(
       token,
       ipAddress || null,
       userAgent || null,
-      rememberMe ? 1 : 0
+      rememberMe ? 1 : 0,
+      durationModifier
     ) as {
       session_token: string;
       expires_at: string;

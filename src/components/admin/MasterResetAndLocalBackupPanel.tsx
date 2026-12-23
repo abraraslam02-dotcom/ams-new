@@ -16,10 +16,24 @@ import {
   History,
   Server,
   RotateCcw,
+  Clock,
+  FolderCheck,
+  FileArchive,
 } from 'lucide-react';
 import { offlineStorage } from '../../services/offlineStorage';
 import { offlineSyncManager } from '../../services/offlineSyncManager';
 import { formatAppDateTime, getPakistanDateISO } from '../../utils/formatters';
+import {
+  getSavedDDriveDirectoryHandle,
+  selectDDriveBackupDirectory,
+} from '../../utils/dDriveBackupHelper';
+import {
+  HOURLY_BACKUP_EVENT,
+  fetchServerHourlyBackupConfig,
+  loadLocalHourlyBackupState,
+  updateHourlyBackupConfig,
+  type HourlyBackupState,
+} from '../../utils/hourlyBackupManager';
 
 export const MasterResetAndLocalBackupPanel: React.FC<{
   initialSection?: 'backup-restore' | 'master-reset' | 'protected-logs';
@@ -46,6 +60,10 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
   const [backupsList, setBackupsList] = useState<Array<Record<string, any>>>([]);
   const [creatingBackup, setCreatingBackup] = useState(false);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [downloadingZipId, setDownloadingZipId] = useState<number | null>(null);
+  const [hourlyConfig, setHourlyConfig] = useState<HourlyBackupState>(loadLocalHourlyBackupState);
+  const [connectedFolderName, setConnectedFolderName] = useState<string | null>(null);
+  const [savingHourly, setSavingHourly] = useState(false);
 
   // Restore from Local Hard Drive state (No email OTP required — Super Admin direct verified restore)
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -144,6 +162,76 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
     return () => window.removeEventListener('ams-open-local-restore-picker', onOpenRestorePicker);
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    void fetchServerHourlyBackupConfig().then((cfg) => {
+      if (active) setHourlyConfig(cfg);
+    });
+    void getSavedDDriveDirectoryHandle().then((h) => {
+      if (active && h?.name) setConnectedFolderName(h.name);
+    });
+    const onHourlyUpdated = (e: Event) => {
+      const custom = e as CustomEvent<HourlyBackupState>;
+      if (custom?.detail) setHourlyConfig(custom.detail);
+    };
+    window.addEventListener(HOURLY_BACKUP_EVENT, onHourlyUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener(HOURLY_BACKUP_EVENT, onHourlyUpdated);
+    };
+  }, []);
+
+  const handleToggleHourlyBackup = async (enabled: boolean) => {
+    setSavingHourly(true);
+    try {
+      const updated = await updateHourlyBackupConfig({
+        enabled,
+        targetFolder: backupFolder,
+      });
+      setHourlyConfig(updated);
+      setBanner({
+        type: 'success',
+        message: enabled
+          ? updated.isWindowsHost
+            ? `Auto Backup enabled: saves directly to ${updated.targetFolder} every ${updated.intervalMinutes} min.`
+            : `Auto Backup enabled (every ${updated.intervalMinutes} min). Keep this tab open and connect your D:\\ folder below for automatic saves.`
+          : 'Auto Hourly Backup turned OFF.',
+      });
+    } finally {
+      setSavingHourly(false);
+    }
+  };
+
+  const handleChangeHourlyInterval = async (intervalMinutes: number) => {
+    setSavingHourly(true);
+    try {
+      const updated = await updateHourlyBackupConfig({
+        intervalMinutes,
+        targetFolder: backupFolder,
+      });
+      setHourlyConfig(updated);
+      setBanner({
+        type: 'info',
+        message: `Auto backup interval updated to every ${intervalMinutes >= 60 ? `${intervalMinutes / 60} hour(s)` : `${intervalMinutes} minutes`}.`,
+      });
+    } finally {
+      setSavingHourly(false);
+    }
+  };
+
+  const handleConnectDDriveFolder = async () => {
+    const res = await selectDDriveBackupDirectory();
+    if (res.success && res.folderName) {
+      setConnectedFolderName(res.folderName);
+      setBanner({
+        type: 'success',
+        message: `Connected local folder "${res.folderName}". Automatic & quick backups will save straight into this folder.`,
+      });
+    } else if (res.error) {
+      setBanner({ type: 'error', message: res.error });
+    }
+  };
+
   const handleSaveBackupConfig = async () => {
     try {
       const res = await fetch('/api/enhancements/local-backup/settings', {
@@ -201,11 +289,16 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
 
         const backupMeta = data.backup;
         if (backupMeta.writtenDirectlyToDDrive) {
+          const zipNote = backupMeta.zipFilename
+            ? ` + WinZip "${backupMeta.zipFilename}" (${(
+                Number(backupMeta.zipFileSizeBytes || 0) / 1024
+              ).toFixed(1)} KB)`
+            : '';
           setBanner({
             type: 'success',
             message: `Verified D Drive Backup created at "${backupMeta.dDriveExactFilePath}" (${(
               Number(backupMeta.file_size_bytes || 0) / 1024
-            ).toFixed(1)} KB) — Integrity Check: PASSED.`,
+            ).toFixed(1)} KB)${zipNote} — Integrity Check: PASSED. Ready to email the .zip file.`,
           });
           createdOnlineDb = true;
           await loadBackupSettingsAndLogs();
@@ -260,11 +353,39 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
           setTimeout(() => URL.revokeObjectURL(url), 5000);
         }
 
+        // Also download companion WinZip (.zip) archive (smaller & ready to attach to email)
+        let downloadedZipName = '';
+        let downloadedZipKB = '';
+        try {
+          const zipRes = await fetch(`/api/enhancements/local-backup/download-zip/${backupMeta.id}`, {
+            headers: getAuthHeaders(false),
+          });
+          if (zipRes.ok) {
+            const zipBlob = await zipRes.blob();
+            downloadedZipName =
+              backupMeta.zipFilename ||
+              String(backupMeta.file_name).replace(/\.(db|sqlite|sqlite3)$/i, '.zip');
+            downloadedZipKB = (zipBlob.size / 1024).toFixed(1);
+            const zipUrl = URL.createObjectURL(zipBlob);
+            const za = document.createElement('a');
+            za.href = zipUrl;
+            za.download = downloadedZipName;
+            document.body.appendChild(za);
+            za.click();
+            document.body.removeChild(za);
+            setTimeout(() => URL.revokeObjectURL(zipUrl), 5000);
+          }
+        } catch {
+          // non-fatal if zip download fails
+        }
+
         setBanner({
           type: 'success',
-          message: `Verified Local Backup created & downloaded: "${backupMeta.file_name}" (${(
+          message: `Verified BOTH files created & downloaded: "${backupMeta.file_name}" (${(
             Number(backupMeta.file_size_bytes || 0) / 1024
-          ).toFixed(1)} KB) — Integrity Check: PASSED.`,
+          ).toFixed(1)} KB)${
+            downloadedZipName ? ` + WinZip "${downloadedZipName}" (${downloadedZipKB} KB)` : ''
+          } — Integrity Check: PASSED. Attach the .zip file to email.`,
         });
         createdOnlineDb = true;
         await loadBackupSettingsAndLogs();
@@ -443,6 +564,46 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
       });
     } finally {
       setDownloadingId(null);
+    }
+  };
+
+  const handleDownloadExistingZipBackup = async (bk: Record<string, any>) => {
+    const idNum = Number(bk.id || 0);
+    const baseName = String(bk.file_name || bk.filename || `backup_${idNum}.db`);
+    const zipName = baseName.toLowerCase().endsWith('.zip')
+      ? baseName
+      : baseName.replace(/\.(db|sqlite|sqlite3)$/i, '') + '.zip';
+    if (!idNum) return;
+    setDownloadingZipId(idNum);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/enhancements/local-backup/download-zip/${idNum}`, {
+        headers: getAuthHeaders(false),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody?.error || `WinZip download failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = zipName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setBanner({
+        type: 'success',
+        message: `Downloaded WinZip archive "${zipName}" (${(blob.size / 1024).toFixed(1)} KB) — ready to attach to email.`,
+      });
+    } catch (err: unknown) {
+      setBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to download WinZip backup.',
+      });
+    } finally {
+      setDownloadingZipId(null);
     }
   };
 
@@ -701,6 +862,66 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                 </label>
               </div>
 
+              {/* Auto Hourly Backup to D: Scheduler */}
+              <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 font-extrabold text-emerald-950 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hourlyConfig.enabled}
+                      disabled={savingHourly}
+                      onChange={(e) => void handleToggleHourlyBackup(e.target.checked)}
+                      className="accent-emerald-600 w-4 h-4 cursor-pointer"
+                    />
+                    <Clock className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>Auto Hourly Backup to D:</span>
+                  </label>
+                  <select
+                    value={hourlyConfig.intervalMinutes}
+                    disabled={savingHourly}
+                    onChange={(e) => void handleChangeHourlyInterval(Number(e.target.value))}
+                    aria-label="Auto backup interval"
+                    className="px-2 py-1 rounded-lg border border-emerald-300 bg-white text-[11px] font-bold text-emerald-900 cursor-pointer"
+                  >
+                    <option value={15}>Every 15 min</option>
+                    <option value={30}>Every 30 min</option>
+                    <option value={60}>Every 1 hour</option>
+                    <option value={120}>Every 2 hours</option>
+                    <option value={240}>Every 4 hours</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-900/80">
+                  <div>
+                    <span className="font-semibold">Last:</span>{' '}
+                    {hourlyConfig.lastRunAt ? formatAppDateTime(hourlyConfig.lastRunAt) : 'Not run yet'}
+                    {hourlyConfig.enabled && hourlyConfig.nextRunAt && (
+                      <>
+                        {' · '}
+                        <span className="font-semibold">Next:</span>{' '}
+                        {formatAppDateTime(hourlyConfig.nextRunAt)}
+                      </>
+                    )}
+                  </div>
+                  {!hourlyConfig.isWindowsHost && (
+                    <button
+                      type="button"
+                      onClick={() => void handleConnectDDriveFolder()}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                    >
+                      <FolderCheck className="w-3.5 h-3.5" />
+                      {connectedFolderName ? `Folder: ${connectedFolderName}` : 'Connect D:\\ Folder'}
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-[10.5px] text-emerald-800/80 leading-snug">
+                  {hourlyConfig.isWindowsHost
+                    ? `Local Windows PC detected — server saves BOTH .db & WinZip (.zip) backups straight to ${backupFolder} automatically.`
+                    : 'In cloud/browser mode, connect your D:\\ folder once (Chrome/Edge) and keep this tab open so BOTH .db & WinZip (.zip) backups save automatically.'}
+                </p>
+              </div>
+
               <button
                 type="button"
                 disabled={creatingBackup}
@@ -708,8 +929,14 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                 className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-extrabold text-sm shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Download className="w-4 h-4" />
-                {creatingBackup ? 'Creating & Verifying SQLite Backup...' : 'CREATE LOCAL BACKUP'}
+                {creatingBackup
+                  ? 'Creating .db & WinZip (.zip) Backup...'
+                  : 'CREATE BACKUP (.db + WinZip .zip)'}
               </button>
+              <p className="text-[11px] text-slate-500 text-center -mt-1">
+                Creates both files: raw <code className="font-mono">.db</code> and compressed WinZip{' '}
+                <code className="font-mono">.zip</code> ready to attach to email.
+              </p>
             </div>
 
             {/* Verified Backups List */}
@@ -746,13 +973,27 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
                           onClick={() => void handleDownloadExistingBackup(bk)}
                           title={
                             fileAvailable
-                              ? 'Download .db backup file'
+                              ? 'Download raw .db backup file'
                               : 'File is not stored on this server'
                           }
-                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed text-slate-800 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                          className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed text-slate-800 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
                         >
                           <Download className="w-3 h-3" />
-                          {downloadingId === Number(bk.id) ? 'Saving...' : 'Download .db'}
+                          {downloadingId === Number(bk.id) ? '...' : '.db'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!fileAvailable || downloadingZipId === Number(bk.id)}
+                          onClick={() => void handleDownloadExistingZipBackup(bk)}
+                          title={
+                            fileAvailable
+                              ? 'Download compressed WinZip (.zip) archive — ready to attach to email'
+                              : 'File is not stored on this server'
+                          }
+                          className="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-40 disabled:cursor-not-allowed text-indigo-800 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                        >
+                          <FileArchive className="w-3 h-3" />
+                          {downloadingZipId === Number(bk.id) ? '...' : '.zip'}
                         </button>
                         <button
                           type="button"
@@ -784,17 +1025,17 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
             <div className="border-b border-slate-100 pb-3">
               <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
                 <Upload className="w-4 h-4 text-sky-600" />
-                RESTORE DATABASE FROM .DB FILE
+                RESTORE DATABASE FROM .DB / .ZIP FILE
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Browse any <code className="font-mono">.db</code>, <code className="font-mono">.sqlite</code>, <code className="font-mono">.db.gz</code>, or <code className="font-mono">.ams.json</code> backup file from your computer—corrupted SQLite files are automatically repaired &amp; verified before restoring.
+                Browse any <code className="font-mono">.db</code>, <code className="font-mono">.zip</code> (WinZip), <code className="font-mono">.sqlite</code>, <code className="font-mono">.db.gz</code>, or <code className="font-mono">.ams.json</code> backup file—WinZip archives are extracted automatically before verifying &amp; restoring.
               </p>
             </div>
 
             <div className="border-2 border-dashed border-slate-300 rounded-2xl p-4 text-center space-y-2.5 bg-slate-50/60">
               <input
                 type="file"
-                accept=".db,.sqlite,.sqlite3,.gz,.bak,.json"
+                accept=".db,.sqlite,.sqlite3,.zip,.gz,.bak,.json"
                 id="local-backup-file-input"
                 className="hidden"
                 onChange={(e) => {
@@ -809,13 +1050,13 @@ export const MasterResetAndLocalBackupPanel: React.FC<{
               >
                 <FolderOpen className="w-4 h-4 text-sky-400" />
                 {verifyingUpload
-                  ? 'Verifying & Repairing .db File...'
-                  : 'RESTORE FROM .DB FILE (Browse .db / .sqlite / .ams.json)'}
+                  ? 'Extracting, Verifying & Repairing...'
+                  : 'RESTORE FROM FILE (.db / .zip / .sqlite)'}
               </label>
               <div className="text-[11px] text-slate-500">
                 {selectedFile
                   ? `Selected: ${selectedFile.name} (${(selectedFile.size / 1024).toFixed(1)} KB)`
-                  : 'Select your Abrar_Backup (.db) or ams_medical.db file from your computer'}
+                  : 'Select your Abrar_Backup (.db or WinZip .zip) file from your computer'}
               </div>
 
               {/* Optional companion -wal file attachment for WAL-mode SQLite backups */}

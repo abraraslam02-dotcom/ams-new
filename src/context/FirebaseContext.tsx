@@ -239,6 +239,7 @@ interface FirebaseContextValue {
   }) => Promise<void>;
   archiveSyncCheckpointNote: (noteId: string) => Promise<void>;
   deleteSyncCheckpointNote: (noteId: string) => Promise<void>;
+  clearCloudDatabaseRecords: () => Promise<boolean>;
   fetchCloudSyncBatchesForInspection: () => Promise<{
     storeId: string;
     batches: Array<{
@@ -1837,6 +1838,64 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [refreshLocalSyncStatus, stagedCloudDbRestore]
   );
 
+  const clearCloudDatabaseRecords = useCallback(async (): Promise<boolean> => {
+    if (!isSuperAdmin || !firebaseUser) {
+      setLastActionNotice({ type: 'error', message: 'Super Admin access required to clear cloud database records.' });
+      return false;
+    }
+    const storeId = await ensureWorkspaceForManualSync(firebaseUser);
+    if (!storeId) return false;
+    try {
+      setSyncProgress({
+        active: true,
+        operation: 'restore',
+        percent: 0,
+        currentStep: 1,
+        totalSteps: 3,
+        currentTable: 'Clearing cloud records',
+        message: 'Clearing Firebase cloud transaction records and sync batches...',
+      });
+
+      const batchesRef = collection(db, 'stores', storeId, 'syncBatches');
+      const batchesSnap = await getDocs(batchesRef);
+      for (const d of batchesSnap.docs) {
+        await deleteDoc(d.ref);
+      }
+
+      const backupsRef = collection(db, 'stores', storeId, 'cloudBackups');
+      const backupsSnap = await getDocs(backupsRef);
+      for (const bDoc of backupsSnap.docs) {
+        const chunksRef = collection(db, 'stores', storeId, 'cloudBackups', bDoc.id, 'chunks');
+        const chunksSnap = await getDocs(chunksRef);
+        for (const cDoc of chunksSnap.docs) {
+          await deleteDoc(cDoc.ref);
+        }
+        await deleteDoc(bDoc.ref);
+      }
+
+      const notesRef = collection(db, 'stores', storeId, 'syncNotes');
+      const notesSnap = await getDocs(notesRef);
+      for (const nDoc of notesSnap.docs) {
+        await deleteDoc(nDoc.ref);
+      }
+
+      setSyncProgress({ active: false, operation: null, percent: 100, currentStep: 3, totalSteps: 3, currentTable: 'Done', message: '' });
+      setLastActionNotice({
+        type: 'success',
+        message: 'Firebase cloud transaction records, sync batches, and cloud backups successfully cleared! Firebase Auth users were preserved untouched.',
+      });
+      await refreshLocalSyncStatus();
+      return true;
+    } catch (err) {
+      setSyncProgress({ active: false, operation: null, percent: 0, currentStep: 0, totalSteps: 0, currentTable: '', message: '' });
+      setLastActionNotice({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to clear cloud records',
+      });
+      return false;
+    }
+  }, [ensureWorkspaceForManualSync, firebaseUser, isSuperAdmin, refreshLocalSyncStatus]);
+
   return (
     <FirebaseContext.Provider
       value={{
@@ -1876,6 +1935,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         archiveSyncCheckpointNote,
         deleteSyncCheckpointNote,
         fetchCloudSyncBatchesForInspection,
+        clearCloudDatabaseRecords,
       }}
     >
       {children}

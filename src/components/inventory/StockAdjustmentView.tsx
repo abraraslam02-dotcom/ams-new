@@ -9,10 +9,14 @@ import {
   X,
   BookOpen,
   Search,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { StockAdjustment, StockDatasheetItem } from '../../types/inventory';
 import { formatPKR, formatAppDate, getPakistanDateISO } from '../../utils/formatters';
+
+const ACTIVE_STOCK_ADJUSTMENT_DRAFT_KEY = 'ams_active_stock_adjustment_draft_v1';
 
 interface AdjustmentFormItem {
   inventory_id: number;
@@ -37,6 +41,7 @@ export const StockAdjustmentView: React.FC = () => {
 
   // New adjustment modal state
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
+  const [editingAdjustmentId, setEditingAdjustmentId] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [confirmPostOpen, setConfirmPostOpen] = useState<boolean>(false);
@@ -62,6 +67,54 @@ export const StockAdjustmentView: React.FC = () => {
   // Selected adjustment detail drilldown
   const [selectedAdjustment, setSelectedAdjustment] = useState<StockAdjustment | null>(null);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
+  const draftRestoredRef = React.useRef(false);
+
+  // Restore ongoing unposted adjustment draft on mount
+  useEffect(() => {
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(ACTIVE_STOCK_ADJUSTMENT_DRAFT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.editingAdjustmentId) setEditingAdjustmentId(Number(parsed.editingAdjustmentId));
+      if (parsed.adjustmentDate) setAdjustmentDate(String(parsed.adjustmentDate));
+      if (parsed.reasonCategory) setReasonCategory(parsed.reasonCategory);
+      if (parsed.description !== undefined) setDescription(String(parsed.description));
+      if (parsed.referenceNo !== undefined) setReferenceNo(String(parsed.referenceNo));
+      if (parsed.idempotencyKey) setIdempotencyKey(String(parsed.idempotencyKey));
+      if (Array.isArray(parsed.formItems)) setFormItems(parsed.formItems);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Persist unposted adjustment work across navigation & reloads
+  useEffect(() => {
+    if (!draftRestoredRef.current) return;
+    try {
+      const hasWork = Boolean(editingAdjustmentId) || formItems.length > 0 || description.trim().length > 0;
+      if (hasWork) {
+        localStorage.setItem(
+          ACTIVE_STOCK_ADJUSTMENT_DRAFT_KEY,
+          JSON.stringify({
+            editingAdjustmentId,
+            adjustmentDate,
+            reasonCategory,
+            description,
+            referenceNo,
+            idempotencyKey,
+            formItems,
+          })
+        );
+      } else {
+        localStorage.removeItem(ACTIVE_STOCK_ADJUSTMENT_DRAFT_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [editingAdjustmentId, adjustmentDate, reasonCategory, description, referenceNo, idempotencyKey, formItems]);
 
   const fetchAdjustments = async () => {
     setLoading(true);
@@ -107,8 +160,8 @@ export const StockAdjustmentView: React.FC = () => {
     });
   }, [availableBatches, companyFilter, batchSearch]);
 
-  const openNewModal = () => {
-    loadBatchesForPicker();
+  const clearAdjustmentDraft = () => {
+    setEditingAdjustmentId(null);
     setAdjustmentDate(getPakistanDateISO());
     setReasonCategory('DAMAGE');
     setDescription('');
@@ -120,6 +173,20 @@ export const StockAdjustmentView: React.FC = () => {
     setModalError(null);
     setConfirmPostOpen(false);
     setIdempotencyKey(`ADJ-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    try {
+      localStorage.removeItem(ACTIVE_STOCK_ADJUSTMENT_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
+  const openNewModal = () => {
+    loadBatchesForPicker();
+    if (!editingAdjustmentId && formItems.length === 0 && !description.trim()) {
+      clearAdjustmentDraft();
+    }
+    setModalError(null);
+    setConfirmPostOpen(false);
     setIsModalOpen(true);
   };
 
@@ -182,16 +249,25 @@ export const StockAdjustmentView: React.FC = () => {
     setConfirmPostOpen(true);
   };
 
-  const handleExecuteSubmit = async () => {
-    setSubmitting(true);
+  const handleSaveAdjustment = async (targetStatus: 'draft' | 'completed') => {
     setModalError(null);
+    if (formItems.length === 0) {
+      setModalError('Please add at least one medicine batch to adjust.');
+      return;
+    }
+    if (!description.trim()) {
+      setModalError('Please enter an adjustment justification / reason description.');
+      return;
+    }
+    setSubmitting(true);
     try {
-      const res = await api.createStockAdjustment({
+      const payload = {
         adjustment_date: adjustmentDate,
         reason_category: reasonCategory,
         description: description.trim(),
         reference_no: referenceNo.trim() || undefined,
-        idempotency_key: idempotencyKey,
+        idempotency_key: idempotencyKey || `ADJ-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        status: targetStatus,
         items: formItems.map((item) => ({
           inventory_id: item.inventory_id,
           direction: item.direction,
@@ -200,17 +276,88 @@ export const StockAdjustmentView: React.FC = () => {
           unit_cost: item.unit_cost,
           reason_note: item.reason_note.trim() || undefined,
         })),
-      });
+      };
+      const res = editingAdjustmentId
+        ? await api.updateStockAdjustment(editingAdjustmentId, payload)
+        : await api.createStockAdjustment(payload);
 
       setConfirmPostOpen(false);
       setIsModalOpen(false);
-      setStatusNotice(`Stock Adjustment ${res.adjustment_no} posted and inventory updated.`);
+      clearAdjustmentDraft();
+      setStatusNotice(
+        targetStatus === 'draft'
+          ? `Stock Adjustment ${res.adjustment_no || ''} saved as Draft (no stock or GL impact).`
+          : `Stock Adjustment ${res.adjustment_no || ''} posted and inventory updated.`
+      );
       await fetchAdjustments();
     } catch (err: unknown) {
       setConfirmPostOpen(false);
       setModalError(`Adjustment Failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleExecuteSubmit = async () => {
+    await handleSaveAdjustment('completed');
+  };
+
+  const handleEditDraftAdjustment = async (adj: StockAdjustment) => {
+    setError(null);
+    try {
+      await loadBatchesForPicker();
+      const res = await api.getStockAdjustmentById(adj.id);
+      const detail = res.adjustment;
+      setEditingAdjustmentId(detail.id);
+      setAdjustmentDate(detail.adjustment_date);
+      setReasonCategory(detail.reason_category as any);
+      setDescription(detail.description || '');
+      setReferenceNo(detail.reference_no || '');
+      setFormItems(
+        (detail.items || []).map((it: any) => ({
+          inventory_id: it.inventory_id,
+          item_name: it.item_name,
+          item_code: it.item_code || '',
+          company_name: it.company_name || 'General',
+          units_per_pack: Math.max(1, Number(it.units_per_pack || 1)),
+          batch_number: it.batch_number || '',
+          expiry_date: it.expiry_date || '',
+          current_stock: 0,
+          direction: it.direction,
+          quantity_packs: Number(it.quantity_packs || 0),
+          unit_cost: Number(it.unit_cost || 0),
+          reason_note: it.reason_note || '',
+        }))
+      );
+      setModalError(null);
+      setConfirmPostOpen(false);
+      setIsModalOpen(true);
+    } catch (err: unknown) {
+      setError(`Failed to load draft: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handlePostDraftAdjustment = async (adj: StockAdjustment) => {
+    setError(null);
+    try {
+      await api.postStockAdjustment(adj.id);
+      setStatusNotice(`Stock Adjustment ${adj.adjustment_no} posted and inventory updated.`);
+      if (editingAdjustmentId === adj.id) clearAdjustmentDraft();
+      await fetchAdjustments();
+    } catch (err: unknown) {
+      setError(`Post failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDeleteDraftAdjustment = async (adj: StockAdjustment) => {
+    setError(null);
+    try {
+      await api.deleteStockAdjustment(adj.id);
+      setStatusNotice(`Draft ${adj.adjustment_no} deleted.`);
+      if (editingAdjustmentId === adj.id) clearAdjustmentDraft();
+      await fetchAdjustments();
+    } catch (err: unknown) {
+      setError(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -299,6 +446,7 @@ export const StockAdjustmentView: React.FC = () => {
                 <th className="px-2 py-2 border-r border-slate-850 text-center">Items</th>
                 <th className="px-3 py-2 border-r border-slate-850 text-right font-black">Cost Impact</th>
                 <th className="px-2.5 py-2 border-r border-slate-850">Posted By</th>
+                <th className="px-2.5 py-2 border-r border-slate-850 text-center">Status</th>
                 <th className="px-2.5 py-2 border-r border-slate-850 text-center">GL Voucher</th>
                 <th className="px-2.5 py-2 text-center">Actions</th>
               </tr>
@@ -306,20 +454,22 @@ export const StockAdjustmentView: React.FC = () => {
             <tbody className="divide-y divide-slate-800/80 font-mono">
               {loading && adjustments.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-10 text-center text-slate-400 font-sans">
+                  <td colSpan={10} className="py-10 text-center text-slate-400 font-sans">
                     <RefreshCw className="w-5 h-5 animate-spin mx-auto text-purple-400 mb-1" />
                     <span>Loading adjustment audit history...</span>
                   </td>
                 </tr>
               ) : adjustments.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-slate-400 font-sans">
+                  <td colSpan={10} className="py-8 text-center text-slate-400 font-sans">
                     <CheckCircle2 className="w-6 h-6 text-slate-600 mx-auto mb-1" />
                     <span className="font-semibold text-slate-300">No stock adjustments recorded yet</span>
                   </td>
                 </tr>
               ) : (
-                adjustments.map((adj) => (
+                adjustments.map((adj) => {
+                  const isDraft = adj.status === 'draft';
+                  return (
                   <tr key={adj.id} className="hover:bg-slate-800/60 transition-colors">
                     <td className="px-3 py-2 whitespace-nowrap border-r border-slate-800/80 font-bold text-purple-400">
                       {adj.adjustment_no}
@@ -338,7 +488,7 @@ export const StockAdjustmentView: React.FC = () => {
                     <td className="px-2 py-2 whitespace-nowrap border-r border-slate-800/80 text-center text-slate-200 font-bold">
                       {adj.total_items}
                     </td>
-                    <td className="px-3 py-2 whitespace-nowrap border-r border-slate-800/80 text-right font-black">
+                    <td className="px-3 py-2 whitespace-nowrap border-r border-slate-800/80 text-right tabular-nums font-black">
                       <span
                         className={
                           adj.total_cost_impact > 0
@@ -354,6 +504,11 @@ export const StockAdjustmentView: React.FC = () => {
                     <td className="px-2.5 py-2 whitespace-nowrap border-r border-slate-800/80 font-sans text-slate-300">
                       {adj.created_by_name || 'System Admin'}
                     </td>
+                    <td className="px-2.5 py-2 whitespace-nowrap border-r border-slate-800/80 text-center font-sans">
+                      <span className={`text-[10px] font-bold uppercase ${isDraft ? 'text-amber-400' : 'text-emerald-400'}`}>
+                        {isDraft ? 'Draft' : 'Posted'}
+                      </span>
+                    </td>
                     <td className="px-2.5 py-2 whitespace-nowrap border-r border-slate-800/80 text-center">
                       {adj.journal_voucher_id ? (
                         <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
@@ -364,17 +519,49 @@ export const StockAdjustmentView: React.FC = () => {
                       )}
                     </td>
                     <td className="px-2.5 py-2 whitespace-nowrap text-center">
-                      <button
-                        type="button"
-                        onClick={() => handleViewDetail(adj.id)}
-                        disabled={loadingDetail}
-                        className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[10px] font-semibold cursor-pointer border border-slate-700"
-                      >
-                        Inspect
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        {isDraft ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleEditDraftAdjustment(adj)}
+                              className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[10px] font-semibold cursor-pointer border border-slate-700 inline-flex items-center gap-1"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handlePostDraftAdjustment(adj)}
+                              className="px-2 py-1 bg-emerald-700 hover:bg-emerald-600 text-white rounded text-[10px] font-semibold cursor-pointer inline-flex items-center gap-1"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              Post
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDraftAdjustment(adj)}
+                              className="p-1 bg-rose-950/60 hover:bg-rose-900 text-rose-300 rounded border border-rose-800 cursor-pointer"
+                              title="Delete Draft"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleViewDetail(adj.id)}
+                            disabled={loadingDetail}
+                            className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[10px] font-semibold cursor-pointer border border-slate-700"
+                          >
+                            Inspect
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -718,23 +905,44 @@ export const StockAdjustmentView: React.FC = () => {
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearAdjustmentDraft();
+                    setIsModalOpen(false);
+                  }}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs cursor-pointer"
+                >
+                  Discard &amp; Close
+                </button>
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs cursor-pointer"
+                  className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-100 rounded text-xs cursor-pointer"
                 >
-                  Cancel
+                  Hide (Keep Work)
                 </button>
                 {!confirmPostOpen && (
-                  <button
-                    type="submit"
-                    disabled={submitting || formItems.length === 0}
-                    className="px-4 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded text-xs font-semibold cursor-pointer shadow-xs transition-colors flex items-center gap-1.5"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Review &amp; Confirm Adjustment</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={submitting || formItems.length === 0}
+                      onClick={() => handleSaveAdjustment('draft')}
+                      className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white rounded text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>{editingAdjustmentId ? 'Update Draft' : 'Save as Draft'}</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submitting || formItems.length === 0}
+                      className="px-4 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white rounded text-xs font-semibold cursor-pointer shadow-xs transition-colors flex items-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Review &amp; Post Adjustment</span>
+                    </button>
+                  </>
                 )}
               </div>
             </form>

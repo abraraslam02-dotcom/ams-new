@@ -130,6 +130,7 @@ export interface StockAdjustment {
   created_by_name: string;
   created_at: string;
   journal_voucher_id: number | null;
+  status?: 'draft' | 'completed' | 'cancelled' | string;
   items?: StockAdjustmentItem[];
 }
 
@@ -163,6 +164,7 @@ export interface StockTransfer {
   created_by: number;
   created_by_name: string;
   created_at: string;
+  status?: 'draft' | 'completed' | 'cancelled' | string;
   items?: StockTransferItem[];
 }
 

@@ -55,7 +55,125 @@ export interface MRPerformanceRow {
   excessValue: number;
   excessQty: number;
   requiredDailyAvgValue: number;
+  managerId?: number | null;
+  managerCode?: string | null;
+  managerName?: string | null;
+  managerDesignation?: string | null;
+  managerTerritory?: string | null;
+  managerChain?: string | null;
   rank?: number;
+}
+
+export interface ManagerRecord {
+  id: number;
+  manager_code: string;
+  manager_name: string;
+  designation: string;
+  hierarchy_level: number;
+  mobile_number: string;
+  whatsapp_number: string | null;
+  email: string | null;
+  principal_id: number | null;
+  principal_name?: string | null;
+  territory: string | null;
+  parent_manager_id: number | null;
+  parent_manager_name?: string | null;
+  parent_manager_designation?: string | null;
+  joining_date: string;
+  status: string;
+  remarks: string | null;
+}
+
+/**
+ * Infers default numeric hierarchy level (1=top executive, 4=field supervisor) from designation title.
+ */
+export function inferManagerHierarchyLevel(designation: string): number {
+  const d = (designation || '').toLowerCase();
+  if (d.includes('national') || d.includes('nsm') || d.includes('general') || d.includes('gm') || d.includes('director') || d.includes('country') || d.includes('chief')) {
+    return 1;
+  }
+  if (d.includes('regional') || d.includes('rsm') || d.includes('zonal') || d.includes('zsm') || d.includes('sales manager') || d.includes('business unit') || d.includes('bum') || d.includes('divisional') || d === 'sm') {
+    return 2;
+  }
+  if (d.includes('area') || d.includes('asm') || d.includes('am') || d.includes('district') || d.includes('dsm')) {
+    return 3;
+  }
+  if (d.includes('territory') || d.includes('tm') || d.includes('supervisor') || d.includes('team lead') || d.includes('field')) {
+    return 4;
+  }
+  return 3;
+}
+
+/**
+ * Loads all managers and returns maps for fast parent/child traversal and breadcrumb chain building.
+ */
+export function buildManagerHierarchyMaps() {
+  const db = getDatabase();
+  const managers = db
+    .prepare(`
+      SELECT 
+        m.id, m.manager_code, m.manager_name, m.designation, m.hierarchy_level,
+        m.mobile_number, m.whatsapp_number, m.email, m.principal_id,
+        c.company_name as principal_name, m.territory, m.parent_manager_id,
+        m.joining_date, m.status, m.remarks
+      FROM mr_managers m
+      LEFT JOIN item_companies c ON c.id = m.principal_id
+      ORDER BY m.hierarchy_level ASC, m.manager_name ASC
+    `)
+    .all() as ManagerRecord[];
+
+  const byId = new Map<number, ManagerRecord>();
+  const childrenMap = new Map<number, number[]>();
+
+  for (const m of managers) {
+    byId.set(m.id, m);
+  }
+  for (const m of managers) {
+    if (m.parent_manager_id && byId.has(m.parent_manager_id)) {
+      const list = childrenMap.get(m.parent_manager_id) || [];
+      list.push(m.id);
+      childrenMap.set(m.parent_manager_id, list);
+    }
+  }
+
+  /** Returns the manager ID plus all descendant sub-manager IDs (cycle-safe). */
+  const getDescendantIds = (rootId: number, includeSelf = true): Set<number> => {
+    const result = new Set<number>();
+    const queue: number[] = [rootId];
+    const visited = new Set<number>([rootId]);
+    if (includeSelf) result.add(rootId);
+
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const kids = childrenMap.get(cur) || [];
+      for (const kid of kids) {
+        if (!visited.has(kid)) {
+          visited.add(kid);
+          result.add(kid);
+          queue.push(kid);
+        }
+      }
+    }
+    return result;
+  };
+
+  /** Returns top-down reporting chain string, e.g. "Ali (NSM) → Imran (SM) → Usman (Area Manager)" */
+  const getChainString = (managerId: number | null | undefined): string => {
+    if (!managerId) return '';
+    const chain: string[] = [];
+    const seen = new Set<number>();
+    let curId: number | null | undefined = managerId;
+    while (curId && !seen.has(curId)) {
+      seen.add(curId);
+      const m = byId.get(curId);
+      if (!m) break;
+      chain.unshift(`${m.manager_name} (${m.designation})`);
+      curId = m.parent_manager_id;
+    }
+    return chain.join(' → ');
+  };
+
+  return { managers, byId, childrenMap, getDescendantIds, getChainString };
 }
 
 /**
@@ -300,6 +418,7 @@ export function calculateMRPerformance(options: {
   asOfDate?: string; // YYYY-MM-DD
   mrId?: number | null;
   principalId?: number | null;
+  managerId?: number | null;
 }): {
   asOfDate: string;
   monthStr: string;
@@ -330,11 +449,16 @@ export function calculateMRPerformance(options: {
     : daysInMonth;
   const remainingDays = Math.max(1, daysInMonth - currentDay + 1);
 
+  const managerHierarchy = buildManagerHierarchyMaps();
+  const allowedManagerIds = options.managerId
+    ? managerHierarchy.getDescendantIds(options.managerId, true)
+    : null;
+
   // 1. Load active MRs
   let mrSql = `
     SELECT 
       r.id, r.mr_code, r.mr_name, r.mobile_number, r.whatsapp_number,
-      r.principal_id, c.company_name as principal_name
+      r.principal_id, r.manager_id, c.company_name as principal_name
     FROM mr_representatives r
     LEFT JOIN item_companies c ON c.id = r.principal_id
     WHERE r.status = 'Active'
@@ -350,6 +474,11 @@ export function calculateMRPerformance(options: {
     ))`;
     mrParams.push(options.principalId, options.principalId);
   }
+  if (allowedManagerIds && allowedManagerIds.size > 0) {
+    const placeholders = Array.from(allowedManagerIds).map(() => '?').join(',');
+    mrSql += ` AND r.manager_id IN (${placeholders})`;
+    mrParams.push(...Array.from(allowedManagerIds));
+  }
   mrSql += ` ORDER BY r.mr_code ASC`;
 
   const activeMRs = db.prepare(mrSql).all(...mrParams) as Array<{
@@ -359,6 +488,7 @@ export function calculateMRPerformance(options: {
     mobile_number: string;
     whatsapp_number: string | null;
     principal_id: number | null;
+    manager_id: number | null;
     principal_name: string | null;
   }>;
 
@@ -597,6 +727,7 @@ export function calculateMRPerformance(options: {
     totalPendingVal += pendingVal;
     totalQtySold += actualQty;
 
+    const mgr = mr.manager_id ? managerHierarchy.byId.get(mr.manager_id) : undefined;
     results.push({
       mrId: mr.id,
       mrCode: mr.mr_code,
@@ -626,6 +757,12 @@ export function calculateMRPerformance(options: {
       excessValue: excessVal,
       excessQty: excessQty,
       requiredDailyAvgValue: requiredDailyAvg,
+      managerId: mgr?.id || null,
+      managerCode: mgr?.manager_code || null,
+      managerName: mgr?.manager_name || null,
+      managerDesignation: mgr?.designation || null,
+      managerTerritory: mgr?.territory || null,
+      managerChain: mgr ? managerHierarchy.getChainString(mgr.id) : null,
     });
   }
 
@@ -843,7 +980,7 @@ DAILY MR PERFORMANCE REPORT
 Date: ${formattedDate}
 
 MR: ${row.mrName} (${row.mrCode})
-Principal: ${row.principalName}
+Principal: ${row.principalName}${row.managerName ? `\nManager: ${row.managerName} (${row.managerDesignation || 'Manager'})` : ''}
 
 TODAY'S PERFORMANCE
 

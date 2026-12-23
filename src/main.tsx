@@ -105,16 +105,31 @@ async function clearAllBrowserCaches(): Promise<void> {
   }
 }
 
-async function checkForPublishedUpdate(): Promise<boolean> {
+function isViteDevRuntime(): boolean {
+  if (typeof window === 'undefined') return true;
+  if (CLIENT_BUILD_ID === 'dev') return true;
+  return !getCurrentMainAssetPath();
+}
+
+let lastUpdateCheckAt = 0;
+
+async function checkForPublishedUpdate(force = false): Promise<boolean> {
   if (typeof window === 'undefined' || !navigator.onLine) return false;
+  if (isViteDevRuntime()) {
+    return false;
+  }
+  const now = Date.now();
+  if (!force && now - lastUpdateCheckAt < 30000) {
+    return false;
+  }
+  lastUpdateCheckAt = now;
   try {
     if (swRegistrationRef) {
       await swRegistrationRef.update().catch(() => {});
     }
 
     const currentAsset = getCurrentMainAssetPath();
-    if (!currentAsset && CLIENT_BUILD_ID === 'dev') {
-      // Dev mode (Vite serves /src/main.tsx directly) — skip production bundle hash comparison
+    if (!currentAsset) {
       return false;
     }
 
@@ -156,27 +171,9 @@ async function checkForPublishedUpdate(): Promise<boolean> {
   return false;
 }
 
-async function preloadEssentialLazyModules(): Promise<void> {
-  if (typeof window === 'undefined' || !navigator.onLine) return;
-  try {
-    await Promise.allSettled([
-      import('./components/views/DashboardView'),
-      import('./components/views/DashboardCharts'),
-      import('./components/sales/SalesInvoiceDatasheet'),
-      import('./components/purchases/PurchasesWorkspaceView'),
-      import('./components/items/ItemsMasterView'),
-      import('./components/accounts/AccountsMasterView'),
-      import('./components/inventory/InventoryWorkspaceView'),
-      import('./components/accounting/CashBookModuleView'),
-      import('./components/accounting/LedgersWorkspaceView'),
-    ]);
-  } catch {
-    // Ignore preload errors
-  }
-}
-
 async function warmOfflineAppShellCache() {
   if (typeof window === 'undefined' || !('caches' in window) || !navigator.onLine) return;
+  if (isViteDevRuntime()) return;
   try {
     if ('serviceWorker' in navigator) {
       await navigator.serviceWorker.ready.catch(() => {});
@@ -200,19 +197,19 @@ async function warmOfflineAppShellCache() {
 
     document.querySelectorAll('script[src]').forEach((el) => {
       const src = el.getAttribute('src');
-      if (src && (src.startsWith('/') || src.startsWith(window.location.origin))) {
+      if (src && (src.startsWith('/assets/') || src.startsWith(`${window.location.origin}/assets/`))) {
         urlsToWarm.add(src);
       }
     });
 
     document.querySelectorAll('link[rel="stylesheet"][href]').forEach((el) => {
       const href = el.getAttribute('href');
-      if (href && (href.startsWith('/') || href.startsWith(window.location.origin))) {
+      if (href && (href.startsWith('/assets/') || href.startsWith(`${window.location.origin}/assets/`))) {
         urlsToWarm.add(href);
       }
     });
 
-    // Also include all loaded same-origin scripts, modules, stylesheets, and fonts from Performance Resource Timing
+    // Also include loaded compiled /assets/ resources from Performance Resource Timing
     if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
       const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
       for (const entry of resources) {
@@ -221,10 +218,7 @@ async function warmOfflineAppShellCache() {
           const u = new URL(entry.name, window.location.origin);
           if (
             u.origin === window.location.origin &&
-            !u.pathname.startsWith('/api/') &&
-            !u.pathname.startsWith('/__') &&
-            u.pathname !== '/version.json' &&
-            u.pathname !== '/sw.js'
+            u.pathname.startsWith('/assets/')
           ) {
             urlsToWarm.add(u.pathname + u.search);
           }
@@ -235,86 +229,101 @@ async function warmOfflineAppShellCache() {
     }
 
     const warmList = Array.from(urlsToWarm);
-    if (navigator.serviceWorker?.controller) {
-      navigator.serviceWorker.controller.postMessage({
-        type: 'WARM_URLS',
-        urls: warmList,
-      });
+    const uncachedUrls: string[] = [];
+    for (const url of warmList) {
+      const existing = await cache.match(url);
+      if (!existing) {
+        uncachedUrls.push(url);
+      }
     }
+    if (uncachedUrls.length === 0) return;
 
-    await Promise.allSettled(
-      warmList.map(async (url) => {
-        const existing = await cache.match(url);
-        if (existing) return;
-        const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
-        if (res && res.ok && !res.redirected && !String(res.url || '').includes('__cookie_check')) {
-          await cache.put(url, res.clone());
-          try {
-            const parsed = new URL(url, window.location.origin);
-            if (parsed.search) {
-              await cache.put(parsed.pathname, res.clone());
+    // Fetch uncached shell assets in small throttled batches (avoid proxy 429 burst limits)
+    const batchSize = 4;
+    for (let i = 0; i < uncachedUrls.length; i += batchSize) {
+      const chunk = uncachedUrls.slice(i, i + batchSize);
+      await Promise.allSettled(
+        chunk.map(async (url) => {
+          const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+          if (res && res.ok && !res.redirected && !String(res.url || '').includes('__cookie_check')) {
+            await cache.put(url, res.clone());
+            try {
+              const parsed = new URL(url, window.location.origin);
+              if (parsed.search) {
+                await cache.put(parsed.pathname, res.clone());
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
           }
-        }
-      })
-    );
+        })
+      );
+    }
   } catch {
     // Ignore cache warm errors when offline
   }
 }
 
 if (typeof window !== 'undefined') {
+  const devRuntime = isViteDevRuntime();
+
   if ('serviceWorker' in navigator) {
-    swRegisterPromise = navigator.serviceWorker
-      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
-      .then((reg) => {
-        swRegistrationRef = reg;
-        if (reg.waiting) {
-          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-        }
-        reg.addEventListener('updatefound', () => {
-          const newWorker = reg.installing;
-          if (!newWorker) return;
-          newWorker.addEventListener('statechange', () => {
-            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-              newWorker.postMessage({ type: 'SKIP_WAITING' });
-            }
+    if (devRuntime) {
+      // Unregister any leftover SW in Vite dev/preview mode so unbundled module requests aren't duplicated or blocked
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.allSettled(regs.map((r) => r.unregister())))
+        .catch(() => {});
+    } else {
+      swRegisterPromise = navigator.serviceWorker
+        .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+        .then((reg) => {
+          swRegistrationRef = reg;
+          if (reg.waiting) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          }
+          reg.addEventListener('updatefound', () => {
+            const newWorker = reg.installing;
+            if (!newWorker) return;
+            newWorker.addEventListener('statechange', () => {
+              if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                newWorker.postMessage({ type: 'SKIP_WAITING' });
+              }
+            });
           });
-        });
-        if (navigator.onLine) {
-          reg.update().catch(() => {});
-        }
-        return reg;
-      })
-      .catch(() => null);
+          if (navigator.onLine) {
+            reg.update().catch(() => {});
+          }
+          return reg;
+        })
+        .catch(() => null);
+    }
   }
 
-  window.addEventListener('load', () => {
-    void (async () => {
-      const triggeredUpdate = await checkForPublishedUpdate();
-      if (!triggeredUpdate) {
-        await warmOfflineAppShellCache();
-        await preloadEssentialLazyModules();
-        await warmOfflineAppShellCache();
-      }
-    })();
-  });
+  if (!devRuntime) {
+    window.addEventListener('load', () => {
+      void (async () => {
+        const triggeredUpdate = await checkForPublishedUpdate(true);
+        if (!triggeredUpdate) {
+          await warmOfflineAppShellCache();
+        }
+      })();
+    });
 
-  window.addEventListener('focus', () => {
-    void checkForPublishedUpdate();
-  });
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
+    window.addEventListener('focus', () => {
       void checkForPublishedUpdate();
-    }
-  });
+    });
 
-  window.setInterval(() => {
-    void checkForPublishedUpdate();
-  }, 5 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        void checkForPublishedUpdate();
+      }
+    });
+
+    window.setInterval(() => {
+      void checkForPublishedUpdate(true);
+    }, 5 * 60 * 1000);
+  }
 }
 
 class AppErrorBoundary extends React.Component<

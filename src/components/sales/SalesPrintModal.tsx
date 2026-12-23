@@ -1096,9 +1096,22 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                         : ''}
                     </span>
                   </div>
-                  {isReturn && docRecord.original_invoice_number && (
+                  {isReturn && (docRecord.original_invoice_number || docRecord.return_source) && (
                     <div className="text-xs text-slate-700 mt-0.5 font-mono">
-                      Orig. Invoice: <strong>{docRecord.original_invoice_number}</strong>
+                      {docRecord.original_invoice_number ? (
+                        <>
+                          Orig. Invoice: <strong>{docRecord.original_invoice_number}</strong>
+                        </>
+                      ) : (
+                        <>
+                          Source:{' '}
+                          <strong>
+                            {docRecord.return_source === 'other_store'
+                              ? 'Other Medical Store Return'
+                              : 'Direct Return'}
+                          </strong>
+                        </>
+                      )}
                     </div>
                   )}
                   {!isReturn &&
@@ -1967,6 +1980,8 @@ export const SalesPrintModal: React.FC<SalesPrintModalProps> = ({
                           {isReturn ? docRecord.return_number : docRecord.invoice_number}
                           {isReturn && docRecord.original_invoice_number
                             ? ` (Ref: ${docRecord.original_invoice_number})`
+                            : isReturn && docRecord.return_source === 'other_store'
+                            ? ' (Other Store)'
                             : ''}
                         </td>
                       </tr>

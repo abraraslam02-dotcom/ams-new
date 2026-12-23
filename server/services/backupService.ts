@@ -7,6 +7,12 @@ import Database from 'better-sqlite3';
 import { config, isTemporaryStoragePath, validatePermanentStorageLocation } from '../config.ts';
 import { getPakistanDateISO, getPakistanFilenameStamp } from '../utils/pakistanTime.ts';
 import {
+  createSingleFileZipBuffer,
+  extractFirstFileFromZipBuffer,
+  getZipFilenameForDb,
+  isZipBuffer,
+} from '../utils/zipArchive.ts';
+import {
   getDatabase,
   closeDatabaseConnection,
   reopenDatabaseConnection,
@@ -880,6 +886,10 @@ export interface CreatedNumberedBackupResult extends BackupRecord {
   dDriveTargetFolder: string;
   dDriveExactFilePath: string | null;
   dDriveError: string | null;
+  zipFilename?: string | null;
+  zipFilePath?: string | null;
+  zipFileSizeBytes?: number;
+  dDriveExactZipFilePath?: string | null;
 }
 
 /**
@@ -1032,6 +1042,27 @@ export function createNumberedAbrarBackup(options: {
     dDriveBackupError: writtenDirectlyToDDrive ? null : dCheck.error,
   });
 
+  // Create companion WinZip (.zip) archive alongside the .db backup (ready for email attachment)
+  let zipFilename: string | null = null;
+  let zipFilePath: string | null = null;
+  let zipFileSizeBytes = 0;
+  let dDriveExactZipFilePath: string | null = null;
+  try {
+    const dbBytes = fs.readFileSync(targetPath);
+    const zName = getZipFilenameForDb(filename);
+    const zBuf = createSingleFileZipBuffer(filename, dbBytes);
+    const zPath = path.join(path.dirname(targetPath), zName);
+    fs.writeFileSync(zPath, zBuf);
+    zipFilename = zName;
+    zipFilePath = zPath;
+    zipFileSizeBytes = zBuf.length;
+    if (writtenDirectlyToDDrive && dDriveExactFilePath) {
+      dDriveExactZipFilePath = path.join(path.dirname(dDriveExactFilePath), zName);
+    }
+  } catch (zipErr) {
+    console.warn('[AMS Backup] Companion .zip archive skipped:', zipErr);
+  }
+
   // Apply retention policy
   applyBackupRetentionPolicy();
 
@@ -1046,6 +1077,10 @@ export function createNumberedAbrarBackup(options: {
     dDriveTargetFolder,
     dDriveExactFilePath,
     dDriveError: writtenDirectlyToDDrive ? null : dCheck.error,
+    zipFilename,
+    zipFilePath,
+    zipFileSizeBytes,
+    dDriveExactZipFilePath,
   };
 }
 
@@ -1461,14 +1496,24 @@ export function stageAndVerifyUploadedBackup(params: {
   verification: BackupVerificationResult;
 } {
   const backupDir = getBackupDirectory();
-  const safeBase = path
-    .basename(params.originalFilename || 'Uploaded_Backup.db')
-    .replace(/[^a-zA-Z0-9._-]/g, '_');
-  const finalName = safeBase.endsWith('.db') ? safeBase : `${safeBase}.db`;
-  const stagedPath = path.join(backupDir, finalName);
+  let effectiveOriginalName = params.originalFilename || 'Uploaded_Backup.db';
+  let decodedBuffer = params.fileBuffer;
+
+  // Support WinZip / PKZIP (.zip) backup uploads transparently — extract inner .db/.sqlite file
+  if (isZipBuffer(decodedBuffer) || effectiveOriginalName.toLowerCase().endsWith('.zip')) {
+    const extracted = extractFirstFileFromZipBuffer(decodedBuffer, [
+      '.db',
+      '.sqlite',
+      '.sqlite3',
+      '.bak',
+    ]);
+    if (extracted && extracted.data.length > 0) {
+      decodedBuffer = extracted.data;
+      effectiveOriginalName = extracted.filename;
+    }
+  }
 
   // Support gzip-compressed SQLite backups transparently if compressed on disk/download
-  let decodedBuffer = params.fileBuffer;
   if (
     decodedBuffer.length >= 2 &&
     decodedBuffer[0] === 0x1f &&
@@ -1480,6 +1525,12 @@ export function stageAndVerifyUploadedBackup(params: {
       // Keep original buffer if not valid gzip
     }
   }
+
+  const safeBase = path
+    .basename(effectiveOriginalName)
+    .replace(/[^a-zA-Z0-9._-]/g, '_');
+  const finalName = safeBase.endsWith('.db') ? safeBase : `${safeBase}.db`;
+  const stagedPath = path.join(backupDir, finalName);
 
   fs.writeFileSync(stagedPath, decodedBuffer);
   let verification = verifyBackupFile(stagedPath);

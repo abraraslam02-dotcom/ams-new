@@ -16,15 +16,17 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { api } from '../../services/api';
-import { MedicalRepresentative, PrincipalCompany } from '../../types/mr';
+import { MedicalRepresentative, PrincipalCompany, MRManager } from '../../types/mr';
 import { getPakistanDateISO } from '../../utils/formatters';
 
 export const MRRegistrationTab: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [representatives, setRepresentatives] = useState<MedicalRepresentative[]>([]);
   const [principals, setPrincipals] = useState<PrincipalCompany[]>([]);
+  const [managers, setManagers] = useState<MRManager[]>([]);
   const [search, setSearch] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [managerFilter, setManagerFilter] = useState<string>('all');
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -37,6 +39,7 @@ export const MRRegistrationTab: React.FC = () => {
     mobile_number: string;
     whatsapp_number: string;
     principal_id: string;
+    manager_id: string;
     joining_date: string;
     status: 'Active' | 'Inactive';
     remarks: string;
@@ -45,6 +48,7 @@ export const MRRegistrationTab: React.FC = () => {
     mobile_number: '',
     whatsapp_number: '',
     principal_id: '',
+    manager_id: '',
     joining_date: getPakistanDateISO().slice(0, 10),
     status: 'Active',
     remarks: '',
@@ -55,7 +59,7 @@ export const MRRegistrationTab: React.FC = () => {
     try {
       setLoading(true);
       setError(null);
-      const res = await api.getMRList({ search, status: statusFilter });
+      const res = await api.getMRList({ search, status: statusFilter, managerId: managerFilter });
       setRepresentatives(res.representatives || []);
     } catch (err: any) {
       setError(err?.message || 'Failed to fetch medical representatives.');
@@ -66,10 +70,14 @@ export const MRRegistrationTab: React.FC = () => {
 
   const fetchPrincipals = async () => {
     try {
-      const res = await api.getMRPrincipals();
-      setPrincipals(res.principals || []);
+      const [pRes, mRes] = await Promise.all([
+        api.getMRPrincipals(),
+        api.getMRManagers({ status: 'Active' }),
+      ]);
+      setPrincipals(pRes.principals || []);
+      setManagers(mRes.managers || []);
     } catch (err: any) {
-      console.warn('Failed to fetch principals', err);
+      console.warn('Failed to fetch principals/managers', err);
     }
   };
 
@@ -82,7 +90,7 @@ export const MRRegistrationTab: React.FC = () => {
       fetchRepresentatives();
     }, 250);
     return () => clearTimeout(timer);
-  }, [search, statusFilter]);
+  }, [search, statusFilter, managerFilter]);
 
   const handleOpenCreate = () => {
     setIsEditing(false);
@@ -92,6 +100,7 @@ export const MRRegistrationTab: React.FC = () => {
       mobile_number: '',
       whatsapp_number: '',
       principal_id: principals.length > 0 ? String(principals[0].id) : '',
+      manager_id: '',
       joining_date: getPakistanDateISO().slice(0, 10),
       status: 'Active',
       remarks: '',
@@ -107,6 +116,7 @@ export const MRRegistrationTab: React.FC = () => {
       mobile_number: mr.mobile_number,
       whatsapp_number: mr.whatsapp_number || '',
       principal_id: mr.principal_id ? String(mr.principal_id) : '',
+      manager_id: mr.manager_id ? String(mr.manager_id) : '',
       joining_date: mr.joining_date || getPakistanDateISO().slice(0, 10),
       status: mr.status,
       remarks: mr.remarks || '',
@@ -130,6 +140,7 @@ export const MRRegistrationTab: React.FC = () => {
           mobile_number: formData.mobile_number.trim(),
           whatsapp_number: formData.whatsapp_number.trim() || null,
           principal_id: formData.principal_id ? parseInt(formData.principal_id, 10) : null,
+          manager_id: formData.manager_id ? parseInt(formData.manager_id, 10) : null,
           joining_date: formData.joining_date,
           status: formData.status,
           remarks: formData.remarks.trim() || null,
@@ -141,6 +152,7 @@ export const MRRegistrationTab: React.FC = () => {
           mobile_number: formData.mobile_number.trim(),
           whatsapp_number: formData.whatsapp_number.trim() || null,
           principal_id: formData.principal_id ? parseInt(formData.principal_id, 10) : null,
+          manager_id: formData.manager_id ? parseInt(formData.manager_id, 10) : null,
           joining_date: formData.joining_date,
           status: formData.status,
           remarks: formData.remarks.trim() || null,
@@ -177,6 +189,8 @@ export const MRRegistrationTab: React.FC = () => {
       'Mobile Number': r.mobile_number,
       'WhatsApp Number': r.whatsapp_number || r.mobile_number,
       'Default Principal': r.default_principal_name || 'N/A',
+      'Reporting Manager': r.manager_name ? `${r.manager_name} (${r.manager_designation || 'Manager'})` : 'Unassigned',
+      'Management Chain': r.manager_chain || '',
       'Joining Date': r.joining_date,
       Status: r.status,
       'Active Assignments': r.active_assignments_count || 0,
@@ -213,6 +227,20 @@ export const MRRegistrationTab: React.FC = () => {
               className="w-full pl-9 pr-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-400"
             />
           </div>
+
+          <select
+            value={managerFilter}
+            onChange={(e) => setManagerFilter(e.target.value)}
+            className="px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-200 max-w-[200px]"
+          >
+            <option value="all">All Managers</option>
+            <option value="unassigned">Unassigned Only</option>
+            {managers.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.manager_name} ({m.designation})
+              </option>
+            ))}
+          </select>
 
           <select
             value={statusFilter}
@@ -276,6 +304,7 @@ export const MRRegistrationTab: React.FC = () => {
                 <th className="py-2.5 px-3">Mobile Contact</th>
                 <th className="py-2.5 px-3">WhatsApp</th>
                 <th className="py-2.5 px-3">Default Principal</th>
+                <th className="py-2.5 px-3">Reporting Manager</th>
                 <th className="py-2.5 px-3 w-24">Joining Date</th>
                 <th className="py-2.5 px-3 text-center w-24">Assignments</th>
                 <th className="py-2.5 px-3 w-20 text-center">Status</th>
@@ -286,7 +315,7 @@ export const MRRegistrationTab: React.FC = () => {
             <tbody className="divide-y divide-slate-800/60 font-sans">
               {representatives.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="py-8 text-center text-slate-500 text-xs">
+                  <td colSpan={12} className="py-8 text-center text-slate-500 text-xs">
                     {loading ? 'Loading representatives...' : 'No Medical Representatives found. Click "Register MR" to add one.'}
                   </td>
                 </tr>
@@ -312,6 +341,16 @@ export const MRRegistrationTab: React.FC = () => {
                     </td>
                     <td className="py-2.5 px-3 text-slate-300">
                       {mr.default_principal_name || '—'}
+                    </td>
+                    <td className="py-2.5 px-3" title={mr.manager_chain || ''}>
+                      {mr.manager_name ? (
+                        <div>
+                          <div className="text-slate-100 font-medium text-[11px]">{mr.manager_name}</div>
+                          <div className="text-[10px] text-purple-300">{mr.manager_designation}</div>
+                        </div>
+                      ) : (
+                        <span className="text-rose-400/80 text-[11px]">Unassigned</span>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-400">{mr.joining_date}</td>
                     <td className="py-2.5 px-3 text-center font-mono">
@@ -410,22 +449,41 @@ export const MRRegistrationTab: React.FC = () => {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-slate-300 font-semibold mb-1">
-                  Primary Pharmaceutical Principal
-                </label>
-                <select
-                  value={formData.principal_id}
-                  onChange={(e) => setFormData({ ...formData, principal_id: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-cyan-400"
-                >
-                  <option value="">None / Floating Representative</option>
-                  {principals.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.company_name} ({p.principal_code})
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-300 font-semibold mb-1">
+                    Primary Pharmaceutical Principal
+                  </label>
+                  <select
+                    value={formData.principal_id}
+                    onChange={(e) => setFormData({ ...formData, principal_id: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-cyan-400"
+                  >
+                    <option value="">None / Floating Representative</option>
+                    {principals.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.company_name} ({p.principal_code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-300 font-semibold mb-1">
+                    Reporting Manager
+                  </label>
+                  <select
+                    value={formData.manager_id}
+                    onChange={(e) => setFormData({ ...formData, manager_id: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-cyan-400"
+                  >
+                    <option value="">Unassigned</option>
+                    {managers.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.manager_name} — {m.designation}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">

@@ -52,13 +52,33 @@ export const InventoryWorkspaceView: React.FC<InventoryWorkspaceViewProps> = ({
   onSubTabChange,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<InventorySubTab>(initialSubTab);
+  const [visitedSubTabs, setVisitedSubTabs] = useState<Set<InventorySubTab>>(
+    () => new Set([initialSubTab])
+  );
 
   // Sync if prop changes
   React.useEffect(() => {
     if (initialSubTab && initialSubTab !== activeSubTab) {
       setActiveSubTab(initialSubTab);
     }
+    if (initialSubTab) {
+      setVisitedSubTabs((prev) => {
+        if (prev.has(initialSubTab)) return prev;
+        const next = new Set(prev);
+        next.add(initialSubTab);
+        return next;
+      });
+    }
   }, [initialSubTab]);
+
+  React.useEffect(() => {
+    setVisitedSubTabs((prev) => {
+      if (prev.has(activeSubTab)) return prev;
+      const next = new Set(prev);
+      next.add(activeSubTab);
+      return next;
+    });
+  }, [activeSubTab]);
 
   const handleSelectTab = (tab: InventorySubTab) => {
     setActiveSubTab(tab);
@@ -125,10 +145,22 @@ export const InventoryWorkspaceView: React.FC<InventoryWorkspaceViewProps> = ({
       )}
       {activeSubTab === 'inv-low-stock' && <LowStockView />}
       {activeSubTab === 'inv-company-product-order' && <CompanyProductOrderView />}
-      {activeSubTab === 'inv-adjustment' && <StockAdjustmentView />}
-      {activeSubTab === 'inv-transfer' && <StockTransferView />}
+      {visitedSubTabs.has('inv-adjustment') && (
+        <div className={activeSubTab === 'inv-adjustment' ? 'block' : 'hidden'}>
+          <StockAdjustmentView />
+        </div>
+      )}
+      {visitedSubTabs.has('inv-transfer') && (
+        <div className={activeSubTab === 'inv-transfer' ? 'block' : 'hidden'}>
+          <StockTransferView />
+        </div>
+      )}
       {activeSubTab === 'inv-ledger' && <StockLedgerView />}
-      {activeSubTab === 'inv-verification' && <PhysicalVerificationView />}
+      {visitedSubTabs.has('inv-verification') && (
+        <div className={activeSubTab === 'inv-verification' ? 'block' : 'hidden'}>
+          <PhysicalVerificationView />
+        </div>
+      )}
       {activeSubTab === 'inv-variant-reports' && <VariantReportsView />}
     </div>
   );

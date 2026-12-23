@@ -3,7 +3,11 @@ import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import { getDatabase, syncRuntimeToSeedDatabase } from '../db/connection.ts';
-import { recalculateAccountBalance } from './accounts.ts';
+import {
+  recalculateAccountBalance,
+  ensureLocalUdharPartyLinkSchema,
+  syncAllFlaggedPartyAccountsToLocalUdhar,
+} from './accounts.ts';
 import { bumpDbResetEpoch } from '../db/resetState.ts';
 import { authenticateToken } from '../middleware/authMiddleware.ts';
 import {
@@ -21,7 +25,18 @@ import {
   restoreDatabaseFromBackup,
   resolveBackupFilePath,
   listBackups,
+  getLocalNetworkAddresses,
 } from '../services/backupService.ts';
+import {
+  createSingleFileZipBuffer,
+  getZipFilenameForDb,
+} from '../utils/zipArchive.ts';
+import {
+  DEFAULT_MOBILE_SYNC_SETTINGS,
+  type MobileSyncSettings,
+  type MobileSyncMode,
+  type MobileStockVisibility,
+} from '../../src/types/mobileSync.ts';
 import {
   round2,
   parsePacking,
@@ -36,6 +51,10 @@ import {
 import {
   resetCloudPersistenceState,
 } from '../services/cloudPersistenceService.ts';
+import {
+  calculateLineTaxBreakdown,
+  resolveItemTaxConfig,
+} from '../../src/utils/taxCalculation.ts';
 
 export const enhancementsRouter = express.Router();
 
@@ -130,6 +149,166 @@ function generateBookingNumber(db: ReturnType<typeof getDatabase>, offset = 0): 
   return `BKG-${year}-${String(seq).padStart(4, '0')}`;
 }
 
+function ensureMobileSyncSettingsTable(db: ReturnType<typeof getDatabase>): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS mobile_sync_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      sync_mode TEXT NOT NULL DEFAULT 'hybrid',
+      auto_sync_catalog_on_login INTEGER NOT NULL DEFAULT 1,
+      auto_sync_catalog_interval_mins INTEGER NOT NULL DEFAULT 30,
+      auto_upload_on_finalize INTEGER NOT NULL DEFAULT 1,
+      auto_upload_on_reconnect INTEGER NOT NULL DEFAULT 1,
+      auto_pull_status_when_online INTEGER NOT NULL DEFAULT 1,
+      auto_import_to_supply_bookings INTEGER NOT NULL DEFAULT 0,
+      auto_generate_supply_on_auto_import INTEGER NOT NULL DEFAULT 0,
+      require_super_admin_review INTEGER NOT NULL DEFAULT 1,
+      allow_offline_export_files INTEGER NOT NULL DEFAULT 1,
+      mobile_stock_visibility TEXT NOT NULL DEFAULT 'exact_qty',
+      allow_overstock_booking INTEGER NOT NULL DEFAULT 1,
+      public_app_url TEXT NOT NULL DEFAULT '',
+      updated_by TEXT NOT NULL DEFAULT 'System',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT OR IGNORE INTO mobile_sync_settings (id) VALUES (1);
+  `);
+}
+
+function getMobileSyncSettings(db: ReturnType<typeof getDatabase>): MobileSyncSettings {
+  ensureMobileSyncSettingsTable(db);
+  const row = db
+    .prepare('SELECT * FROM mobile_sync_settings WHERE id = 1')
+    .get() as Record<string, unknown> | undefined;
+  if (!row) return { ...DEFAULT_MOBILE_SYNC_SETTINGS };
+  const rawMode = String(row.sync_mode || 'hybrid');
+  const sync_mode: MobileSyncMode =
+    rawMode === 'offline_only' || rawMode === 'online_auto' || rawMode === 'hybrid'
+      ? rawMode
+      : 'hybrid';
+  const rawVis = String(row.mobile_stock_visibility || 'exact_qty');
+  const mobile_stock_visibility: MobileStockVisibility =
+    rawVis === 'exact_qty' || rawVis === 'in_stock_only' || rawVis === 'hide_stock'
+      ? rawVis
+      : 'exact_qty';
+  return {
+    sync_mode,
+    auto_sync_catalog_on_login: Number(row.auto_sync_catalog_on_login ?? 1) === 1,
+    auto_sync_catalog_interval_mins: Math.max(0, Number(row.auto_sync_catalog_interval_mins ?? 30)),
+    auto_upload_on_finalize: Number(row.auto_upload_on_finalize ?? 1) === 1,
+    auto_upload_on_reconnect: Number(row.auto_upload_on_reconnect ?? 1) === 1,
+    auto_pull_status_when_online: Number(row.auto_pull_status_when_online ?? 1) === 1,
+    auto_import_to_supply_bookings: Number(row.auto_import_to_supply_bookings ?? 0) === 1,
+    auto_generate_supply_on_auto_import: Number(row.auto_generate_supply_on_auto_import ?? 0) === 1,
+    require_super_admin_review: Number(row.require_super_admin_review ?? 1) === 1,
+    allow_offline_export_files: Number(row.allow_offline_export_files ?? 1) === 1,
+    mobile_stock_visibility,
+    allow_overstock_booking: Number(row.allow_overstock_booking ?? 1) === 1,
+    public_app_url: String(row.public_app_url || '').trim(),
+    updated_by: String(row.updated_by || 'System'),
+    updated_at: String(row.updated_at || ''),
+  };
+}
+
+function saveMobileSyncSettings(
+  db: ReturnType<typeof getDatabase>,
+  patch: Partial<MobileSyncSettings>,
+  updatedBy: string
+): MobileSyncSettings {
+  const current = getMobileSyncSettings(db);
+  const next: MobileSyncSettings = {
+    sync_mode:
+      patch.sync_mode === 'offline_only' || patch.sync_mode === 'online_auto' || patch.sync_mode === 'hybrid'
+        ? patch.sync_mode
+        : current.sync_mode,
+    auto_sync_catalog_on_login:
+      patch.auto_sync_catalog_on_login !== undefined
+        ? Boolean(patch.auto_sync_catalog_on_login)
+        : current.auto_sync_catalog_on_login,
+    auto_sync_catalog_interval_mins:
+      patch.auto_sync_catalog_interval_mins !== undefined
+        ? Math.max(0, Math.min(1440, Number(patch.auto_sync_catalog_interval_mins) || 0))
+        : current.auto_sync_catalog_interval_mins,
+    auto_upload_on_finalize:
+      patch.auto_upload_on_finalize !== undefined
+        ? Boolean(patch.auto_upload_on_finalize)
+        : current.auto_upload_on_finalize,
+    auto_upload_on_reconnect:
+      patch.auto_upload_on_reconnect !== undefined
+        ? Boolean(patch.auto_upload_on_reconnect)
+        : current.auto_upload_on_reconnect,
+    auto_pull_status_when_online:
+      patch.auto_pull_status_when_online !== undefined
+        ? Boolean(patch.auto_pull_status_when_online)
+        : current.auto_pull_status_when_online,
+    auto_import_to_supply_bookings:
+      patch.auto_import_to_supply_bookings !== undefined
+        ? Boolean(patch.auto_import_to_supply_bookings)
+        : current.auto_import_to_supply_bookings,
+    auto_generate_supply_on_auto_import:
+      patch.auto_generate_supply_on_auto_import !== undefined
+        ? Boolean(patch.auto_generate_supply_on_auto_import)
+        : current.auto_generate_supply_on_auto_import,
+    require_super_admin_review:
+      patch.require_super_admin_review !== undefined
+        ? Boolean(patch.require_super_admin_review)
+        : current.require_super_admin_review,
+    allow_offline_export_files:
+      patch.allow_offline_export_files !== undefined
+        ? Boolean(patch.allow_offline_export_files)
+        : current.allow_offline_export_files,
+    mobile_stock_visibility:
+      patch.mobile_stock_visibility === 'exact_qty' ||
+      patch.mobile_stock_visibility === 'in_stock_only' ||
+      patch.mobile_stock_visibility === 'hide_stock'
+        ? patch.mobile_stock_visibility
+        : current.mobile_stock_visibility,
+    allow_overstock_booking:
+      patch.allow_overstock_booking !== undefined
+        ? Boolean(patch.allow_overstock_booking)
+        : current.allow_overstock_booking,
+    public_app_url:
+      patch.public_app_url !== undefined
+        ? String(patch.public_app_url || '').trim().replace(/\/+$/, '')
+        : current.public_app_url,
+  };
+
+  db.prepare(
+    `UPDATE mobile_sync_settings
+     SET sync_mode = ?,
+         auto_sync_catalog_on_login = ?,
+         auto_sync_catalog_interval_mins = ?,
+         auto_upload_on_finalize = ?,
+         auto_upload_on_reconnect = ?,
+         auto_pull_status_when_online = ?,
+         auto_import_to_supply_bookings = ?,
+         auto_generate_supply_on_auto_import = ?,
+         require_super_admin_review = ?,
+         allow_offline_export_files = ?,
+         mobile_stock_visibility = ?,
+         allow_overstock_booking = ?,
+         public_app_url = ?,
+         updated_by = ?,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = 1`
+  ).run(
+    next.sync_mode,
+    next.auto_sync_catalog_on_login ? 1 : 0,
+    next.auto_sync_catalog_interval_mins,
+    next.auto_upload_on_finalize ? 1 : 0,
+    next.auto_upload_on_reconnect ? 1 : 0,
+    next.auto_pull_status_when_online ? 1 : 0,
+    next.auto_import_to_supply_bookings ? 1 : 0,
+    next.auto_generate_supply_on_auto_import ? 1 : 0,
+    next.require_super_admin_review ? 1 : 0,
+    next.allow_offline_export_files ? 1 : 0,
+    next.mobile_stock_visibility,
+    next.allow_overstock_booking ? 1 : 0,
+    next.public_app_url,
+    updatedBy
+  );
+
+  return getMobileSyncSettings(db);
+}
+
 // ============================================================================
 // PART 1 & 2: SALESMAN MOBILE BOOKING APPLICATION / PWA AUTH & OFFLINE CATALOG
 // ============================================================================
@@ -216,7 +395,8 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
       `SELECT a.id, a.account_code, a.account_name, a.account_group, a.account_type, a.phone,
               a.address, COALESCE(NULLIF(a.town_name, ''), a.city, 'General Town') as town_name,
               a.town_id, a.area_id, a.area_name, a.assigned_salesman_id,
-              a.credit_limit, a.current_balance, a.current_balance_type
+              COALESCE(a.filer_status, 'Non-Filer') as filer_status,
+              CASE WHEN LOWER(TRIM(COALESCE(a.filer_status, ''))) IN ('exempt', 'exempted', 'tax exempt', 'tax exempted') THEN 1 ELSE 0 END as is_tax_exempted
        FROM accounts a
        WHERE a.status = 'Active'
          AND a.is_system_account = 0
@@ -239,7 +419,8 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
           `SELECT a.id, a.account_code, a.account_name, a.account_group, a.account_type, a.phone,
                   a.address, COALESCE(NULLIF(a.town_name, ''), a.city, 'General Town') as town_name,
                   a.town_id, a.area_id, a.area_name, a.assigned_salesman_id,
-                  a.credit_limit, a.current_balance, a.current_balance_type
+                  COALESCE(a.filer_status, 'Non-Filer') as filer_status,
+                  CASE WHEN LOWER(TRIM(COALESCE(a.filer_status, ''))) IN ('exempt', 'exempted', 'tax exempt', 'tax exempted') THEN 1 ELSE 0 END as is_tax_exempted
            FROM accounts a
            WHERE a.status = 'Active'
              AND a.is_system_account = 0
@@ -270,13 +451,38 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
   const allItems = db
     .prepare(
       `SELECT i.id, i.item_code, i.item_name, i.generic_name, i.company_name, i.category,
-              i.packing, i.trade_price, i.wholesale_price, i.retail_price, i.purchase_price,
-              i.tax_percent, i.discount_percent
+              i.packing, i.units_per_pack, i.trade_price, i.wholesale_price, i.retail_price, i.purchase_price,
+              i.tax_mode, i.tax_type, i.tax_value, i.tax_percent, i.further_tax_percent,
+              i.discount_percent, i.has_variants, i.minimum_stock
        FROM items i
        WHERE i.status = 'Active'
        ORDER BY i.company_name ASC, i.item_name ASC`
     )
     .all() as Array<Record<string, unknown>>;
+
+  let activeVariants: Array<Record<string, unknown>> = [];
+  try {
+    activeVariants = db
+      .prepare(
+        `SELECT id, parent_item_id, variant_code, variant_name, colour, flavour, variant_type,
+                packing, use_parent_pricing, purchase_price, trade_price, wholesale_price, retail_price,
+                discount_percent, tax_percent
+         FROM item_variants
+         WHERE status = 'Active'
+         ORDER BY parent_item_id ASC, id ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+  } catch {
+    activeVariants = [];
+  }
+
+  const variantsByItem = new Map<number, Array<Record<string, unknown>>>();
+  for (const v of activeVariants) {
+    const pId = Number(v.parent_item_id);
+    const list = variantsByItem.get(pId) || [];
+    list.push(v);
+    variantsByItem.set(pId, list);
+  }
 
   const filteredItems =
     permittedItemIds.length > 0
@@ -292,7 +498,8 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
   }
 
   const itemsWithStock = filteredItems.map((it) => {
-    const itemBatches = batchesByItem.get(Number(it.id)) || [];
+    const itemId = Number(it.id);
+    const itemBatches = batchesByItem.get(itemId) || [];
     const eligibleBatches = itemBatches.filter(
       (b) => !b.is_blocked && !b.is_expired && b.available_pack_qty > 0
     );
@@ -301,10 +508,77 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
     const tradePrice = round2(
       Number(it.trade_price || it.wholesale_price || it.retail_price || 0)
     );
+    const parentTax = resolveItemTaxConfig({
+      tax_mode: it.tax_mode as string | undefined,
+      tax_type: it.tax_type as string | undefined,
+      tax_value: (it.tax_value ?? it.tax_percent ?? 0) as number,
+      tax_percent: (it.tax_percent ?? 0) as number,
+      further_tax_percent: (it.further_tax_percent ?? 0) as number,
+    });
+
+    const rawVariants = variantsByItem.get(itemId) || [];
+    const variants = rawVariants.map((v) => {
+      const vId = Number(v.id);
+      const useParent = Number(v.use_parent_pricing ?? 1) === 1;
+      const vBatches = eligibleBatches.filter((b) => Number(b.variant_id || 0) === vId);
+      const vStock = vBatches.reduce((s, b) => s + b.available_pack_qty, 0);
+      const vFifo = vBatches[0] || null;
+      const vTradePrice = useParent
+        ? tradePrice
+        : round2(Number(v.trade_price || v.wholesale_price || v.retail_price || tradePrice));
+      const vRetailPrice = useParent
+        ? round2(Number(it.retail_price || 0))
+        : round2(Number(v.retail_price || it.retail_price || 0));
+      const vPurchasePrice = useParent
+        ? round2(Number(it.purchase_price || 0))
+        : round2(Number(v.purchase_price || it.purchase_price || 0));
+      const vTax = useParent
+        ? parentTax
+        : resolveItemTaxConfig({
+            tax_mode: parentTax.tax_mode,
+            tax_type: parentTax.tax_type,
+            tax_value: Number(v.tax_percent ?? parentTax.tax_value),
+            tax_percent: Number(v.tax_percent ?? parentTax.tax_percent),
+            further_tax_percent: parentTax.further_tax_percent,
+          });
+      return {
+        id: vId,
+        parent_item_id: itemId,
+        variant_code: String(v.variant_code || ''),
+        variant_name: String(v.variant_name || ''),
+        colour: String(v.colour || ''),
+        flavour: String(v.flavour || ''),
+        variant_type: String(v.variant_type || ''),
+        pack_size: String(v.packing || it.packing || '1x1'),
+        trade_price: vTradePrice,
+        retail_price: vRetailPrice,
+        purchase_price: vPurchasePrice,
+        discount_percent: useParent ? Number(it.discount_percent || 0) : Number(v.discount_percent || 0),
+        tax_mode: vTax.tax_mode,
+        tax_type: vTax.tax_type,
+        tax_value: vTax.tax_value,
+        tax_percent: vTax.tax_percent,
+        further_tax_percent: vTax.further_tax_percent,
+        available_stock: round2(vStock),
+        next_fifo_batch_no: vFifo?.batch_number || null,
+        next_fifo_expiry_date: vFifo?.expiry_date || null,
+      };
+    });
+
     return {
       ...it,
       pack_size: String(it.packing || '1x1'),
+      units_per_pack: Math.max(1, Number(it.units_per_pack || 1)),
       trade_price: tradePrice,
+      retail_price: round2(Number(it.retail_price || 0)),
+      purchase_price: round2(Number(it.purchase_price || 0)),
+      tax_mode: parentTax.tax_mode,
+      tax_type: parentTax.tax_type,
+      tax_value: parentTax.tax_value,
+      tax_percent: parentTax.tax_percent,
+      further_tax_percent: parentTax.further_tax_percent,
+      has_variants: Number(it.has_variants || 0) === 1 || variants.length > 0,
+      variants,
       available_stock: round2(availableStock),
       next_fifo_batch_no: nextFifoBatch?.batch_number || null,
       next_fifo_expiry_date: nextFifoBatch?.expiry_date || null,
@@ -343,6 +617,72 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
       }
     | undefined;
 
+  const syncSettings = getMobileSyncSettings(db);
+  const stockVis = syncSettings.mobile_stock_visibility;
+
+  let serverBookings: Array<Record<string, unknown>> = [];
+  try {
+    const rawServerBookings = db
+      .prepare(
+        `SELECT sb.id, sb.booking_number, sb.mobile_booking_uuid, sb.booking_date,
+                sb.town_id, sb.town_name, sb.area_id, sb.area_name,
+                sb.party_account_id, sb.party_code, sb.party_name,
+                sb.total_items, sb.total_quantity, sb.total_bonus,
+                sb.gross_amount, sb.discount_amount, sb.net_amount,
+                sb.status, sb.mobile_status, sb.remarks, sb.created_at,
+                MAX(ts.supply_number) as supply_number,
+                MAX(ts.supply_status) as supply_status
+         FROM supply_bookings sb
+         LEFT JOIN party_supply_items psi ON psi.booking_id = sb.id
+         LEFT JOIN town_supplies ts ON ts.id = psi.town_supply_id
+         WHERE sb.salesman_id = ?
+           AND sb.status != 'Cancelled'
+         GROUP BY sb.id
+         ORDER BY sb.booking_date DESC, sb.id DESC
+         LIMIT 150`
+      )
+      .all(salesmanId) as Array<Record<string, unknown>>;
+
+    const bookingIds = rawServerBookings
+      .map((row) => Number(row.id || 0))
+      .filter((id) => id > 0);
+    const itemsByBookingId = new Map<number, Array<Record<string, unknown>>>();
+
+    if (bookingIds.length > 0) {
+      const placeholders = bookingIds.map(() => '?').join(', ');
+      const lineRows = db
+        .prepare(
+          `SELECT sbi.*,
+                  COALESCE(i.tax_mode, 'qty') as item_tax_mode,
+                  COALESCE(i.tax_type, 'percentage') as item_tax_type,
+                  COALESCE(i.tax_value, i.tax_percent, 0) as item_tax_value,
+                  COALESCE(i.tax_percent, 0) as item_tax_percent,
+                  COALESCE(i.further_tax_percent, 0) as item_further_tax_percent,
+                  COALESCE(i.retail_price, 0) as item_retail_price,
+                  COALESCE(i.purchase_price, 0) as item_purchase_price
+           FROM supply_booking_items sbi
+           LEFT JOIN items i ON i.id = sbi.item_id
+           WHERE sbi.booking_id IN (${placeholders})
+           ORDER BY sbi.booking_id ASC, sbi.s_no ASC, sbi.id ASC`
+        )
+        .all(...bookingIds) as Array<Record<string, unknown>>;
+
+      for (const lr of lineRows) {
+        const bId = Number(lr.booking_id || 0);
+        const list = itemsByBookingId.get(bId) || [];
+        list.push(lr);
+        itemsByBookingId.set(bId, list);
+      }
+    }
+
+    serverBookings = rawServerBookings.map((sb) => ({
+      ...sb,
+      items: itemsByBookingId.get(Number(sb.id || 0)) || [],
+    }));
+  } catch {
+    serverBookings = [];
+  }
+
   return {
     salesman: {
       id: salesmanId,
@@ -355,6 +695,8 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
       status: String(salesmanRow.status || 'Active'),
       working_days: workingDays,
       assigned_area: String(salesmanRow.assigned_area || ''),
+      monthly_target: Number(salesmanRow.monthly_target || 0),
+      commission_percent: Number(salesmanRow.commission_percent || 0),
     },
     working_days: workingDays,
     assigned_towns: assignedTowns,
@@ -368,23 +710,167 @@ function buildSalesmanCatalogPayload(db: ReturnType<typeof getDatabase>, salesma
       ...p,
       town: p.town_name || p.town || '',
       area: p.area_name || p.area || '',
-      balance_type: p.current_balance_type || 'debit',
     })),
     permitted_items: itemsWithStock,
     items: itemsWithStock.map((it) => ({
       ...it,
-      available_packs: it.available_stock,
+      in_stock: Number(it.available_stock || 0) > 0,
+      available_stock: stockVis === 'exact_qty' ? it.available_stock : null,
+      available_packs: stockVis === 'exact_qty' ? it.available_stock : null,
+      variants: (it.variants || []).map((v: Record<string, unknown>) => ({
+        ...v,
+        in_stock: Number(v.available_stock || 0) > 0,
+        available_stock: stockVis === 'exact_qty' ? v.available_stock : null,
+      })),
     })),
     active_offers: activeOffers,
     offers: activeOffers,
     active_party_discounts: activePartyDiscounts,
     party_discounts: activePartyDiscounts,
+    server_bookings: serverBookings,
     discount_stacking_rule: settings?.discount_stacking_rule || 'higher_only',
     super_admin_email: settings?.super_admin_recovery_email || 'abrar.aslam02@gmail.com',
     store_name: settings?.company_name || 'ABRAR MEDICAL STORE',
+    sync_settings: syncSettings,
     synced_at: new Date().toISOString(),
   };
 }
+
+enhancementsRouter.get('/mobile/sync-settings', (_req, res) => {
+  try {
+    const db = getDatabase();
+    const settings = getMobileSyncSettings(db);
+    let lanEndpoints: Array<{ interfaceName: string; address: string; url: string }> = [];
+    try {
+      lanEndpoints = getLocalNetworkAddresses();
+    } catch {
+      lanEndpoints = [];
+    }
+    return res.json({
+      success: true,
+      settings,
+      lan_endpoints: lanEndpoints,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.put('/mobile/sync-settings', authenticateToken, (req, res) => {
+  try {
+    const user = getAuthenticatedUser(req);
+    if (!['Super Admin', 'Administrator'].includes(user.role)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Only Super Admin or Administrator can update Mobile Sync Settings.',
+      });
+    }
+    const db = getDatabase();
+    const previous = getMobileSyncSettings(db);
+    const updated = saveMobileSyncSettings(db, req.body || {}, user.username || user.role);
+
+    writeProtectedAuditLog({
+      userId: user.id,
+      username: user.username,
+      userRole: user.role,
+      action: 'UPDATE_MOBILE_SYNC_SETTINGS',
+      module: 'Mobile Booking App',
+      recordReference: 'mobile_sync_settings',
+      oldValue: previous,
+      newValue: updated,
+      ipAddress: req.ip,
+      details: `Updated Mobile App Sync Mode to "${updated.sync_mode}" (Auto-Import: ${updated.auto_import_to_supply_bookings ? 'ON' : 'OFF'})`,
+    });
+
+    return res.json({
+      success: true,
+      settings: updated,
+      message: `Mobile App & Main App Sync Settings saved (${updated.sync_mode.replace('_', ' ').toUpperCase()}).`,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.get('/mobile/sync-overview', authenticateToken, (_req, res) => {
+  try {
+    const db = getDatabase();
+    const settings = getMobileSyncSettings(db);
+
+    const pendingBatchesRow = db
+      .prepare(
+        "SELECT COUNT(*) as cnt, COALESCE(SUM(total_bookings), 0) as bookings_cnt FROM mobile_submitted_batches WHERE COALESCE(import_status, 'Pending Import') != 'Imported'"
+      )
+      .get() as { cnt: number; bookings_cnt: number } | undefined;
+
+    const lastBatchRow = db
+      .prepare('SELECT submitted_at, salesman_name, file_name FROM mobile_submitted_batches ORDER BY id DESC LIMIT 1')
+      .get() as { submitted_at?: string; salesman_name?: string; file_name?: string } | undefined;
+
+    const importedMobileRow = db
+      .prepare("SELECT COUNT(*) as cnt FROM supply_bookings WHERE source_type = 'Mobile App'")
+      .get() as { cnt: number } | undefined;
+
+    const pendingReviewSuppliesRow = db
+      .prepare('SELECT COUNT(*) as cnt FROM town_supplies WHERE COALESCE(super_admin_reviewed, 0) = 0')
+      .get() as { cnt: number } | undefined;
+
+    const activeSalesmenRow = db
+      .prepare("SELECT COUNT(*) as cnt FROM salesmen WHERE COALESCE(status, 'Active') = 'Active'")
+      .get() as { cnt: number } | undefined;
+
+    return res.json({
+      success: true,
+      settings,
+      overview: {
+        pending_batches_count: Number(pendingBatchesRow?.cnt || 0),
+        pending_mobile_bookings_count: Number(pendingBatchesRow?.bookings_cnt || 0),
+        imported_mobile_bookings_count: Number(importedMobileRow?.cnt || 0),
+        pending_review_supplies_count: Number(pendingReviewSuppliesRow?.cnt || 0),
+        active_salesmen_count: Number(activeSalesmenRow?.cnt || 0),
+        last_batch_received_at: lastBatchRow?.submitted_at || null,
+        last_batch_salesman: lastBatchRow?.salesman_name || null,
+        last_batch_file: lastBatchRow?.file_name || null,
+      },
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.get('/mobile/catalog-export/:salesmanId', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const salesmanId = Number(req.params.salesmanId);
+    const salesman = db
+      .prepare('SELECT * FROM salesmen WHERE id = ?')
+      .get(salesmanId) as Record<string, unknown> | undefined;
+    if (!salesman) {
+      return res.status(404).json({ success: false, error: 'Salesman not found.' });
+    }
+    const catalog = buildSalesmanCatalogPayload(db, salesman);
+    return res.json({
+      success: true,
+      schema_version: 'AMS_MOBILE_CATALOG_V1',
+      exported_at: new Date().toISOString(),
+      ...catalog,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
 
 enhancementsRouter.post('/mobile/login', (req, res) => {
   try {
@@ -496,6 +982,60 @@ enhancementsRouter.get('/mobile/catalog/:salesmanId', (req, res) => {
   }
 });
 
+enhancementsRouter.get('/mobile/bookings-status/:salesmanId', (req, res) => {
+  try {
+    const db = getDatabase();
+    const salesmanId = Number(req.params.salesmanId);
+    if (!salesmanId) {
+      return res.status(400).json({ success: false, error: 'Valid salesmanId is required.' });
+    }
+
+    const hasTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='mobile_submitted_batches'")
+      .get();
+    if (!hasTable) {
+      return res.json({ success: true, batches: [], booking_statuses: [] });
+    }
+
+    const batches = db
+      .prepare(
+        `SELECT id, file_name, excel_file_name, total_bookings, total_amount,
+                import_status, imported_count, submitted_at, imported_at
+         FROM mobile_submitted_batches
+         WHERE salesman_id = ?
+         ORDER BY id DESC
+         LIMIT 40`
+      )
+      .all(salesmanId) as Array<Record<string, unknown>>;
+
+    const bookingRows = db
+      .prepare(
+        `SELECT sb.mobile_booking_uuid, sb.booking_number, sb.status as booking_status,
+                sb.mobile_status, sb.import_batch_number,
+                ts.supply_number, ts.supply_status, ts.super_admin_reviewed, ts.stock_deducted
+         FROM supply_bookings sb
+         LEFT JOIN party_supply_items psi ON psi.booking_id = sb.id
+         LEFT JOIN town_supplies ts ON ts.id = psi.town_supply_id
+         WHERE sb.salesman_id = ? AND sb.source_type = 'Mobile App'
+         GROUP BY sb.id
+         ORDER BY sb.id DESC
+         LIMIT 120`
+      )
+      .all(salesmanId) as Array<Record<string, unknown>>;
+
+    return res.json({
+      success: true,
+      batches,
+      booking_statuses: bookingRows,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
 enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
   try {
     const db = getDatabase();
@@ -526,6 +1066,7 @@ enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
 
     let totalItemsCount = 0;
     let totalAmount = 0;
+    let totalTaxAmount = 0;
     const townSet = new Set<string>();
 
     const normalizedBookings = bookings.map((b: Record<string, unknown>, idx: number) => {
@@ -533,16 +1074,56 @@ enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
       totalItemsCount += items.length;
       if (b.town_name) townSet.add(String(b.town_name));
 
-      const bookingNet = items.reduce((sum: number, line: Record<string, unknown>) => {
+      const normalizedItems = items.map((line: Record<string, unknown>, lineIdx: number) => {
         const qty = Number(line.quantity || line.booked_qty || 0);
+        const bonusQty = Number(line.bonus_qty || line.bonus_quantity || line.bonus || 0);
         const rate = Number(line.trade_price || line.rate || 0);
         const discPct = Number(line.discount_percent || 0);
-        const gross = qty * rate;
-        const net = gross - (gross * discPct) / 100;
-        return sum + net;
-      }, 0);
+        const gross = round2(qty * rate);
+        const discAmt = round2(
+          line.discount_amount !== undefined ? Number(line.discount_amount) : (gross * discPct) / 100
+        );
+        const taxAmt = round2(Number(line.tax_amount || 0));
+        const furtherTaxAmt = round2(Number(line.further_tax_amount || 0));
+        const lineTotal = round2(
+          line.line_total !== undefined
+            ? Number(line.line_total)
+            : gross - discAmt + taxAmt + furtherTaxAmt
+        );
+
+        return {
+          s_no: lineIdx + 1,
+          item_id: Number(line.item_id || 0),
+          variant_id: line.variant_id ? Number(line.variant_id) : null,
+          variant_code: line.variant_id ? String(line.variant_code || '').trim() : '',
+          variant_name: line.variant_id ? String(line.variant_name || '').trim() : '',
+          item_code: String(line.item_code || ''),
+          item_name: String(line.item_name || ''),
+          company_name: String(line.company_name || ''),
+          pack_size: String(line.pack_size || line.packing || ''),
+          trade_price: rate,
+          quantity: qty,
+          bonus_qty: bonusQty,
+          discount_percent: discPct,
+          offer_discount_percent: Number(line.offer_discount_percent || 0),
+          party_discount_percent: Number(line.party_discount_percent || 0),
+          tax_mode: String(line.tax_mode || 'qty'),
+          tax_type: String(line.tax_type || 'percentage'),
+          tax_value: Number(line.tax_value ?? line.tax_percent ?? 0),
+          tax_percent: Number(line.tax_percent || 0),
+          further_tax_percent: Number(line.further_tax_percent || 0),
+          tax_amount: taxAmt,
+          further_tax_amount: furtherTaxAmt,
+          line_total: lineTotal,
+          remarks: String(line.remarks || ''),
+        };
+      });
+
+      const bookingNet = normalizedItems.reduce((sum, li) => sum + li.line_total, 0);
+      const bookingTax = normalizedItems.reduce((sum, li) => sum + li.tax_amount + li.further_tax_amount, 0);
 
       totalAmount += bookingNet;
+      totalTaxAmount += bookingTax;
 
       return {
         booking_uuid: String(b.booking_uuid || `${salesmanCode}-${Date.now()}-${idx + 1}`),
@@ -562,21 +1143,7 @@ enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
         party_name: String(b.party_name || ''),
         remarks: String(b.remarks || ''),
         status: 'Submitted',
-        items: items.map((line: Record<string, unknown>, lineIdx: number) => ({
-          s_no: lineIdx + 1,
-          item_id: Number(line.item_id || 0),
-          item_code: String(line.item_code || ''),
-          item_name: String(line.item_name || ''),
-          company_name: String(line.company_name || ''),
-          pack_size: String(line.pack_size || line.packing || ''),
-          trade_price: Number(line.trade_price || line.rate || 0),
-          quantity: Number(line.quantity || line.booked_qty || 0),
-          bonus_qty: Number(line.bonus_qty || line.bonus_quantity || line.bonus || 0),
-          discount_percent: Number(line.discount_percent || 0),
-          offer_discount_percent: Number(line.offer_discount_percent || 0),
-          party_discount_percent: Number(line.party_discount_percent || 0),
-          remarks: String(line.remarks || ''),
-        })),
+        items: normalizedItems,
       };
     });
 
@@ -594,6 +1161,7 @@ enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
       summary: {
         bookings_count: normalizedBookings.length,
         total_items_count: totalItemsCount,
+        estimated_tax_amount: round2(totalTaxAmount),
         estimated_total_amount: round2(totalAmount),
         towns: Array.from(townSet),
       },
@@ -676,7 +1244,7 @@ enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
     });
 
     // Save in mobile_submitted_batches so Super Admin can also 1-click import from Import Booking screen
-    db.prepare(
+    const batchInsertRes = db.prepare(
       `INSERT INTO mobile_submitted_batches (
         batch_hash, file_name, excel_file_name, salesman_id, salesman_code, salesman_name,
         recipient_email, total_bookings, total_amount, payload_json,
@@ -697,6 +1265,36 @@ enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
       String((emailResult as unknown as Record<string, unknown>).message || '')
     );
 
+    const submittedBatchId = Number(batchInsertRes.lastInsertRowid);
+    const syncSettings = getMobileSyncSettings(db);
+    let autoImportedResult: {
+      import_batch_no: string;
+      bookings_created: Array<{ id: number; booking_number: string }>;
+      supplies_created: Array<{ id: number; supply_number: string; town_name: string; salesman_name: string }>;
+    } | null = null;
+
+    if (syncSettings.auto_import_to_supply_bookings) {
+      try {
+        const preview = validateAndEnrichMobileBookings(db, normalizedBookings, {
+          id: Number(salesman.id),
+          salesman_code: salesmanCode,
+        });
+        const readyBookings = preview.validatedBookings.filter((b) => b.is_valid && !b.is_duplicate);
+        if (readyBookings.length > 0) {
+          autoImportedResult = commitValidatedMobileBookings(db, {
+            filename,
+            bookings: readyBookings,
+            generateSupply: syncSettings.auto_generate_supply_on_auto_import,
+            requireSuperAdminReview: syncSettings.require_super_admin_review,
+            submittedBatchId,
+            importedBy: `Auto-Sync (${salesmanName})`,
+          });
+        }
+      } catch {
+        // Leave batch safely queued in mobile_submitted_batches if auto-import hits validation constraints
+      }
+    }
+
     writeProtectedAuditLog({
       action: 'SEND_BOOKING_TO_SUPER_ADMIN',
       module: 'Mobile Booking App',
@@ -709,21 +1307,424 @@ enhancementsRouter.post('/mobile/send-bookings', async (req, res) => {
         total_items: totalItemsCount,
         total_amount: round2(totalAmount),
         dispatched_to: emailResult.maskedEmail,
+        auto_imported: Boolean(autoImportedResult),
       },
       ipAddress: req.ip,
-      details: `Dispatched ${normalizedBookings.length} booking(s) to Super Admin (${emailResult.maskedEmail})`,
+      details: `Dispatched ${normalizedBookings.length} booking(s) to Super Admin (${emailResult.maskedEmail})${
+        autoImportedResult ? ` & Auto-Imported (${autoImportedResult.import_batch_no})` : ''
+      }`,
     });
+
+    const finalMobileStatus = autoImportedResult
+      ? autoImportedResult.supplies_created.length > 0
+        ? 'Supply Generated'
+        : 'Imported'
+      : 'Submitted';
 
     return res.json({
       success: true,
-      message: `Booking files "${filename}" & "${excelFilename}" finalized, sent to Super Admin (${emailResult.maskedEmail}), and queued in Supply & Distribution -> Import Booking.`,
+      message: autoImportedResult
+        ? `Synced & Auto-Imported ${autoImportedResult.bookings_created.length} booking(s) into Supply & Distribution (Batch ${autoImportedResult.import_batch_no}${
+            autoImportedResult.supplies_created.length > 0
+              ? `, Supply: ${autoImportedResult.supplies_created.map((s) => s.supply_number).join(', ')}`
+              : ''
+          }).`
+        : `Booking files "${filename}" & "${excelFilename}" finalized, sent to Super Admin (${emailResult.maskedEmail}), and queued in Supply & Distribution -> Import Booking.`,
       filename,
       excel_filename: excelFilename,
       batch_hash: batchHash,
       masked_email: emailResult.maskedEmail,
       recipient_email: superAdminEmail,
-      status: 'Submitted',
+      status: finalMobileStatus,
+      auto_imported: Boolean(autoImportedResult),
+      import_batch_no: autoImportedResult?.import_batch_no || null,
+      supplies_created: autoImportedResult?.supplies_created || [],
       export_payload: structuredExport,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+// Edit/Update an existing Submitted or Imported Mobile Booking (before Supply dispatch)
+enhancementsRouter.post('/mobile/update-booking', (req, res) => {
+  try {
+    const db = getDatabase();
+    const { salesman_id, booking } = req.body || {};
+
+    if (!salesman_id || !booking || typeof booking !== 'object') {
+      return res.status(400).json({
+        success: false,
+        error: 'Salesman ID and booking payload are required.',
+      });
+    }
+
+    const salesman = db
+      .prepare('SELECT * FROM salesmen WHERE id = ? OR salesman_code = ?')
+      .get(salesman_id, String(salesman_id)) as Record<string, unknown> | undefined;
+
+    if (!salesman) {
+      return res.status(404).json({ success: false, error: 'Salesman record not found.' });
+    }
+    if (String(salesman.status || 'Active') !== 'Active') {
+      return res.status(403).json({ success: false, error: 'Inactive salesman cannot edit bookings.' });
+    }
+
+    const salesmanId = Number(salesman.id);
+    const salesmanCode = String(salesman.salesman_code || `SM-${salesmanId}`);
+    const salesmanName = String(salesman.full_name || salesman.name || 'Salesman');
+
+    const b = booking as Record<string, unknown>;
+    const bookingNo = String(b.booking_no || b.booking_number || '').trim();
+    const bookingUuid = String(b.booking_uuid || b.mobile_booking_uuid || '').trim();
+
+    if (!bookingNo && !bookingUuid) {
+      return res.status(400).json({
+        success: false,
+        error: 'Booking number or UUID is required to update a saved invoice.',
+      });
+    }
+
+    const existingBooking = db
+      .prepare(
+        `SELECT sb.*,
+                MAX(ts.supply_number) as supply_number,
+                COUNT(psi.id) as supply_link_count
+         FROM supply_bookings sb
+         LEFT JOIN party_supply_items psi ON psi.booking_id = sb.id
+         LEFT JOIN town_supplies ts ON ts.id = psi.town_supply_id
+         WHERE sb.salesman_id = ?
+           AND (
+             (sb.mobile_booking_uuid = ? AND ? != '')
+             OR (sb.booking_number = ? AND ? != '')
+           )
+         GROUP BY sb.id
+         LIMIT 1`
+      )
+      .get(salesmanId, bookingUuid, bookingUuid, bookingNo, bookingNo) as Record<string, unknown> | undefined;
+
+    if (existingBooking) {
+      const existingStatus = String(existingBooking.status || '');
+      const hasSupply =
+        Number(existingBooking.supply_link_count || 0) > 0 ||
+        Number(existingBooking.total_supplied_qty || 0) > 0 ||
+        existingStatus === 'Supply Created' ||
+        existingStatus === 'Partially Supplied' ||
+        existingStatus === 'Supplied' ||
+        String(existingBooking.mobile_status || '') === 'Supply Generated';
+
+      if (hasSupply) {
+        return res.status(409).json({
+          success: false,
+          is_locked_by_supply: true,
+          error: `Cannot edit ${existingBooking.booking_number}: Supply dispatch${
+            existingBooking.supply_number ? ` (${existingBooking.supply_number})` : ''
+          } has already been created. Use Repeat / Clone to book a new order.`,
+        });
+      }
+
+      const preview = validateAndEnrichMobileBookings(db, [b], {
+        id: salesmanId,
+        salesman_code: salesmanCode,
+      });
+      const validated = preview.validatedBookings[0];
+      if (!validated || (Array.isArray(validated.errors) && validated.errors.length > 0)) {
+        return res.status(400).json({
+          success: false,
+          error: validated?.errors?.join('; ') || 'Updated booking contains validation errors.',
+        });
+      }
+
+      const vItems = Array.isArray(validated.items) ? validated.items : [];
+      const totalQty = vItems.reduce((s: number, it: Record<string, unknown>) => s + Number(it.quantity || 0), 0);
+      const totalBonus = vItems.reduce((s: number, it: Record<string, unknown>) => s + Number(it.bonus_qty || 0), 0);
+      const grossAmount = round2(Number(validated.subtotal || 0));
+      const offerDiscountAmount = round2(Number(validated.offer_discount_amount || 0));
+      const partyDiscountAmount = round2(Number(validated.party_discount_amount || 0));
+      const discountAmount = round2(Number(validated.discount_amount || 0));
+      const netAmount = round2(Number(validated.net_amount || 0));
+      const cleanRemarks = String(b.remarks || '').trim();
+
+      const updateTx = db.transaction(() => {
+        db.prepare(
+          `UPDATE supply_bookings
+           SET booking_date = ?,
+               town_id = ?,
+               town_name = ?,
+               area_id = ?,
+               area_name = ?,
+               party_account_id = ?,
+               party_code = ?,
+               party_name = ?,
+               remarks = ?,
+               total_items = ?,
+               total_quantity = ?,
+               total_pending_qty = ?,
+               total_bonus = ?,
+               gross_amount = ?,
+               offer_discount_amount = ?,
+               party_discount_amount = ?,
+               discount_amount = ?,
+               total_amount = ?,
+               net_amount = ?,
+               updated_by = ?,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        ).run(
+          String(validated.booking_date || existingBooking.booking_date),
+          Number(validated.town_id || 0) || null,
+          String(validated.town_name || 'General Town'),
+          Number(validated.area_id || 0) || null,
+          String(validated.area_name || 'Main Area'),
+          Number(validated.party_id),
+          String(validated.party_code || ''),
+          String(validated.party_name || ''),
+          cleanRemarks,
+          vItems.length,
+          totalQty,
+          totalQty,
+          totalBonus,
+          grossAmount,
+          offerDiscountAmount,
+          partyDiscountAmount,
+          discountAmount,
+          netAmount,
+          netAmount,
+          `${salesmanName} (Mobile PWA Edit)`,
+          Number(existingBooking.id)
+        );
+
+        db.prepare('DELETE FROM supply_booking_items WHERE booking_id = ?').run(Number(existingBooking.id));
+
+        const insertLineStmt = db.prepare(
+          `INSERT INTO supply_booking_items (
+            booking_id, s_no, item_id, variant_id, variant_code, variant_name,
+            item_code, company_name, item_name, packing,
+            quantity, supplied_quantity, pending_quantity, bonus_quantity, trade_price,
+            offer_id, offer_name, offer_discount_percent, offer_discount_amount,
+            party_discount_id, party_discount_percent, party_discount_amount,
+            discount_percent, discount_amount, amount, remarks
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+
+        for (let idx = 0; idx < vItems.length; idx++) {
+          const it = vItems[idx] as Record<string, unknown>;
+          const itVariantId = it.variant_id ? Number(it.variant_id) : null;
+          insertLineStmt.run(
+            Number(existingBooking.id),
+            idx + 1,
+            Number(it.item_id),
+            itVariantId,
+            itVariantId ? String(it.variant_code || '').trim() || null : null,
+            itVariantId ? String(it.variant_name || '').trim() || null : null,
+            String(it.item_code || ''),
+            String(it.company_name || ''),
+            String(it.item_name || ''),
+            String(it.pack_size || '1x1'),
+            Number(it.quantity || 0),
+            0,
+            Number(it.quantity || 0),
+            Number(it.bonus_qty || 0),
+            Number(it.trade_price || 0),
+            it.offer_id || null,
+            String(it.offer_name || ''),
+            Number(it.offer_discount_percent || 0),
+            Number(it.offer_discount_amount || 0),
+            it.party_discount_id || null,
+            Number(it.party_discount_percent || 0),
+            Number(it.party_discount_amount || 0),
+            Number(it.effective_discount_percent || 0),
+            Number(it.discount_amount || 0),
+            Number(it.net_amount || 0),
+            String(it.remarks || '')
+          );
+        }
+      });
+
+      updateTx();
+
+      writeProtectedAuditLog({
+        action: 'EDIT_MOBILE_BOOKING',
+        module: 'Mobile Booking App',
+        username: String(salesman.username || salesmanCode),
+        userRole: 'Salesman',
+        recordReference: String(existingBooking.booking_number),
+        oldValue: {
+          net_amount: existingBooking.net_amount,
+          total_items: existingBooking.total_items,
+          total_quantity: existingBooking.total_quantity,
+        },
+        newValue: {
+          net_amount: netAmount,
+          total_items: vItems.length,
+          total_quantity: totalQty,
+          party_name: validated.party_name,
+        },
+        ipAddress: req.ip,
+        details: `Salesman edited imported booking ${existingBooking.booking_number} (${validated.party_name}): ${vItems.length} items, Rs. ${netAmount}`,
+      });
+
+      return res.json({
+        success: true,
+        updated_target: 'supply_bookings',
+        status: 'Imported',
+        booking_number: String(existingBooking.booking_number),
+        message: `Updated invoice ${existingBooking.booking_number} in Main ERP (${vItems.length} item(s), Rs. ${netAmount.toFixed(2)}).`,
+      });
+    }
+
+    // Check pending unimported mobile batches for this salesman
+    const pendingBatches = db
+      .prepare(
+        `SELECT * FROM mobile_submitted_batches
+         WHERE salesman_id = ? AND import_status = 'Pending Import'
+         ORDER BY id DESC
+         LIMIT 50`
+      )
+      .all(salesmanId) as Array<Record<string, unknown>>;
+
+    for (const batch of pendingBatches) {
+      try {
+        const payload = JSON.parse(String(batch.payload_json || '{}'));
+        const batchBookings = Array.isArray(payload.bookings) ? payload.bookings : [];
+        const matchIdx = batchBookings.findIndex((item: Record<string, unknown>) => {
+          const itemUuid = String(item.booking_uuid || '').trim();
+          const itemNo = String(item.booking_no || item.booking_number || '').trim();
+          return (
+            (bookingUuid && itemUuid === bookingUuid) ||
+            (bookingNo && itemNo === bookingNo)
+          );
+        });
+        if (matchIdx === -1) continue;
+
+        const rawItems = Array.isArray(b.items) ? b.items : [];
+        const normalizedItems = rawItems.map((line: Record<string, unknown>, lineIdx: number) => {
+          const qty = Number(line.quantity || line.booked_qty || 0);
+          const bonusQty = Number(line.bonus_qty || line.bonus_quantity || line.bonus || 0);
+          const rate = Number(line.trade_price || line.rate || 0);
+          const discPct = Number(line.discount_percent || 0);
+          const gross = round2(qty * rate);
+          const discAmt = round2(
+            line.discount_amount !== undefined ? Number(line.discount_amount) : (gross * discPct) / 100
+          );
+          const taxAmt = round2(Number(line.tax_amount || 0));
+          const furtherTaxAmt = round2(Number(line.further_tax_amount || 0));
+          const lineTotal = round2(
+            line.line_total !== undefined
+              ? Number(line.line_total)
+              : gross - discAmt + taxAmt + furtherTaxAmt
+          );
+          return {
+            s_no: lineIdx + 1,
+            item_id: Number(line.item_id || 0),
+            variant_id: line.variant_id ? Number(line.variant_id) : null,
+            variant_code: line.variant_id ? String(line.variant_code || '').trim() : '',
+            variant_name: line.variant_id ? String(line.variant_name || '').trim() : '',
+            item_code: String(line.item_code || ''),
+            item_name: String(line.item_name || ''),
+            company_name: String(line.company_name || ''),
+            pack_size: String(line.pack_size || line.packing || ''),
+            trade_price: rate,
+            quantity: qty,
+            bonus_qty: bonusQty,
+            discount_percent: discPct,
+            offer_discount_percent: Number(line.offer_discount_percent || 0),
+            party_discount_percent: Number(line.party_discount_percent || 0),
+            tax_mode: String(line.tax_mode || 'qty'),
+            tax_type: String(line.tax_type || 'percentage'),
+            tax_value: Number(line.tax_value ?? line.tax_percent ?? 0),
+            tax_percent: Number(line.tax_percent || 0),
+            further_tax_percent: Number(line.further_tax_percent || 0),
+            tax_amount: taxAmt,
+            further_tax_amount: furtherTaxAmt,
+            line_total: lineTotal,
+            remarks: String(line.remarks || ''),
+          };
+        });
+
+        batchBookings[matchIdx] = {
+          ...batchBookings[matchIdx],
+          booking_uuid: bookingUuid || batchBookings[matchIdx].booking_uuid,
+          booking_no: bookingNo || batchBookings[matchIdx].booking_no,
+          booking_date: String(b.booking_date || batchBookings[matchIdx].booking_date),
+          town_id: Number(b.town_id || batchBookings[matchIdx].town_id || 0),
+          town_name: String(b.town_name || batchBookings[matchIdx].town_name || ''),
+          area_id: Number(b.area_id || batchBookings[matchIdx].area_id || 0),
+          area_name: String(b.area_name || batchBookings[matchIdx].area_name || ''),
+          party_id: Number(b.party_id || b.party_account_id || batchBookings[matchIdx].party_id || 0),
+          party_code: String(b.party_code || batchBookings[matchIdx].party_code || ''),
+          party_name: String(b.party_name || batchBookings[matchIdx].party_name || ''),
+          remarks: String(b.remarks || ''),
+          items: normalizedItems,
+        };
+
+        const batchTotalAmount = round2(
+          batchBookings.reduce(
+            (sum: number, bk: Record<string, unknown>) =>
+              sum +
+              (Array.isArray(bk.items)
+                ? bk.items.reduce((s: number, li: Record<string, unknown>) => s + Number(li.line_total || 0), 0)
+                : 0),
+            0
+          )
+        );
+        const batchTotalItems = batchBookings.reduce(
+          (sum: number, bk: Record<string, unknown>) => sum + (Array.isArray(bk.items) ? bk.items.length : 0),
+          0
+        );
+
+        const nextPayload = {
+          ...payload,
+          exported_at: new Date().toISOString(),
+          summary: {
+            ...(payload.summary || {}),
+            bookings_count: batchBookings.length,
+            total_items_count: batchTotalItems,
+            estimated_total_amount: batchTotalAmount,
+          },
+          bookings: batchBookings,
+        };
+
+        db.prepare(
+          `UPDATE mobile_submitted_batches
+           SET payload_json = ?, total_amount = ?
+           WHERE id = ?`
+        ).run(JSON.stringify(nextPayload, null, 2), batchTotalAmount, Number(batch.id));
+
+        writeProtectedAuditLog({
+          action: 'EDIT_MOBILE_BOOKING',
+          module: 'Mobile Booking App',
+          username: String(salesman.username || salesmanCode),
+          userRole: 'Salesman',
+          recordReference: bookingNo || String(batch.file_name),
+          newValue: {
+            booking_no: bookingNo,
+            items_count: normalizedItems.length,
+            batch_total_amount: batchTotalAmount,
+          },
+          ipAddress: req.ip,
+          details: `Salesman updated submitted pending-import invoice ${bookingNo} in batch ${batch.file_name}.`,
+        });
+
+        return res.json({
+          success: true,
+          updated_target: 'pending_batch',
+          status: 'Submitted',
+          booking_number: bookingNo,
+          message: `Updated queued invoice ${bookingNo} in pending Super Admin batch (${batch.file_name}).`,
+        });
+      } catch {
+        // ignore parse error on unrelated batch
+      }
+    }
+
+    return res.status(404).json({
+      success: false,
+      not_found_on_server: true,
+      error: 'Saved booking not yet found on server; ready for normal submission.',
     });
   } catch (err: unknown) {
     return res.status(500).json({
@@ -3188,52 +4189,30 @@ enhancementsRouter.post('/calculate-line', (req, res) => {
 // PART 7: SUPPLY MANAGEMENT INTEGRATION — IMPORT SALESMAN BOOKINGS
 // ============================================================================
 
-enhancementsRouter.post('/booking-imports/preview', authenticateToken, (req, res) => {
-  try {
-    const db = getDatabase();
-    const body = req.body || {};
-    const filename = body.filename || body.file_name || 'Mobile_Bookings.json';
-    const payload = body.payload || (Array.isArray(body.bookings) ? body : null);
+function validateAndEnrichMobileBookings(
+  db: ReturnType<typeof getDatabase>,
+  rawBookings: Array<Record<string, unknown>>,
+  payloadSalesman?: { id?: number; salesman_code?: string } | null
+) {
+  const canonicalJson = JSON.stringify(rawBookings);
+  const fileHash = crypto.createHash('sha256').update(canonicalJson).digest('hex');
 
-    if (!payload || typeof payload !== 'object') {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid or empty booking JSON payload.',
-      });
-    }
+  const duplicateFile = db
+    .prepare('SELECT * FROM mobile_booking_imports WHERE file_hash = ? LIMIT 1')
+    .get(fileHash) as Record<string, unknown> | undefined;
 
-    const rawBookings = Array.isArray(payload.bookings)
-      ? payload.bookings
-      : Array.isArray(payload)
-      ? payload
-      : [];
+  const validatedBookings = [];
+  let validCount = 0;
+  let duplicateCount = 0;
+  let errorCount = 0;
 
-    if (rawBookings.length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: 'No bookings found in the uploaded JSON file.',
-      });
-    }
+  for (let i = 0; i < rawBookings.length; i++) {
+    const b = rawBookings[i] as Record<string, unknown>;
+    const errors: string[] = [];
 
-    const canonicalJson = JSON.stringify(rawBookings);
-    const fileHash = crypto.createHash('sha256').update(canonicalJson).digest('hex');
-
-    const duplicateFile = db
-      .prepare('SELECT * FROM mobile_booking_imports WHERE file_hash = ? LIMIT 1')
-      .get(fileHash) as Record<string, unknown> | undefined;
-
-    const validatedBookings = [];
-    let validCount = 0;
-    let duplicateCount = 0;
-    let errorCount = 0;
-
-    for (let i = 0; i < rawBookings.length; i++) {
-      const b = rawBookings[i] as Record<string, unknown>;
-      const errors: string[] = [];
-
-      // 1. Validate Salesman
-      const smId = Number(b.salesman_id || payload?.salesman?.id || 0);
-      const smCode = String(b.salesman_code || payload?.salesman?.salesman_code || '').trim();
+    // 1. Validate Salesman
+    const smId = Number(b.salesman_id || payloadSalesman?.id || 0);
+    const smCode = String(b.salesman_code || payloadSalesman?.salesman_code || '').trim();
       const salesmanRow = db
         .prepare('SELECT * FROM salesmen WHERE id = ? OR LOWER(salesman_code) = LOWER(?) LIMIT 1')
         .get(smId, smCode) as Record<string, unknown> | undefined;
@@ -3295,7 +4274,11 @@ enhancementsRouter.post('/booking-imports/preview', authenticateToken, (req, res
       let bookingOfferDiscount = 0;
       let bookingPartyDiscount = 0;
       let bookingDiscount = 0;
+      let bookingTax = 0;
       let bookingNet = 0;
+      const partyFilerNormalized = String(partyRow?.filer_status || 'Non-Filer').trim().toLowerCase();
+      const isCustomerTaxExempt = ['exempt', 'exempted', 'tax exempt', 'tax exempted'].includes(partyFilerNormalized);
+      const isUnregisteredBuyer = partyFilerNormalized === 'non-filer';
 
       for (const line of rawItems) {
         const l = line as Record<string, unknown>;
@@ -3318,16 +4301,58 @@ enhancementsRouter.post('/booking-imports/preview', authenticateToken, (req, res
           continue;
         }
 
+        // Resolve optional variant by variant_id or variant_code/variant_name
+        const rawVariantId = Number(l.variant_id || 0);
+        const rawVariantCode = String(l.variant_code || '').trim();
+        const rawVariantName = String(l.variant_name || '').trim();
+        let variantRow: Record<string, unknown> | undefined;
+        if (rawVariantId > 0 || rawVariantCode || rawVariantName) {
+          try {
+            variantRow = db
+              .prepare(
+                `SELECT * FROM item_variants
+                 WHERE parent_item_id = ?
+                   AND (
+                     id = ?
+                     OR (LOWER(variant_code) = LOWER(?) AND ? != '')
+                     OR (LOWER(variant_name) = LOWER(?) AND ? != '')
+                   )
+                 LIMIT 1`
+              )
+              .get(
+                Number(itemRow.id),
+                rawVariantId,
+                rawVariantCode,
+                rawVariantCode,
+                rawVariantName,
+                rawVariantName
+              ) as Record<string, unknown> | undefined;
+          } catch {
+            variantRow = undefined;
+          }
+        }
+
         const qty = Math.max(0, Number(l.quantity || l.booked_qty || 0));
         if (qty <= 0) {
           errors.push(`Invalid quantity for item ${itemRow.item_name}`);
           continue;
         }
 
+        const useVarCustom = variantRow && Number(variantRow.use_parent_pricing ?? 1) === 0;
+        const resolvedVariantId = variantRow ? Number(variantRow.id) : null;
+        const baseTradePrice = Number(
+          l.trade_price ||
+            (useVarCustom ? variantRow?.trade_price : undefined) ||
+            itemRow.trade_price ||
+            itemRow.retail_price ||
+            0
+        );
+
         const evalRes = evaluateLineOfferAndPartyDiscount({
           itemId: Number(itemRow.id),
+          variantId: resolvedVariantId,
           quantity: qty,
-          tradePrice: Number(l.trade_price || itemRow.trade_price || itemRow.retail_price || 0),
+          tradePrice: baseTradePrice,
           partyAccountId: partyRow ? Number(partyRow.id) : null,
           townId: townId || null,
           townName,
@@ -3335,18 +4360,61 @@ enhancementsRouter.post('/booking-imports/preview', authenticateToken, (req, res
           invoiceDate: String(b.booking_date || getTodayDateString()),
         });
 
+        const taxCfg = resolveItemTaxConfig({
+          tax_mode: String(l.tax_mode || itemRow.tax_mode || 'qty'),
+          tax_type: String(l.tax_type || itemRow.tax_type || 'percentage'),
+          tax_value: Number(
+            useVarCustom
+              ? (variantRow?.tax_percent ?? itemRow.tax_value ?? itemRow.tax_percent ?? 0)
+              : (itemRow.tax_value ?? itemRow.tax_percent ?? 0)
+          ),
+          tax_percent: Number(
+            useVarCustom
+              ? (variantRow?.tax_percent ?? itemRow.tax_percent ?? 0)
+              : (itemRow.tax_percent ?? 0)
+          ),
+          further_tax_percent: Number(itemRow.further_tax_percent ?? 0),
+        });
+        const packStr = String((useVarCustom ? variantRow?.packing : undefined) || itemRow.packing || '1x1');
+        const unitsPerPack = Math.max(1, parsePacking(packStr).unitsPerPack);
+        const taxBreakdown = isCustomerTaxExempt
+          ? { taxMode: taxCfg.tax_mode, taxBase: 0, salesTax: 0, furtherTax: 0, totalTax: 0, isInclusive: false }
+          : calculateLineTaxBreakdown({
+              grossAmount: evalRes.gross_amount,
+              quantity: evalRes.sale_quantity,
+              bonusQuantity: evalRes.bonus_quantity,
+              unitsPerPack,
+              discountAmount: evalRes.total_discount_amount,
+              retailPrice: Number((useVarCustom ? variantRow?.retail_price : undefined) || itemRow.retail_price || 0),
+              tradePrice: Number((useVarCustom ? variantRow?.trade_price : undefined) || itemRow.trade_price || baseTradePrice),
+              purchasePrice: Number((useVarCustom ? variantRow?.purchase_price : undefined) || itemRow.purchase_price || 0),
+              taxMode: taxCfg.tax_mode,
+              taxType: taxCfg.tax_type,
+              taxValue: taxCfg.tax_value,
+              taxPercent: taxCfg.tax_percent,
+              furtherTaxPercent: taxCfg.further_tax_percent,
+              isUnregisteredBuyer,
+            });
+
+        const lineTaxTotal = round2(taxBreakdown.salesTax + taxBreakdown.furtherTax);
+        const lineNetBeforeTax = evalRes.net_amount;
+
         bookingSubtotal += evalRes.gross_amount;
         bookingOfferDiscount += evalRes.offer_discount_amount;
         bookingPartyDiscount += evalRes.party_discount_amount;
         bookingDiscount += evalRes.total_discount_amount;
-        bookingNet += evalRes.net_amount;
+        bookingTax += lineTaxTotal;
+        bookingNet += lineNetBeforeTax;
 
         validatedItems.push({
           item_id: Number(itemRow.id),
+          variant_id: resolvedVariantId,
+          variant_code: variantRow ? String(variantRow.variant_code || '') : '',
+          variant_name: variantRow ? String(variantRow.variant_name || '') : '',
           item_code: String(itemRow.item_code),
           item_name: String(itemRow.item_name),
           company_name: String(itemRow.company_name || ''),
-          pack_size: String(itemRow.packing || '1x1'),
+          pack_size: packStr,
           trade_price: evalRes.trade_price,
           quantity: evalRes.sale_quantity,
           bonus_qty: evalRes.bonus_quantity,
@@ -3359,7 +4427,14 @@ enhancementsRouter.post('/booking-imports/preview', authenticateToken, (req, res
           party_discount_amount: evalRes.party_discount_amount,
           effective_discount_percent: evalRes.effective_discount_percent,
           discount_amount: evalRes.total_discount_amount,
-          net_amount: evalRes.net_amount,
+          tax_mode: taxCfg.tax_mode,
+          tax_type: taxCfg.tax_type,
+          tax_value: taxCfg.tax_value,
+          tax_percent: taxCfg.tax_percent,
+          tax_amount: taxBreakdown.salesTax,
+          further_tax_amount: taxBreakdown.furtherTax,
+          net_amount: lineNetBeforeTax,
+          net_with_tax: round2(lineNetBeforeTax + lineTaxTotal),
           fifo_sufficient: evalRes.fifo_allocation.can_fulfill,
           fifo_available_qty: evalRes.fifo_allocation.total_eligible_available_qty,
           fifo_primary_inventory_id: evalRes.fifo_allocation.primary_inventory_id,
@@ -3376,157 +4451,139 @@ enhancementsRouter.post('/booking-imports/preview', authenticateToken, (req, res
         validCount++;
       }
 
-      validatedBookings.push({
-        booking_uuid: bookingUuid || `UUID-${Date.now()}-${i + 1}`,
-        booking_no: bookingNo || `MBK-${i + 1}`,
-        booking_number: bookingNo || `MBK-${i + 1}`,
-        booking_date: String(b.booking_date || getTodayDateString()),
-        salesman_id: salesmanRow ? Number(salesmanRow.id) : smId,
-        salesman_code: salesmanRow ? String(salesmanRow.salesman_code) : smCode,
-        salesman_name: salesmanRow
-          ? String(salesmanRow.full_name || salesmanRow.name)
-          : String(b.salesman_name || ''),
-        party_id: partyRow ? Number(partyRow.id) : partyId,
-        party_code: partyRow ? String(partyRow.account_code || '') : partyCode,
-        party_name: partyRow ? String(partyRow.account_name || '') : partyName,
-        town_id: townId,
-        town_name: townName,
-        area_id: areaId,
-        area_name: areaName,
-        remarks: String(b.remarks || ''),
-        subtotal: round2(bookingSubtotal),
-        offer_discount_amount: round2(bookingOfferDiscount),
-        party_discount_amount: round2(bookingPartyDiscount),
-        discount_amount: round2(bookingDiscount),
-        net_amount: round2(bookingNet),
-        is_duplicate: isDuplicate,
-        duplicate_booking_no: existingBooking?.booking_number || null,
-        valid: errors.length === 0 && !isDuplicate,
-        is_valid: errors.length === 0 && !isDuplicate,
-        errors,
-        items: validatedItems,
-        lines: validatedItems.map((vi) => ({
-          ...vi,
-          bonus_quantity: vi.bonus_qty,
-          fifo_batches_summary: `${vi.fifo_primary_batch_no || 'FIFO'} (${vi.fifo_available_qty} avail)`,
-        })),
-      });
-    }
-
-    return res.json({
-      success: true,
-      filename: String(filename || 'Mobile_Bookings.json'),
-      file_hash: fileHash,
-      is_duplicate_file: Boolean(duplicateFile),
-      already_imported_file: duplicateFile || null,
-      duplicate_import_batch_no: duplicateFile?.import_batch_number || null,
-      total_bookings: validatedBookings.length,
-      valid_bookings: validCount,
-      duplicate_bookings: duplicateCount,
-      summary: {
-        total_bookings: validatedBookings.length,
-        valid_bookings: validCount,
-        duplicate_bookings: duplicateCount,
-        invalid_bookings: errorCount,
-      },
-      bookings: validatedBookings,
-    });
-  } catch (err: unknown) {
-    return res.status(500).json({
-      success: false,
-      error: err instanceof Error ? err.message : String(err),
+    validatedBookings.push({
+      booking_uuid: bookingUuid || `UUID-${Date.now()}-${i + 1}`,
+      booking_no: bookingNo || `MBK-${i + 1}`,
+      booking_number: bookingNo || `MBK-${i + 1}`,
+      booking_date: String(b.booking_date || getTodayDateString()),
+      salesman_id: salesmanRow ? Number(salesmanRow.id) : smId,
+      salesman_code: salesmanRow ? String(salesmanRow.salesman_code) : smCode,
+      salesman_name: salesmanRow
+        ? String(salesmanRow.full_name || salesmanRow.name)
+        : String(b.salesman_name || ''),
+      party_id: partyRow ? Number(partyRow.id) : partyId,
+      party_code: partyRow ? String(partyRow.account_code || '') : partyCode,
+      party_name: partyRow ? String(partyRow.account_name || '') : partyName,
+      town_id: townId,
+      town_name: townName,
+      area_id: areaId,
+      area_name: areaName,
+      remarks: String(b.remarks || ''),
+      subtotal: round2(bookingSubtotal),
+      offer_discount_amount: round2(bookingOfferDiscount),
+      party_discount_amount: round2(bookingPartyDiscount),
+      discount_amount: round2(bookingDiscount),
+      estimated_tax_amount: round2(bookingTax),
+      net_amount: round2(bookingNet),
+      estimated_net_with_tax: round2(bookingNet + bookingTax),
+      is_duplicate: isDuplicate,
+      duplicate_booking_no: existingBooking?.booking_number || null,
+      valid: errors.length === 0 && !isDuplicate,
+      is_valid: errors.length === 0 && !isDuplicate,
+      errors,
+      items: validatedItems,
+      lines: validatedItems.map((vi) => ({
+        ...vi,
+        bonus_quantity: vi.bonus_qty,
+        fifo_batches_summary: `${vi.fifo_primary_batch_no || 'FIFO'} (${vi.fifo_available_qty} avail)`,
+      })),
     });
   }
-});
 
-enhancementsRouter.post('/booking-imports/commit', authenticateToken, (req, res) => {
-  try {
-    const db = getDatabase();
-    const user = getAuthenticatedUser(req);
-    const body = req.body || {};
-    const filename = body.filename || body.file_name || 'Mobile_Bookings.json';
-    const bookings = body.bookings;
-    const generate_supply = body.generate_supply;
+  return {
+    fileHash,
+    duplicateFile,
+    validCount,
+    duplicateCount,
+    errorCount,
+    validatedBookings,
+  };
+}
 
-    if (!Array.isArray(bookings) || bookings.length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: 'No validated bookings provided to import.',
-      });
-    }
+function commitValidatedMobileBookings(
+  db: ReturnType<typeof getDatabase>,
+  opts: {
+    filename: string;
+    bookings: Array<Record<string, unknown>>;
+    generateSupply: boolean;
+    requireSuperAdminReview?: boolean;
+    submittedBatchId?: number | null;
+    importedBy: string;
+  }
+) {
+  const { filename, bookings, generateSupply, requireSuperAdminReview = true, submittedBatchId, importedBy } = opts;
+  const importBatchNo = generateImportBatchNumber(db);
+  const canonicalCommitJson = JSON.stringify(
+    bookings.map((b: Record<string, unknown>) => ({
+      booking_uuid: b.booking_uuid || b.booking_no,
+      party_id: b.party_id,
+      booking_date: b.booking_date,
+    }))
+  );
+  const fileHash = crypto.createHash('sha256').update(canonicalCommitJson).digest('hex');
 
-    const importBatchNo = generateImportBatchNumber(db);
-    const canonicalCommitJson = JSON.stringify(
-      bookings.map((b: Record<string, unknown>) => ({
-        booking_uuid: b.booking_uuid || b.booking_no,
-        party_id: b.party_id,
-        booking_date: b.booking_date,
-      }))
+  const nonDuplicateBookings = bookings.filter((b: Record<string, unknown>) => {
+    if (b.is_duplicate || (Array.isArray(b.errors) && b.errors.length > 0)) return false;
+    const bNo = String(b.booking_no || b.booking_number || '').trim();
+    const bUuid = String(b.booking_uuid || b.mobile_booking_uuid || '').trim();
+    const existsInDb = db
+      .prepare(
+        `SELECT id FROM supply_bookings
+         WHERE (booking_number = ? AND ? != '')
+            OR (mobile_booking_uuid = ? AND ? != '')
+         LIMIT 1`
+      )
+      .get(bNo, bNo, bUuid, bUuid);
+    return !existsInDb;
+  });
+
+  if (nonDuplicateBookings.length === 0) {
+    throw new Error(
+      'DUPLICATE_IMPORT:Duplicate import prevented: All bookings in this file/batch have already been imported into Supply & Distribution.'
     );
-    const fileHash = crypto.createHash('sha256').update(canonicalCommitJson).digest('hex');
+  }
 
-    // Check if all bookings in this commit were already imported
-    const nonDuplicateBookings = bookings.filter((b: Record<string, unknown>) => {
-      if (b.is_duplicate || (Array.isArray(b.errors) && b.errors.length > 0)) return false;
-      const bNo = String(b.booking_no || b.booking_number || '').trim();
-      const bUuid = String(b.booking_uuid || b.mobile_booking_uuid || '').trim();
-      const existsInDb = db
-        .prepare(
-          `SELECT id FROM supply_bookings
-           WHERE (booking_number = ? AND ? != '')
-              OR (mobile_booking_uuid = ? AND ? != '')
-           LIMIT 1`
-        )
-        .get(bNo, bNo, bUuid, bUuid);
-      return !existsInDb;
-    });
+  const createdBookings: Array<{
+    id: number;
+    booking_number: string;
+    party_account_id: number;
+    party_code: string;
+    party_name: string;
+    town_id: number;
+    town_name: string;
+    area_id: number;
+    area_name: string;
+    salesman_id: number;
+    salesman_name: string;
+  }> = [];
+  const createdSupplies: Array<{ id: number; supply_number: string; town_name: string; salesman_name: string }> = [];
+  const generate_supply = generateSupply;
+  const user = { username: importedBy };
 
-    if (nonDuplicateBookings.length === 0) {
-      return res.status(409).json({
-        success: false,
-        error: 'Duplicate import prevented: All bookings in this file/batch have already been imported into Supply & Distribution.',
-      });
-    }
-
-    const createdBookings: Array<{
-      id: number;
-      booking_number: string;
-      party_account_id: number;
-      party_code: string;
-      party_name: string;
-      town_id: number;
-      town_name: string;
-      area_id: number;
-      area_name: string;
-      salesman_id: number;
-      salesman_name: string;
-    }> = [];
-    const createdSupplies: Array<{ id: number; supply_number: string; town_name: string; salesman_name: string }> = [];
-
-    const tx = db.transaction(() => {
-      const firstBk = nonDuplicateBookings[0] || bookings[0] || {};
-      const importInsert = db
-        .prepare(
-          `INSERT INTO mobile_booking_imports (
-            import_batch_number, file_name, file_hash, salesman_id, salesman_name,
-            total_bookings_in_file, valid_bookings_count, duplicate_bookings_count, invalid_bookings_count,
-            imported_booking_ids_json, imported_booking_numbers,
-            generated_supply_ids_json, generated_supply_numbers,
-            status, remarks, imported_by
-          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, '[]', '', '[]', '', ?, ?, ?)`
-        )
-        .run(
-          importBatchNo,
-          String(filename || 'Mobile_Bookings.json'),
-          fileHash,
-          Number(firstBk.salesman_id || 0) || null,
-          String(firstBk.salesman_name || ''),
-          bookings.length,
-          bookings.length - nonDuplicateBookings.length,
-          generate_supply ? 'Supply Generated' : 'Imported',
-          `Imported by ${user.username}`,
-          user.username
-        );
+  const tx = db.transaction(() => {
+    const firstBk = nonDuplicateBookings[0] || bookings[0] || {};
+    const importInsert = db
+      .prepare(
+        `INSERT INTO mobile_booking_imports (
+          import_batch_number, file_name, file_hash, salesman_id, salesman_name,
+          total_bookings_in_file, valid_bookings_count, duplicate_bookings_count, invalid_bookings_count,
+          imported_booking_ids_json, imported_booking_numbers,
+          generated_supply_ids_json, generated_supply_numbers,
+          status, remarks, imported_by
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, '[]', '', '[]', '', ?, ?, ?)`
+      )
+      .run(
+        importBatchNo,
+        String(filename || 'Mobile_Bookings.json'),
+        fileHash,
+        Number(firstBk.salesman_id || 0) || null,
+        String(firstBk.salesman_name || ''),
+        bookings.length,
+        bookings.length - nonDuplicateBookings.length,
+        generate_supply ? 'Supply Generated' : 'Imported',
+        `Imported by ${importedBy}`,
+        importedBy
+      );
 
       const importBatchId = Number(importInsert.lastInsertRowid);
 
@@ -3680,7 +4737,7 @@ enhancementsRouter.post('/booking-imports/commit', authenticateToken, (req, res)
                 gross_amount, offer_discount_amount, party_discount_amount, discount_amount,
                 total_supply_amount, supply_amount, net_billable_amount,
                 packing_status, supply_status, super_admin_reviewed, remarks, created_by
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'Completed', 'Ready for Dispatch', 0, ?, ?)`
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'Completed', 'Ready for Dispatch', ?, ?, ?)`
             )
             .run(
               supplyNo,
@@ -3694,7 +4751,10 @@ enhancementsRouter.post('/booking-imports/commit', authenticateToken, (req, res)
               importBatchId,
               importBatchNo,
               new Set(groupBookings.map((g) => g.party_account_id)).size,
-              `Auto-generated from Mobile Booking Import ${importBatchNo} (Pending Super Admin Review before Dispatch)`,
+              requireSuperAdminReview ? 0 : 1,
+              requireSuperAdminReview
+                ? `Auto-generated from Mobile Booking Import ${importBatchNo} (Pending Super Admin Review before Dispatch)`
+                : `Auto-generated from Mobile Booking Import ${importBatchNo} (Ready for Dispatch)`,
               user.username
             );
 
@@ -3915,16 +4975,16 @@ enhancementsRouter.post('/booking-imports/commit', authenticateToken, (req, res)
         importBatchId
       );
 
-      // Mark mobile_submitted_batches as Imported if matched by filename or submitted_batch_id
+      // Mark mobile_submitted_batches as Imported if matched by filename or submittedBatchId
       try {
-        if (body.submitted_batch_id) {
+        if (submittedBatchId) {
           db.prepare(
             `UPDATE mobile_submitted_batches
              SET import_status = 'Imported',
                  imported_count = ?,
                  imported_at = CURRENT_TIMESTAMP
              WHERE id = ?`
-          ).run(createdBookings.length, Number(body.submitted_batch_id));
+          ).run(createdBookings.length, Number(submittedBatchId));
         } else if (filename) {
           db.prepare(
             `UPDATE mobile_submitted_batches
@@ -3939,7 +4999,99 @@ enhancementsRouter.post('/booking-imports/commit', authenticateToken, (req, res)
       }
     });
 
-    tx();
+  tx();
+
+  return {
+    import_batch_no: importBatchNo,
+    bookings_created: createdBookings,
+    supplies_created: createdSupplies,
+  };
+}
+
+enhancementsRouter.post('/booking-imports/preview', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const body = req.body || {};
+    const filename = body.filename || body.file_name || 'Mobile_Bookings.json';
+    const payload = body.payload || (Array.isArray(body.bookings) ? body : null);
+
+    if (!payload || typeof payload !== 'object') {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid or empty booking JSON payload.',
+      });
+    }
+
+    const rawBookings = Array.isArray(payload.bookings)
+      ? payload.bookings
+      : Array.isArray(payload)
+      ? payload
+      : [];
+
+    if (rawBookings.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No bookings found in the uploaded JSON file.',
+      });
+    }
+
+    const preview = validateAndEnrichMobileBookings(
+      db,
+      rawBookings as Array<Record<string, unknown>>,
+      payload?.salesman || null
+    );
+
+    return res.json({
+      success: true,
+      filename: String(filename || 'Mobile_Bookings.json'),
+      file_hash: preview.fileHash,
+      is_duplicate_file: Boolean(preview.duplicateFile),
+      already_imported_file: preview.duplicateFile || null,
+      duplicate_import_batch_no: preview.duplicateFile?.import_batch_number || null,
+      total_bookings: preview.validatedBookings.length,
+      valid_bookings: preview.validCount,
+      duplicate_bookings: preview.duplicateCount,
+      summary: {
+        total_bookings: preview.validatedBookings.length,
+        valid_bookings: preview.validCount,
+        duplicate_bookings: preview.duplicateCount,
+        invalid_bookings: preview.errorCount,
+      },
+      bookings: preview.validatedBookings,
+    });
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.post('/booking-imports/commit', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const user = getAuthenticatedUser(req);
+    const body = req.body || {};
+    const filename = String(body.filename || body.file_name || 'Mobile_Bookings.json');
+    const bookings = body.bookings;
+    const generate_supply = Boolean(body.generate_supply);
+    const syncSettings = getMobileSyncSettings(db);
+
+    if (!Array.isArray(bookings) || bookings.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No validated bookings provided to import.',
+      });
+    }
+
+    const result = commitValidatedMobileBookings(db, {
+      filename,
+      bookings,
+      generateSupply: generate_supply,
+      requireSuperAdminReview: syncSettings.require_super_admin_review,
+      submittedBatchId: body.submitted_batch_id ? Number(body.submitted_batch_id) : null,
+      importedBy: user.username,
+    });
 
     writeProtectedAuditLog({
       userId: user.id,
@@ -3947,29 +5099,38 @@ enhancementsRouter.post('/booking-imports/commit', authenticateToken, (req, res)
       userRole: user.role,
       action: generate_supply ? 'IMPORT_AND_GENERATE_SUPPLY' : 'IMPORT_BOOKINGS',
       module: 'Supply Management',
-      recordReference: importBatchNo,
+      recordReference: result.import_batch_no,
       newValue: {
-        import_batch_number: importBatchNo,
-        bookings_created: createdBookings.map((b) => b.booking_number),
-        supplies_created: createdSupplies.map((s) => s.supply_number),
+        import_batch_number: result.import_batch_no,
+        bookings_created: result.bookings_created.map((b) => b.booking_number),
+        supplies_created: result.supplies_created.map((s) => s.supply_number),
       },
       ipAddress: req.ip,
-      details: `Imported ${createdBookings.length} booking(s) under ${importBatchNo}`,
+      details: `Imported ${result.bookings_created.length} booking(s) under ${result.import_batch_no}`,
     });
 
     return res.json({
       success: true,
-      import_batch_no: importBatchNo,
-      bookings_created: createdBookings,
-      supplies_created: createdSupplies,
+      import_batch_no: result.import_batch_no,
+      bookings_created: result.bookings_created,
+      supplies_created: result.supplies_created,
       message: generate_supply
-        ? `Imported ${createdBookings.length} booking(s) under Batch ${importBatchNo} and generated ${createdSupplies.length} Supply sheet(s) (${createdSupplies.map((s) => s.supply_number).join(', ')}). Super Admin review is required before dispatch.`
-        : `Successfully imported ${createdBookings.length} booking(s) under Batch ${importBatchNo}.`,
+        ? `Imported ${result.bookings_created.length} booking(s) under Batch ${result.import_batch_no} and generated ${result.supplies_created.length} Supply sheet(s) (${result.supplies_created.map((s) => s.supply_number).join(', ')}).${
+            syncSettings.require_super_admin_review ? ' Super Admin review is required before dispatch.' : ''
+          }`
+        : `Successfully imported ${result.bookings_created.length} booking(s) under Batch ${result.import_batch_no}.`,
     });
   } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('DUPLICATE_IMPORT:')) {
+      return res.status(409).json({
+        success: false,
+        error: msg.replace('DUPLICATE_IMPORT:', ''),
+      });
+    }
     return res.status(500).json({
       success: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: msg,
     });
   }
 });
@@ -4818,7 +5979,8 @@ enhancementsRouter.post('/local-backup/create', authenticateToken, (req, res) =>
       success: true,
       backup: { ...created, file_name: created.filename },
       download_url: `/api/enhancements/local-backup/download/${created.id}`,
-      message: `Verified local backup "${created.filename}" created (${(created.file_size_bytes / 1024).toFixed(1)} KB).`,
+      download_zip_url: `/api/enhancements/local-backup/download-zip/${created.id}`,
+      message: `Verified local backup "${created.filename}"${created.zipFilename ? ` + "${created.zipFilename}"` : ''} created (${(created.file_size_bytes / 1024).toFixed(1)} KB).`,
     });
   } catch (err: unknown) {
     return res.status(500).json({
@@ -4845,6 +6007,35 @@ enhancementsRouter.get('/local-backup/download/:id', authenticateToken, (req, re
     res.setHeader('Content-Disposition', `attachment; filename="${row.filename}"`);
     const stream = fs.createReadStream(resolvedPath);
     stream.pipe(res);
+  } catch (err: unknown) {
+    return res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+enhancementsRouter.get('/local-backup/download-zip/:id', authenticateToken, (req, res) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+    const row = db
+      .prepare('SELECT * FROM backup_history WHERE id = ?')
+      .get(id) as { filename: string; file_path: string } | undefined;
+
+    const resolvedPath = row ? resolveBackupFilePath(row.file_path, row.filename) : '';
+    if (!row || !resolvedPath || !fs.existsSync(resolvedPath)) {
+      return res.status(404).json({ success: false, error: 'Backup file not found on disk.' });
+    }
+
+    const zipFilename = getZipFilenameForDb(row.filename);
+    const dbBuffer = fs.readFileSync(resolvedPath);
+    const zipBuffer = createSingleFileZipBuffer(row.filename, dbBuffer);
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    return res.send(zipBuffer);
   } catch (err: unknown) {
     return res.status(500).json({
       success: false,
@@ -5098,6 +6289,7 @@ export function ensureLocalUdharTables(db = getDatabase()): { controlAccountId: 
     CREATE INDEX IF NOT EXISTS idx_local_udhar_tx_person ON local_udhar_transactions(person_id, entry_datetime, id);
     CREATE INDEX IF NOT EXISTS idx_local_udhar_tx_voucher ON local_udhar_transactions(cash_book_voucher_id);
   `);
+  ensureLocalUdharPartyLinkSchema(db);
 
   let controlAcc = db
     .prepare("SELECT id, account_code FROM accounts WHERE account_code = '1155' OR account_name = 'Local Udhar Register' LIMIT 1")
@@ -5405,6 +6597,51 @@ function getNextContinuousCashBookVoucherNumber(db: ReturnType<typeof getDatabas
   return { nextSequence, nextVoucherNumber };
 }
 
+function resolveLocalUdharCashBankAccount(
+  db: ReturnType<typeof getDatabase>,
+  isBankMode: boolean,
+  requestedCbId: number
+): Record<string, any> | undefined {
+  const isCashOrBankSql =
+    "(account_group IN ('Cash in Hand', 'Bank', 'Bank Accounts') OR account_code IN ('1010', 'FIN-1010', '1020', 'FIN-1020'))";
+
+  if (requestedCbId > 0) {
+    const requested = db
+      .prepare(`SELECT * FROM accounts WHERE id = ? AND LOWER(status) = 'active' AND ${isCashOrBankSql}`)
+      .get(requestedCbId) as Record<string, any> | undefined;
+    if (requested) {
+      const grp = String(requested.account_group || '');
+      const code = String(requested.account_code || '').toUpperCase();
+      const matchesMode = isBankMode
+        ? grp === 'Bank' || grp === 'Bank Accounts' || code === '1020' || code === 'FIN-1020'
+        : grp === 'Cash in Hand' || code === '1010' || code === 'FIN-1010';
+      if (matchesMode) return requested;
+    }
+  }
+
+  if (isBankMode) {
+    return db
+      .prepare(
+        `SELECT * FROM accounts
+         WHERE LOWER(status) = 'active'
+           AND (account_group IN ('Bank', 'Bank Accounts') OR account_code IN ('FIN-1020', '1020'))
+         ORDER BY CASE WHEN account_code IN ('FIN-1020', '1020') THEN 1 ELSE 0 END, id ASC
+         LIMIT 1`
+      )
+      .get() as Record<string, any> | undefined;
+  }
+
+  return db
+    .prepare(
+      `SELECT * FROM accounts
+       WHERE LOWER(status) = 'active'
+         AND (account_group = 'Cash in Hand' OR account_code IN ('FIN-1010', '1010'))
+       ORDER BY CASE WHEN account_code IN ('FIN-1010', '1010') THEN 0 WHEN account_group = 'Cash in Hand' THEN 1 ELSE 2 END, id ASC
+       LIMIT 1`
+    )
+    .get() as Record<string, any> | undefined;
+}
+
 export function executeReceiveLocalUdharPayment(
   db: ReturnType<typeof getDatabase>,
   payload: {
@@ -5479,30 +6716,9 @@ export function executeReceiveLocalUdharPayment(
   const isBankMode = rawMode.toLowerCase() === 'bank';
   const paymentModeLabel = isBankMode ? 'Bank' : 'Cash';
 
-  // Resolve Cash or Bank account from formal Chart of Accounts
-  let cbAcc: Record<string, any> | undefined;
+  // Resolve Cash or Bank account from formal Chart of Accounts (never match Customer accounts)
   const requestedCbId = Number(payload.cash_bank_account_id || 0);
-
-  if (isBankMode) {
-    if (requestedCbId > 0) {
-      cbAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(requestedCbId) as Record<string, any> | undefined;
-    }
-    if (!cbAcc) {
-      cbAcc = db
-        .prepare(
-          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_group IN ('Bank', 'Bank Accounts') OR account_code = '1020') ORDER BY CASE WHEN account_code = '1020' THEN 0 ELSE 1 END, id ASC LIMIT 1"
-        )
-        .get() as Record<string, any> | undefined;
-    }
-  }
-
-  if (!isBankMode || !cbAcc) {
-    cbAcc = db
-      .prepare(
-        "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_code = '1010' OR account_group = 'Cash in Hand' OR LOWER(account_name) LIKE '%cash%') ORDER BY CASE WHEN account_code = '1010' THEN 0 ELSE 1 END, id ASC LIMIT 1"
-      )
-      .get() as Record<string, any> | undefined;
-  }
+  const cbAcc = resolveLocalUdharCashBankAccount(db, isBankMode, requestedCbId);
   if (!cbAcc) {
     throw new Error('No active Cash or Bank account found in Chart of Accounts.');
   }
@@ -5674,13 +6890,18 @@ enhancementsRouter.get('/local-udhar', authenticateToken, (_req, res) => {
   try {
     const db = getDatabase();
     ensureLocalUdharTables(db);
+    syncAllFlaggedPartyAccountsToLocalUdhar(db);
 
     const persons = db
       .prepare(`
-        SELECT *
-        FROM local_udhar_persons
-        WHERE LOWER(COALESCE(status, 'active')) = 'active'
-        ORDER BY person_name COLLATE NOCASE ASC, id ASC
+        SELECT
+          p.*,
+          a.account_code AS party_account_code,
+          a.account_group AS party_account_group
+        FROM local_udhar_persons p
+        LEFT JOIN accounts a ON a.id = p.party_account_id
+        WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
+        ORDER BY p.person_name COLLATE NOCASE ASC, p.id ASC
       `)
       .all() as Array<Record<string, any>>;
 
@@ -5699,9 +6920,9 @@ enhancementsRouter.get('/local-udhar', authenticateToken, (_req, res) => {
         WHERE LOWER(status) = 'active'
           AND (
             account_group IN ('Cash in Hand', 'Bank', 'Bank Accounts')
-            OR account_code IN ('1010', '1020')
+            OR account_code IN ('1010', 'FIN-1010', '1020', 'FIN-1020')
           )
-        ORDER BY CASE WHEN account_code = '1010' THEN 0 WHEN account_group = 'Cash in Hand' THEN 1 ELSE 2 END, account_name ASC
+        ORDER BY CASE WHEN account_code IN ('FIN-1010', '1010') THEN 0 WHEN account_group = 'Cash in Hand' THEN 1 ELSE 2 END, account_name ASC
       `)
       .all() as Array<Record<string, any>>;
 
@@ -5994,41 +7215,15 @@ export function executeUpdateLocalUdharTransaction(
   const isBankMode = rawMode.toLowerCase() === 'bank';
   const paymentModeLabel = isBankMode ? 'Bank' : 'Cash';
 
-  let cbAcc: Record<string, any> | undefined;
   const requestedCbId = Number(
     payload.cash_bank_account_id !== undefined && payload.cash_bank_account_id !== null
       ? payload.cash_bank_account_id
-      : 0
+      : !payload.payment_mode ||
+          String(payload.payment_mode).toLowerCase() === String(existing.payment_mode || '').toLowerCase()
+        ? existing.cash_bank_account_id || 0
+        : 0
   );
-  if (requestedCbId > 0) {
-    cbAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(requestedCbId) as
-      | Record<string, any>
-      | undefined;
-  } else if (
-    !payload.payment_mode ||
-    String(payload.payment_mode).toLowerCase() === String(existing.payment_mode || '').toLowerCase()
-  ) {
-    if (Number(existing.cash_bank_account_id || 0) > 0) {
-      cbAcc = db
-        .prepare('SELECT * FROM accounts WHERE id = ?')
-        .get(Number(existing.cash_bank_account_id)) as Record<string, any> | undefined;
-    }
-  }
-  if (!cbAcc) {
-    if (isBankMode) {
-      cbAcc = db
-        .prepare(
-          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_group IN ('Bank', 'Bank Accounts') OR account_code = '1020') ORDER BY CASE WHEN account_code = '1020' THEN 0 ELSE 1 END, id ASC LIMIT 1"
-        )
-        .get() as Record<string, any> | undefined;
-    } else {
-      cbAcc = db
-        .prepare(
-          "SELECT * FROM accounts WHERE LOWER(status) = 'active' AND (account_code = '1010' OR account_group = 'Cash in Hand' OR LOWER(account_name) LIKE '%cash%') ORDER BY CASE WHEN account_code = '1010' THEN 0 ELSE 1 END, id ASC LIMIT 1"
-        )
-        .get() as Record<string, any> | undefined;
-    }
-  }
+  const cbAcc = resolveLocalUdharCashBankAccount(db, isBankMode, requestedCbId);
 
   const narration = nextRemarks
     ? `Local Udhar Receipt from ${person.person_name} (${paymentModeLabel}) - ${nextRemarks}`

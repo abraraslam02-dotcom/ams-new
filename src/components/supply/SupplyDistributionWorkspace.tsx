@@ -21,8 +21,13 @@ import {
   RefreshCw,
   Trash2,
   Sparkles,
+  DollarSign,
+  Search,
+  ShieldCheck,
+  AlertTriangle,
+  Share2,
 } from 'lucide-react';
-import { api } from '../../services/api';
+import { api, getStoredAuthToken } from '../../services/api';
 import type {
   SupplySalesman,
   TownRecord,
@@ -32,13 +37,21 @@ import type {
   SupplyDispatchRecord,
   SupplyReturnRecord,
   OrderFormPrintLayout,
+  InvoiceSupplyRefGroup,
+  InvoiceSupplyRegisterRow,
+  InvoiceSupplyDetail,
+  EligibleSupplyInvoice,
 } from '../../types/supply';
 import { SupplyPrintModal, type SupplyDocumentPrintType } from './SupplyPrintModal';
 import { SupplyReportsAndRecoverySection } from './SupplyReportsAndRecoverySection';
 import { ImportSalesmanBookingsPanel } from './ImportSalesmanBookingsPanel';
 import { SupplyInvoiceRegisterPanel } from './SupplyInvoiceRegisterPanel';
+import { InvoiceSupplyReturnModal } from './InvoiceSupplyReturnModal';
+import { InvoiceSupplyRecoveryModal } from './InvoiceSupplyRecoveryModal';
+import { InvoiceSupplyFinalizeModal } from './InvoiceSupplyFinalizeModal';
+import { ShareSalesmanAppModal, type ShareSalesmanTarget } from '../mobile/ShareSalesmanAppModal';
 import { exportSupplyTableToExcel } from '../../utils/supplyExcelExport';
-import { formatAppDate, getPakistanDateISO } from '../../utils/formatters';
+import { formatAppDate, formatMoney, getPakistanDateISO } from '../../utils/formatters';
 
 export type SupplySubView =
   | 'supply-dashboard'
@@ -60,6 +73,7 @@ export type SupplySubView =
 interface SupplyDistributionWorkspaceProps {
   initialView?: SupplySubView;
   onNavigate?: (view: SupplySubView) => void;
+  onOpenMobileApp?: () => void;
 }
 
 const NAV_TABS: Array<{ id: SupplySubView; label: string; icon: React.ComponentType<any> }> = [
@@ -83,6 +97,7 @@ const NAV_TABS: Array<{ id: SupplySubView; label: string; icon: React.ComponentT
 export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspaceProps> = ({
   initialView = 'supply-dashboard',
   onNavigate,
+  onOpenMobileApp,
 }) => {
   const today = getPakistanDateISO();
   const [activeTab, setActiveTab] = useState<SupplySubView>(initialView);
@@ -105,8 +120,17 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
   const [orderForms, setOrderForms] = useState<SupplyOrderForm[]>([]);
   const [bookings, setBookings] = useState<SupplyBooking[]>([]);
   const [supplies, setSupplies] = useState<TownSupplyRecord[]>([]);
+  const [invoiceSupplies, setInvoiceSupplies] = useState<InvoiceSupplyRegisterRow[]>([]);
+  const [invoiceSupplyRefGroups, setInvoiceSupplyRefGroups] = useState<InvoiceSupplyRefGroup[]>([]);
   const [dispatches, setDispatches] = useState<SupplyDispatchRecord[]>([]);
   const [returnsList, setReturnsList] = useState<SupplyReturnRecord[]>([]);
+
+  // Quick Invoice-Supply Modal Targets (from Dashboard, Tab 8 Return, Tab 9 Final Billing)
+  const [invReturnTarget, setInvReturnTarget] = useState<InvoiceSupplyDetail | null>(null);
+  const [invRecoveryTarget, setInvRecoveryTarget] = useState<InvoiceSupplyDetail | null>(null);
+  const [invFinalizeTarget, setInvFinalizeTarget] = useState<InvoiceSupplyDetail | null>(null);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [shareSalesmanTarget, setShareSalesmanTarget] = useState<ShareSalesmanTarget | null>(null);
 
   // Print Modal State
   const [printConfig, setPrintConfig] = useState<{
@@ -139,21 +163,49 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
     if (onNavigate) onNavigate(tab);
   };
 
+  const openInvoiceSupplyAction = async (
+    supplyId: number,
+    action: 'return' | 'recovery' | 'finalize'
+  ) => {
+    try {
+      const res = await api.getInvoiceSupplyDetail(supplyId);
+      if (!res?.supply) return;
+      if (action === 'return') setInvReturnTarget(res.supply);
+      else if (action === 'recovery') setInvRecoveryTarget(res.supply);
+      else setInvFinalizeTarget(res.supply);
+    } catch (err: any) {
+      setBanner({ type: 'error', msg: err?.message || 'Failed to load Invoice Supply details' });
+    }
+  };
+
   const loadCoreData = useCallback(async () => {
     setLoading(true);
     try {
-      const [dashRes, smRes, twnRes, catRes, ofRes, bkgRes, supRes, dspRes, retRes] =
-        await Promise.all([
-          api.getSupplyDashboard(),
-          api.getSupplySalesmen(),
-          api.getSupplyTowns(),
-          api.getSupplyOrderFormCatalog(),
-          api.getSupplyOrderForms(),
-          api.getSupplyBookings(),
-          api.getTownSupplies(),
-          api.getSupplyDispatches(),
-          api.getSupplyReturns(),
-        ]);
+      const [
+        dashRes,
+        smRes,
+        twnRes,
+        catRes,
+        ofRes,
+        bkgRes,
+        supRes,
+        invSupRes,
+        dspRes,
+        retRes,
+        refGrpRes,
+      ] = await Promise.all([
+        api.getSupplyDashboard(),
+        api.getSupplySalesmen(),
+        api.getSupplyTowns(),
+        api.getSupplyOrderFormCatalog(),
+        api.getSupplyOrderForms(),
+        api.getSupplyBookings(),
+        api.getTownSupplies(),
+        api.getInvoiceSupplies().catch(() => ({ supplies: [] })),
+        api.getSupplyDispatches(),
+        api.getSupplyReturns(),
+        api.getInvoiceSupplyRefGroups().catch(() => ({ groups: [] })),
+      ]);
       setDashboardData(dashRes);
       setSalesmen(smRes.salesmen || []);
       if (smRes.nextSalesmanCode) {
@@ -165,6 +217,8 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
       setOrderForms(ofRes.orderForms || []);
       setBookings(bkgRes.bookings || []);
       setSupplies(supRes.supplies || []);
+      setInvoiceSupplies(invSupRes?.supplies || []);
+      setInvoiceSupplyRefGroups(refGrpRes?.groups || []);
       setDispatches(dspRes.dispatches || []);
       setReturnsList(retRes.returns || []);
     } catch (err: any) {
@@ -507,6 +561,9 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
     }>
   >([]);
   const [selectedBkgItemId, setSelectedBkgItemId] = useState('');
+  const [orderFormSearch, setOrderFormSearch] = useState('');
+  const [bookingSearch, setBookingSearch] = useState('');
+  const [bookingStatusFilter, setBookingStatusFilter] = useState<'all' | 'pending' | 'supplied' | 'mobile'>('all');
 
   const handleAddBkgLine = () => {
     const item = catalogItems.find((i) => Number(i.id) === Number(selectedBkgItemId));
@@ -559,6 +616,14 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
   // ==========================================================================
   // 5. TOWN-WISE SUPPLY CREATION STATE
   // ==========================================================================
+  const [supCreationMode, setSupCreationMode] = useState<'invoice_ref' | 'bookings'>('invoice_ref');
+  const [selectedInvoiceSupplyRef, setSelectedInvoiceSupplyRef] = useState('');
+  const [supRefCustomNo, setSupRefCustomNo] = useState('');
+  const [supRefVanNo, setSupRefVanNo] = useState('');
+  const [supRefDeliveryPerson, setSupRefDeliveryPerson] = useState('');
+  const [supRefSelectedInvoiceIds, setSupRefSelectedInvoiceIds] = useState<number[]>([]);
+  const [supRefCreating, setSupRefCreating] = useState(false);
+
   const [supDate, setSupDate] = useState(today);
   const [supTownId, setSupTownId] = useState('');
   const [supSalesmanId, setSupSalesmanId] = useState('');
@@ -638,6 +703,71 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
     }
   }, [activeTab, supTownId, supSalesmanId, supAreaId, loadPendingBookingsForTown]);
 
+  const activeInvoiceRefGroup = useMemo(
+    () =>
+      invoiceSupplyRefGroups.find((g) => g.supply_ref === selectedInvoiceSupplyRef) ||
+      invoiceSupplyRefGroups[0] ||
+      null,
+    [invoiceSupplyRefGroups, selectedInvoiceSupplyRef]
+  );
+
+  useEffect(() => {
+    if (!activeInvoiceRefGroup) {
+      setSupRefSelectedInvoiceIds([]);
+      return;
+    }
+    if (!selectedInvoiceSupplyRef) {
+      setSelectedInvoiceSupplyRef(activeInvoiceRefGroup.supply_ref);
+    }
+    setSupRefSelectedInvoiceIds(
+      activeInvoiceRefGroup.invoices
+        .filter((inv) => !inv.supply_id)
+        .map((inv) => Number(inv.invoice_id))
+    );
+    setSupRefCustomNo(activeInvoiceRefGroup.supply_ref);
+    if (activeInvoiceRefGroup.town_id) {
+      setSupTownId(String(activeInvoiceRefGroup.town_id));
+    }
+  }, [activeInvoiceRefGroup?.supply_ref]);
+
+  const handleCreateTownSupplyFromInvoiceRef = async () => {
+    if (!activeInvoiceRefGroup || supRefSelectedInvoiceIds.length === 0) {
+      setBanner({
+        type: 'error',
+        msg: 'Select a Sales Invoice Supply No reference and at least one unassigned invoice.',
+      });
+      return;
+    }
+    setSupRefCreating(true);
+    try {
+      const matchedTown = towns.find((t) => Number(t.id) === Number(supTownId));
+      const res = await api.createManualInvoiceSupply({
+        supply_no: supRefCustomNo.trim() || undefined,
+        supply_date: supDate || today,
+        town_id: matchedTown ? matchedTown.id : activeInvoiceRefGroup.town_id,
+        town_name: matchedTown?.town_name || activeInvoiceRefGroup.town_name || 'Mixed / Unassigned',
+        van_number: supRefVanNo.trim(),
+        delivery_person_name: supRefDeliveryPerson.trim(),
+        remarks: supRemarks.trim() || `From Sales Invoice Supply Ref: ${activeInvoiceRefGroup.supply_ref}`,
+        invoice_ids: supRefSelectedInvoiceIds,
+      });
+      setBanner({
+        type: 'success',
+        msg: `Town Supply ${res.supply.supply_no} created from ${activeInvoiceRefGroup.supply_ref} (${res.supply.total_invoices} invoices)!`,
+      });
+      setSelectedInvoiceSupplyRef('');
+      setSupRefCustomNo('');
+      setSupRemarks('');
+      await loadCoreData();
+      setRegisterIntent('register');
+      switchTab('supply-invoice-register');
+    } catch (err: any) {
+      setBanner({ type: 'error', msg: err?.message || 'Failed to create Town Supply from Supply No.' });
+    } finally {
+      setSupRefCreating(false);
+    }
+  };
+
   const handleCreateTownSupply = async () => {
     const chosen = selectedSupplyLines.filter((l) => l.selected && l.supply_quantity > 0);
     if (!supTownId || chosen.length === 0) {
@@ -712,6 +842,35 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
     }
   };
 
+  const [approvingSupplyReview, setApprovingSupplyReview] = useState(false);
+
+  const handleApproveSupplyReview = async (supplyId: number, supplyNo: string) => {
+    setApprovingSupplyReview(true);
+    try {
+      const token = getStoredAuthToken() || '';
+      const res = await fetch(`/api/enhancements/booking-imports/supplies/${supplyId}/approve-review`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to approve supply review');
+      }
+      setBanner({
+        type: 'success',
+        msg: `Supply ${supplyNo} reviewed and approved by Super Admin for Dispatch.`,
+      });
+      await loadCoreData();
+    } catch (err: any) {
+      setBanner({ type: 'error', msg: err?.message || 'Super Admin approval failed.' });
+    } finally {
+      setApprovingSupplyReview(false);
+    }
+  };
+
   const handleDispatchSupply = async (supplyId: number) => {
     try {
       const res = await api.createSupplyDispatch({
@@ -732,6 +891,28 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
     } catch (err: any) {
       setBanner({ type: 'error', msg: err.message });
     }
+  };
+
+  const handleFillAllUnsoldReturns = () => {
+    if (!selectedSupplyObj) return;
+    const next: typeof returnInputs = {};
+    for (const it of selectedSupplyObj.items) {
+      const rem = Math.max(
+        0,
+        Number(it.supply_quantity || 0) -
+          Number(it.returned_quantity || 0) -
+          Number(it.billed_quantity || 0)
+      );
+      if (rem > 0) {
+        next[it.id] = {
+          new_return_quantity: rem,
+          accepted_quantity: rem,
+          damaged_quantity: 0,
+          return_reason: returnInputs[it.id]?.return_reason || 'Unsold Return',
+        };
+      }
+    }
+    setReturnInputs(next);
   };
 
   const handleRecordSalesmanReturn = async () => {
@@ -1085,6 +1266,117 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
               </div>
             </div>
           </div>
+
+          {/* Unified Recent Supplies (Invoice Supplies + Town Supplies) */}
+          {(dashboardData?.recentSupplies || []).length > 0 && (
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+              <div className="flex items-center justify-between border-b pb-2 mb-3">
+                <h3 className="font-bold text-sm text-slate-900">
+                  Recent Active Supplies (Invoice Supplies & Town Supplies)
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => switchTab('supply-invoice-register')}
+                  className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
+                >
+                  Open Invoice Supply Register →
+                </button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-100 text-[10px] uppercase">
+                    <tr>
+                      <th className="p-2 text-left">Supply No</th>
+                      <th className="p-2 text-left">Source</th>
+                      <th className="p-2 text-left">Date</th>
+                      <th className="p-2 text-left">Town</th>
+                      <th className="p-2 text-left">Salesman / Driver</th>
+                      <th className="p-2 text-right">Supply Amt</th>
+                      <th className="p-2 text-right">Returns</th>
+                      <th className="p-2 text-right">Net Billable</th>
+                      <th className="p-2 text-center">Status</th>
+                      <th className="p-2 text-right">Quick Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {(dashboardData?.recentSupplies || []).map((rs: any) => (
+                      <tr key={`${rs.supply_source || 'town'}-${rs.id}-${rs.supply_number}`} className="hover:bg-slate-50">
+                        <td className="p-2 font-mono font-bold text-slate-900">{rs.supply_number}</td>
+                        <td className="p-2">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              rs.supply_source === 'invoice_supply'
+                                ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {rs.supply_source === 'invoice_supply' ? 'Invoice Supply' : 'Town Supply'}
+                          </span>
+                        </td>
+                        <td className="p-2 tabular-nums">{formatAppDate(rs.supply_date)}</td>
+                        <td className="p-2 font-semibold">{rs.town_name || '—'}</td>
+                        <td className="p-2">{rs.salesman_name || '—'}</td>
+                        <td className="p-2 text-right font-mono">{formatMoney(rs.total_supply_amount)}</td>
+                        <td className="p-2 text-right font-mono text-rose-700">
+                          {Number(rs.total_return_amount || 0) > 0
+                            ? `-${formatMoney(rs.total_return_amount)}`
+                            : '—'}
+                        </td>
+                        <td className="p-2 text-right font-mono font-bold text-indigo-900">
+                          {formatMoney(rs.net_billable_amount)}
+                        </td>
+                        <td className="p-2 text-center">
+                          <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 text-[10px] font-bold">
+                            {rs.supply_status}
+                          </span>
+                        </td>
+                        <td className="p-2 text-right whitespace-nowrap">
+                          {rs.supply_source === 'invoice_supply' ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openInvoiceSupplyAction(rs.id, 'return')}
+                                className="px-2 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-700 text-[10px] font-bold cursor-pointer"
+                              >
+                                Return
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openInvoiceSupplyAction(rs.id, 'recovery')}
+                                className="px-2 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-700 text-[10px] font-bold cursor-pointer"
+                              >
+                                Collect
+                              </button>
+                              {rs.supply_status !== 'Finalized' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openInvoiceSupplyAction(rs.id, 'finalize')}
+                                  className="px-2 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  Finalize
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedSupplyId(Number(rs.id));
+                                switchTab('supply-billing');
+                              }}
+                              className="px-2 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-[10px] font-semibold cursor-pointer"
+                            >
+                              Open
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1332,9 +1624,22 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
           </form>
 
           <div className="lg:col-span-8 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-            <h3 className="font-bold text-sm text-slate-900 border-b pb-2 mb-3">
-              Salesman Directory & Territory Ledger Summary ({salesmen.length})
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2 mb-3">
+              <h3 className="font-bold text-sm text-slate-900">
+                Salesman Directory & Territory Ledger Summary ({salesmen.length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShareSalesmanTarget(null);
+                  setShareModalOpen(true);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share Salesman App (QR / Link)</span>
+              </button>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border-collapse">
                 <thead className="bg-slate-100 text-[10px] uppercase">
@@ -1404,6 +1709,24 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
                       </td>
                       <td className="p-2 text-center">
                         <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShareSalesmanTarget({
+                                id: s.id,
+                                salesman_code: s.salesman_code,
+                                name: s.full_name || s.name || s.salesman_code,
+                                username: s.username || s.salesman_code,
+                                phone: s.phone || s.mobile || '',
+                              });
+                              setShareModalOpen(true);
+                            }}
+                            className="px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            title="Share dedicated /salesman PWA link, QR code & offline catalog"
+                          >
+                            <Share2 className="w-3 h-3" />
+                            <span>Share App</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleEditSalesman(s)}
@@ -1932,9 +2255,21 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
 
           {/* Saved Order Forms Register */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-            <h3 className="font-bold text-sm text-slate-900 border-b pb-2 mb-3">
-              Saved Order Forms ({orderForms.length})
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2 mb-3">
+              <h3 className="font-bold text-sm text-slate-900">
+                Saved Order Forms ({orderForms.length})
+              </h3>
+              <div className="relative w-64">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={orderFormSearch}
+                  onChange={(e) => setOrderFormSearch(e.target.value)}
+                  placeholder="Filter by Order No, Party, Town..."
+                  className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border-collapse">
                 <thead className="bg-slate-100 text-[10px] uppercase">
@@ -1952,7 +2287,18 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {orderForms.map((of) => (
+                  {orderForms
+                    .filter((of) => {
+                      const q = orderFormSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        String(of.order_number || '').toLowerCase().includes(q) ||
+                        String(of.party_name || '').toLowerCase().includes(q) ||
+                        String(of.town_name || '').toLowerCase().includes(q) ||
+                        String(of.salesman_name || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((of) => (
                     <tr key={of.id} className="hover:bg-slate-50">
                       <td className="p-2 font-mono font-bold">{of.order_number}</td>
                       <td className="p-2">{formatAppDate(of.order_date)}</td>
@@ -2285,17 +2631,54 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
 
           {/* Bookings List */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-            <div className="flex items-center justify-between border-b pb-2 mb-3">
-              <h3 className="font-bold text-sm text-slate-900">
-                Order Bookings Register ({bookings.length})
-              </h3>
-              <button
-                type="button"
-                onClick={() => switchTab('supply-creation')}
-                className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5"
-              >
-                Convert Bookings to Town Supply <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2 mb-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-bold text-sm text-slate-900">
+                  Order Bookings Register ({bookings.length})
+                </h3>
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-bold">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'pending', label: 'Pending' },
+                      { id: 'supplied', label: 'Supplied' },
+                      { id: 'mobile', label: 'Mobile App' },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setBookingStatusFilter(f.id)}
+                      className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                        bookingStatusFilter === f.id
+                          ? 'bg-slate-900 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-60">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={bookingSearch}
+                    onChange={(e) => setBookingSearch(e.target.value)}
+                    placeholder="Filter Booking No, Party, Town..."
+                    className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => switchTab('supply-creation')}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  Convert Bookings to Town Supply <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs border-collapse">
@@ -2315,23 +2698,52 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {bookings.map((b) => (
+                  {bookings
+                    .filter((b) => {
+                      if (bookingStatusFilter === 'pending') {
+                        if (Number(b.pending_quantity ?? b.total_quantity) <= 0 && b.status !== 'Booking Pending') {
+                          return false;
+                        }
+                      } else if (bookingStatusFilter === 'supplied') {
+                        if (b.status !== 'Supplied' && b.status !== 'Supply Created') return false;
+                      } else if (bookingStatusFilter === 'mobile') {
+                        if (b.source_type !== 'Mobile App' && !String(b.booking_number).startsWith('MBK')) {
+                          return false;
+                        }
+                      }
+                      const q = bookingSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        String(b.booking_number || '').toLowerCase().includes(q) ||
+                        String(b.party_name || '').toLowerCase().includes(q) ||
+                        String(b.town_name || '').toLowerCase().includes(q) ||
+                        String(b.salesman_name || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((b) => (
                     <tr key={b.id} className="hover:bg-slate-50">
-                      <td className="p-2 font-mono font-bold">{b.booking_number}</td>
+                      <td className="p-2 font-mono font-bold">
+                        <div>{b.booking_number}</div>
+                        {b.source_type === 'Mobile App' && (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-sans font-bold">
+                            Mobile App
+                          </span>
+                        )}
+                      </td>
                       <td className="p-2">{b.booking_date}</td>
                       <td className="p-2">{b.salesman_name || '—'}</td>
                       <td className="p-2">
                         {b.town_name || '—'} {b.area_name ? `/ ${b.area_name}` : ''}
                       </td>
                       <td className="p-2 font-semibold">{b.party_name}</td>
-                      <td className="p-2 text-right font-mono">{b.total_quantity}</td>
-                      <td className="p-2 text-right font-mono text-emerald-700">
+                      <td className="p-2 text-right font-mono tabular-nums">{b.total_quantity}</td>
+                      <td className="p-2 text-right font-mono text-emerald-700 tabular-nums">
                         {b.supplied_quantity || 0}
                       </td>
-                      <td className="p-2 text-right font-mono font-bold text-amber-700">
+                      <td className="p-2 text-right font-mono font-bold text-amber-700 tabular-nums">
                         {b.pending_quantity ?? b.total_quantity}
                       </td>
-                      <td className="p-2 text-right font-mono font-bold">
+                      <td className="p-2 text-right font-mono font-bold tabular-nums">
                         {Number(b.total_amount || 0).toLocaleString()}
                       </td>
                       <td className="p-2 text-center">
@@ -2398,100 +2810,310 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
             <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
               <div>
                 <h3 className="font-bold text-sm text-slate-900">
-                  Town-Wise Supply Creation (Batch Multiple Parties & Pending Bookings)
+                  Town-Wise Supply Creation
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  Generates a common unique Supply Number for the Town and separate Party-Wise Supply Documents.
+                  Create a Town Supply directly from Sales Invoice Supply No references or from Salesman Pending Bookings.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleCreateTownSupply}
-                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow"
-              >
-                Generate Town-Wise Supply Sheet
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setSupCreationMode('invoice_ref')}
+                    className={`px-3 py-1.5 rounded-md cursor-pointer transition-colors ${
+                      supCreationMode === 'invoice_ref'
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    From Sales Invoice Supply No ({invoiceSupplyRefGroups.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSupCreationMode('bookings')}
+                    className={`px-3 py-1.5 rounded-md cursor-pointer transition-colors ${
+                      supCreationMode === 'bookings'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    From Pending Bookings
+                  </button>
+                </div>
+                {supCreationMode === 'bookings' ? (
+                  <button
+                    type="button"
+                    onClick={handleCreateTownSupply}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow cursor-pointer"
+                  >
+                    Generate Town-Wise Supply Sheet
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={supRefCreating || !activeInvoiceRefGroup || supRefSelectedInvoiceIds.length === 0}
+                    onClick={handleCreateTownSupplyFromInvoiceRef}
+                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs shadow cursor-pointer"
+                  >
+                    {supRefCreating
+                      ? 'Creating Town Supply...'
+                      : `Create Town Supply (${supRefSelectedInvoiceIds.length} Invoice${supRefSelectedInvoiceIds.length === 1 ? '' : 's'})`}
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 uppercase">
-                  Supply Date
-                </label>
-                <input
-                  type="date"
-                  value={supDate}
-                  onChange={(e) => setSupDate(e.target.value)}
-                  className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 uppercase">
-                  Select Town *
-                </label>
-                <select
-                  value={supTownId}
-                  onChange={(e) => setSupTownId(e.target.value)}
-                  className="w-full px-2 py-1.5 text-xs border-2 border-emerald-500 rounded-lg font-bold"
-                >
-                  <option value="">Choose Town to Load Bookings...</option>
-                  {towns.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.town_name} ({t.total_parties} Parties)
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 uppercase">
-                  Salesman
-                </label>
-                <select
-                  value={supSalesmanId}
-                  onChange={(e) => setSupSalesmanId(e.target.value)}
-                  className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
-                >
-                  <option value="">All Town Salesmen</option>
-                  {salesmen.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.full_name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 uppercase">Area</label>
-                <select
-                  value={supAreaId}
-                  onChange={(e) => setSupAreaId(e.target.value)}
-                  className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
-                >
-                  <option value="">All Areas in Town</option>
-                  {allAreas
-                    .filter((a) => !supTownId || Number(a.town_id) === Number(supTownId))
-                    .map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.area_name}
+            {supCreationMode === 'invoice_ref' ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] font-bold text-indigo-700 uppercase">
+                      Select Invoice Supply Ref *
+                    </label>
+                    <select
+                      value={activeInvoiceRefGroup?.supply_ref || ''}
+                      onChange={(e) => setSelectedInvoiceSupplyRef(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs font-mono font-bold border-2 border-indigo-500 rounded-lg bg-white"
+                    >
+                      {invoiceSupplyRefGroups.length === 0 ? (
+                        <option value="">No tagged invoices found</option>
+                      ) : (
+                        invoiceSupplyRefGroups.map((g) => (
+                          <option key={g.supply_ref} value={g.supply_ref}>
+                            {g.supply_ref} · {g.town_name || 'Unassigned'} ({g.total_invoices} inv)
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Town Supply No
+                    </label>
+                    <input
+                      type="text"
+                      value={supRefCustomNo}
+                      onChange={(e) => setSupRefCustomNo(e.target.value)}
+                      placeholder="Auto SUP-001"
+                      className="w-full px-2 py-1.5 text-xs font-mono font-bold border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Supply Date
+                    </label>
+                    <input
+                      type="date"
+                      value={supDate}
+                      onChange={(e) => setSupDate(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Town
+                    </label>
+                    <select
+                      value={supTownId}
+                      onChange={(e) => setSupTownId(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg font-semibold"
+                    >
+                      <option value="">
+                        {activeInvoiceRefGroup?.town_name
+                          ? `Auto (${activeInvoiceRefGroup.town_name})`
+                          : 'Select Town'}
                       </option>
-                    ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 uppercase">
-                  Supply Remarks
-                </label>
-                <input
-                  type="text"
-                  value={supRemarks}
-                  onChange={(e) => setSupRemarks(e.target.value)}
-                  placeholder="Route / Vehicle notes..."
-                  className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
-                />
-              </div>
-            </div>
+                      {towns.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.town_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Van / Vehicle
+                    </label>
+                    <input
+                      type="text"
+                      value={supRefVanNo}
+                      onChange={(e) => setSupRefVanNo(e.target.value)}
+                      placeholder="VAN-01"
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Delivery Person
+                    </label>
+                    <input
+                      type="text"
+                      value={supRefDeliveryPerson}
+                      onChange={(e) => setSupRefDeliveryPerson(e.target.value)}
+                      placeholder="Driver / Salesman..."
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
 
-            {/* Pending Bookings Grid for Selected Town */}
-            <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                  <table className="w-full text-xs border-collapse">
+                    <thead className="bg-slate-900 text-white uppercase text-[10px]">
+                      <tr>
+                        <th className="p-2 text-center w-10">Inc</th>
+                        <th className="p-2 text-left">Invoice No</th>
+                        <th className="p-2 text-left">Supply Ref</th>
+                        <th className="p-2 text-left">Date</th>
+                        <th className="p-2 text-left">Customer</th>
+                        <th className="p-2 text-left">Town</th>
+                        <th className="p-2 text-right">Net Amount</th>
+                        <th className="p-2 text-right">Paid</th>
+                        <th className="p-2 text-right">Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {!activeInvoiceRefGroup || activeInvoiceRefGroup.invoices.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="p-6 text-center text-slate-500">
+                            No unassigned Sales Invoices with a Supply No reference found. Enter a Supply No on Sales Invoices first, or switch to &quot;From Pending Bookings&quot;.
+                          </td>
+                        </tr>
+                      ) : (
+                        activeInvoiceRefGroup.invoices.map((inv: EligibleSupplyInvoice) => {
+                          const checked = supRefSelectedInvoiceIds.includes(Number(inv.invoice_id));
+                          return (
+                            <tr
+                              key={inv.invoice_id}
+                              onClick={() =>
+                                setSupRefSelectedInvoiceIds((prev) =>
+                                  prev.includes(Number(inv.invoice_id))
+                                    ? prev.filter((id) => id !== Number(inv.invoice_id))
+                                    : [...prev, Number(inv.invoice_id)]
+                                )
+                              }
+                              className={`cursor-pointer ${checked ? 'bg-indigo-50/40' : 'bg-white opacity-60'}`}
+                            >
+                              <td className="p-2 text-center" onClick={(e) => e.stopPropagation()}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setSupRefSelectedInvoiceIds((prev) =>
+                                      e.target.checked
+                                        ? [...prev, Number(inv.invoice_id)]
+                                        : prev.filter((id) => id !== Number(inv.invoice_id))
+                                    )
+                                  }
+                                />
+                              </td>
+                              <td className="p-2 font-mono font-bold text-slate-900">{inv.invoice_number}</td>
+                              <td className="p-2 font-mono">
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 font-bold text-[11px]">
+                                  {inv.invoice_supply_ref || activeInvoiceRefGroup.supply_ref}
+                                </span>
+                              </td>
+                              <td className="p-2 tabular-nums">{formatAppDate(inv.invoice_date)}</td>
+                              <td className="p-2 font-semibold">{inv.customer_name}</td>
+                              <td className="p-2">{inv.town_name || '—'}</td>
+                              <td className="p-2 text-right font-mono font-bold">
+                                Rs. {Number(inv.net_total || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                              </td>
+                              <td className="p-2 text-right font-mono text-emerald-700">
+                                Rs. {Number(inv.paid_amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                              </td>
+                              <td className="p-2 text-right font-mono text-amber-700">
+                                Rs. {Number(inv.balance_amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Supply Date
+                    </label>
+                    <input
+                      type="date"
+                      value={supDate}
+                      onChange={(e) => setSupDate(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Select Town *
+                    </label>
+                    <select
+                      value={supTownId}
+                      onChange={(e) => setSupTownId(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs border-2 border-emerald-500 rounded-lg font-bold"
+                    >
+                      <option value="">Choose Town to Load Bookings...</option>
+                      {towns.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.town_name} ({t.total_parties} Parties)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Salesman
+                    </label>
+                    <select
+                      value={supSalesmanId}
+                      onChange={(e) => setSupSalesmanId(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    >
+                      <option value="">All Town Salesmen</option>
+                      {salesmen.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.full_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">Area</label>
+                    <select
+                      value={supAreaId}
+                      onChange={(e) => setSupAreaId(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    >
+                      <option value="">All Areas in Town</option>
+                      {allAreas
+                        .filter((a) => !supTownId || Number(a.town_id) === Number(supTownId))
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.area_name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 uppercase">
+                      Supply Remarks
+                    </label>
+                    <input
+                      type="text"
+                      value={supRemarks}
+                      onChange={(e) => setSupRemarks(e.target.value)}
+                      placeholder="Route / Vehicle notes..."
+                      className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                {/* Pending Bookings Grid for Selected Town */}
+                <div className="border border-slate-200 rounded-lg overflow-x-auto">
               <table className="w-full text-xs border-collapse">
                 <thead className="bg-slate-900 text-white uppercase text-[10px]">
                   <tr>
@@ -2598,6 +3220,8 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
                 </tbody>
               </table>
             </div>
+              </>
+            )}
           </div>
 
           {/* Existing Town Supplies List */}
@@ -2854,9 +3478,49 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
       {activeTab === 'supply-dispatch' && (
         <div className="space-y-4">
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
-            <h3 className="font-bold text-sm text-slate-900 border-b pb-2">
-              Dispatch Packed Supply & Print Dispatch Challan (Single Stock Deduction)
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+              <h3 className="font-bold text-sm text-slate-900">
+                Dispatch Packed Supply & Print Dispatch Challan (Single Stock Deduction)
+              </h3>
+              {selectedSupplyObj && (
+                <span
+                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold inline-flex items-center gap-1 ${
+                    Number(selectedSupplyObj.super_admin_reviewed ?? 1) === 1
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                      : 'bg-amber-100 text-amber-900 border border-amber-300'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {Number(selectedSupplyObj.super_admin_reviewed ?? 1) === 1
+                    ? 'Super Admin Approved'
+                    : 'Pending Super Admin Review'}
+                </span>
+              )}
+            </div>
+
+            {selectedSupplyObj &&
+              selectedSupplyObj.stock_deducted === 0 &&
+              Number(selectedSupplyObj.super_admin_reviewed ?? 1) === 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2 text-amber-950 font-semibold">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      Supply <strong>{selectedSupplyObj.supply_number}</strong> was imported from mobile bookings and requires Super Admin review before stock deduction & dispatch.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={approvingSupplyReview}
+                    onClick={() =>
+                      handleApproveSupplyReview(selectedSupplyObj.id, selectedSupplyObj.supply_number)
+                    }
+                    className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {approvingSupplyReview ? 'Approving...' : 'Approve for Dispatch (Super Admin)'}
+                  </button>
+                </div>
+              )}
 
             <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 items-end">
               <div className="sm:col-span-2">
@@ -2871,6 +3535,7 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
                   {supplies.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.supply_number} — {s.town_name} ({s.supply_status})
+                      {Number(s.super_admin_reviewed ?? 1) === 0 ? ' [Review Pending]' : ''}
                     </option>
                   ))}
                 </select>
@@ -2903,10 +3568,13 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
                 {selectedSupplyObj && selectedSupplyObj.stock_deducted === 0 ? (
                   <button
                     type="button"
+                    disabled={Number(selectedSupplyObj.super_admin_reviewed ?? 1) === 0}
                     onClick={() => handleDispatchSupply(selectedSupplyObj.id)}
-                    className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow"
+                    className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed text-white font-bold text-xs shadow cursor-pointer"
                   >
-                    Dispatch Supply & Deduct Stock
+                    {Number(selectedSupplyObj.super_admin_reviewed ?? 1) === 0
+                      ? 'Approve Review to Dispatch'
+                      : 'Dispatch Supply & Deduct Stock'}
                   </button>
                 ) : (
                   <div className="py-1.5 px-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold text-center">
@@ -3009,17 +3677,93 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
          ==================================================================== */}
       {activeTab === 'supply-returns' && (
         <div className="space-y-4">
+          {/* Active Invoice Supplies Quick Return Section */}
+          {invoiceSupplies.filter((s) => s.status !== 'Cancelled').length > 0 && (
+            <div className="bg-white p-4 rounded-xl border border-indigo-200 shadow-sm space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                <div>
+                  <h3 className="font-bold text-sm text-indigo-950">
+                    Invoice Supplies (SUP / DPR) — Customer Return & Quarantine
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Select any grouped Invoice Supply below to record returns against its linked sales invoices and restore or quarantine stock.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => switchTab('supply-invoice-register')}
+                  className="px-3 py-1 rounded border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-bold cursor-pointer"
+                >
+                  Open Invoice Supply Register
+                </button>
+              </div>
+              <div className="overflow-x-auto max-h-64">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-100 text-[10px] uppercase text-slate-700">
+                    <tr>
+                      <th className="p-2 text-left">Supply No</th>
+                      <th className="p-2 text-left">Date</th>
+                      <th className="p-2 text-left">Town</th>
+                      <th className="p-2 text-right">Invoices</th>
+                      <th className="p-2 text-right">Gross Value</th>
+                      <th className="p-2 text-right">Returns</th>
+                      <th className="p-2 text-right">Net Delivered</th>
+                      <th className="p-2 text-center">Status</th>
+                      <th className="p-2 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {invoiceSupplies
+                      .filter((s) => s.status !== 'Cancelled')
+                      .map((sm) => (
+                        <tr key={sm.id} className="hover:bg-slate-50">
+                          <td className="p-2 font-mono font-bold text-slate-900">{sm.supply_no}</td>
+                          <td className="p-2 tabular-nums">{formatAppDate(sm.supply_date)}</td>
+                          <td className="p-2 font-semibold">{sm.town_name || '—'}</td>
+                          <td className="p-2 text-right font-mono">{sm.total_invoices}</td>
+                          <td className="p-2 text-right font-mono">{formatMoney(sm.total_amount)}</td>
+                          <td className="p-2 text-right font-mono text-rose-700 font-bold">
+                            {Number(sm.total_return_amount || 0) > 0
+                              ? `-${formatMoney(sm.total_return_amount)}`
+                              : '—'}
+                          </td>
+                          <td className="p-2 text-right font-mono font-bold text-indigo-900">
+                            {formatMoney(sm.net_final_amount ?? sm.total_amount)}
+                          </td>
+                          <td className="p-2 text-center">
+                            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 text-[10px] font-bold">
+                              {sm.status}
+                            </span>
+                          </td>
+                          <td className="p-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() => openInvoiceSupplyAction(sm.id, 'return')}
+                              className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Record Return
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
               <div>
                 <h3 className="font-bold text-sm text-slate-900">
-                  Salesman Return Entry (Against Original Supply Number)
+                  Town Supply Salesman Return Entry (Against Original Supply Number)
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   Restores Accepted (Saleable) returns back to Inventory and tracks Damaged stock separately.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={selectedSupplyObj?.id || ''}
                   onChange={(e) => {
@@ -3036,8 +3780,24 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
                 </select>
                 <button
                   type="button"
+                  onClick={handleFillAllUnsoldReturns}
+                  className="px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-xs font-bold cursor-pointer"
+                >
+                  Fill All Remaining
+                </button>
+                {Object.keys(returnInputs).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setReturnInputs({})}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+                <button
+                  type="button"
                   onClick={handleRecordSalesmanReturn}
-                  className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow"
+                  className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow cursor-pointer"
                 >
                   Save Salesman Return & Restore Stock
                 </button>
@@ -3275,11 +4035,129 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
          ==================================================================== */}
       {activeTab === 'supply-billing' && (
         <div className="space-y-4">
+          {/* Invoice Supplies Reconcile & Finalize Section */}
+          {invoiceSupplies.filter((s) => s.status !== 'Cancelled').length > 0 && (
+            <div className="bg-white p-4 rounded-xl border border-indigo-200 shadow-sm space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                <div>
+                  <h3 className="font-bold text-sm text-indigo-950">
+                    Invoice Supplies (SUP / DPR) — Reconciliation, Collections & Finalization
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Verify returns, collect cash/bank dues, and finalize Invoice Supplies directly from Final Billing.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => switchTab('supply-invoice-register')}
+                  className="px-3 py-1 rounded border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-bold cursor-pointer"
+                >
+                  Open Invoice Supply Register
+                </button>
+              </div>
+              <div className="overflow-x-auto max-h-72">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-100 text-[10px] uppercase text-slate-700">
+                    <tr>
+                      <th className="p-2 text-left">Supply No</th>
+                      <th className="p-2 text-left">Date</th>
+                      <th className="p-2 text-left">Town</th>
+                      <th className="p-2 text-right">Gross Supply</th>
+                      <th className="p-2 text-right">Returns</th>
+                      <th className="p-2 text-right">Net Deliverable</th>
+                      <th className="p-2 text-right">Paid & Rec.</th>
+                      <th className="p-2 text-right">Balance Due</th>
+                      <th className="p-2 text-center">Status</th>
+                      <th className="p-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {invoiceSupplies
+                      .filter((s) => s.status !== 'Cancelled')
+                      .map((sm) => {
+                        const netDel = Number(
+                          sm.net_final_amount ??
+                            Math.max(0, Number(sm.total_amount || 0) - Number(sm.total_return_amount || 0))
+                        );
+                        const collected = Number(
+                          sm.total_effective_collected ?? sm.total_recovered_amount ?? sm.total_paid ?? 0
+                        );
+                        const due = Number(sm.remaining_balance ?? Math.max(0, netDel - collected));
+                        return (
+                          <tr key={sm.id} className="hover:bg-slate-50">
+                            <td className="p-2 font-mono font-bold text-slate-900">{sm.supply_no}</td>
+                            <td className="p-2 tabular-nums">{formatAppDate(sm.supply_date)}</td>
+                            <td className="p-2 font-semibold">{sm.town_name || '—'}</td>
+                            <td className="p-2 text-right font-mono">{formatMoney(sm.total_amount)}</td>
+                            <td className="p-2 text-right font-mono text-rose-700">
+                              {Number(sm.total_return_amount || 0) > 0
+                                ? `-${formatMoney(sm.total_return_amount)}`
+                                : '—'}
+                            </td>
+                            <td className="p-2 text-right font-mono font-bold text-indigo-900">
+                              {formatMoney(netDel)}
+                            </td>
+                            <td className="p-2 text-right font-mono font-bold text-emerald-700">
+                              {formatMoney(collected)}
+                            </td>
+                            <td className="p-2 text-right font-mono font-bold text-rose-700">
+                              {formatMoney(due)}
+                            </td>
+                            <td className="p-2 text-center">
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                  sm.status === 'Finalized'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-slate-100 text-slate-800'
+                                }`}
+                              >
+                                {sm.status}
+                              </span>
+                            </td>
+                            <td className="p-2 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openInvoiceSupplyAction(sm.id, 'return')}
+                                  className="px-2 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  Return
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openInvoiceSupplyAction(sm.id, 'recovery')}
+                                  className="px-2 py-1 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <DollarSign className="w-3 h-3" />
+                                  Collect
+                                </button>
+                                {sm.status !== 'Finalized' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openInvoiceSupplyAction(sm.id, 'finalize')}
+                                    className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    Finalize
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
               <div>
                 <h3 className="font-bold text-sm text-slate-900">
-                  Final Billing / Invoice Completion (Original Supply Amount − Return Amount = Final Net Bill)
+                  Town Supply Final Billing / Invoice Completion (Original Supply − Return = Final Net Bill)
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   Generates official Party Sales Invoices and posts to Accounts Receivable & Sales Revenue without deducting stock a second time.
@@ -3454,7 +4332,10 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
       )}
 
       {activeTab === 'supply-import-bookings' && (
-        <ImportSalesmanBookingsPanel onImportCompleted={loadCoreData} />
+        <ImportSalesmanBookingsPanel
+          onImportCompleted={loadCoreData}
+          onOpenMobileApp={onOpenMobileApp}
+        />
       )}
 
       {/* ====================================================================
@@ -3468,6 +4349,7 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
           salesmen={salesmen}
           towns={towns}
           supplies={supplies}
+          invoiceSupplies={invoiceSupplies}
           onRefreshCore={loadCoreData}
           onOpenPrint={(cfg) =>
             setPrintConfig({
@@ -3475,6 +4357,52 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
               ...cfg,
             })
           }
+        />
+      )}
+
+      {/* Quick Invoice Supply Return / Recovery / Finalize Modals */}
+      {invReturnTarget && (
+        <InvoiceSupplyReturnModal
+          supply={invReturnTarget}
+          onClose={() => setInvReturnTarget(null)}
+          onSuccess={(upd) => {
+            setInvReturnTarget(null);
+            loadCoreData();
+            setBanner({
+              type: 'success',
+              msg: `Customer return recorded against Supply ${upd.supply_no}.`,
+            });
+          }}
+        />
+      )}
+
+      {invRecoveryTarget && (
+        <InvoiceSupplyRecoveryModal
+          supply={invRecoveryTarget}
+          onClose={() => setInvRecoveryTarget(null)}
+          onSuccess={(upd) => {
+            setInvRecoveryTarget(null);
+            loadCoreData();
+            setBanner({
+              type: 'success',
+              msg: `Payment collection saved for Supply ${upd.supply_no}.`,
+            });
+          }}
+        />
+      )}
+
+      {invFinalizeTarget && (
+        <InvoiceSupplyFinalizeModal
+          supply={invFinalizeTarget}
+          onClose={() => setInvFinalizeTarget(null)}
+          onSuccess={(upd) => {
+            setInvFinalizeTarget(null);
+            loadCoreData();
+            setBanner({
+              type: 'success',
+              msg: `Supply ${upd.supply_no} finalized successfully.`,
+            });
+          }}
         />
       )}
 
@@ -3492,6 +4420,13 @@ export const SupplyDistributionWorkspace: React.FC<SupplyDistributionWorkspacePr
         rows={printConfig.rows}
         totals={printConfig.totals}
         footerNotes={printConfig.footerNotes}
+      />
+
+      {/* Share Standalone Salesman PWA Link, QR & Offline Catalog Modal */}
+      <ShareSalesmanAppModal
+        isOpen={shareModalOpen}
+        onClose={() => setShareModalOpen(false)}
+        salesman={shareSalesmanTarget}
       />
     </div>
   );

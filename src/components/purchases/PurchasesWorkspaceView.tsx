@@ -39,6 +39,8 @@ import {
   Pencil,
   Sparkles,
   Upload,
+  ShoppingCart,
+  FileClock,
 } from 'lucide-react';
 import { Item, ItemVariant } from '../../types/item';
 import { Account, FilerStatus } from '../../types/account';
@@ -121,15 +123,42 @@ interface PurchasesWorkspaceViewProps {
   initialSubTab?: PurchaseSubTab;
   resumePurchaseId?: number | null;
   onClearResume?: () => void;
+  onOpenSales?: () => void;
   onBackToDashboard?: () => void;
 }
 
 export const INITIAL_PURCHASE_ROWS = 15;
 const ACTIVE_PURCHASE_DRAFT_KEY = 'ams_active_purchase_draft_v2';
+const PURCHASE_LOCAL_DRAFTS_KEY = 'ams_purchase_multi_drafts_v1';
+
+interface LocalPurchaseDraftSnapshot {
+  localId: string;
+  savedAt: string;
+  billNumber: string;
+  billDate: string;
+  supplierId: string;
+  supplierName: string;
+  supplierInvoiceNumber: string;
+  supplierFilerStatus: FilerStatus;
+  paymentMode: PurchasePaymentMode;
+  paymentAccountId: string;
+  paidAmount: number;
+  paidAmountManuallyEdited: boolean;
+  notes: string;
+  invoiceDiscountPercent: number;
+  lines: PurchaseLineItem[];
+  netTotal: number;
+  itemCount: number;
+}
 
 const isHeldPurchaseStatus = (status: unknown): boolean => {
   const s = String(status || '').trim().toLowerCase();
   return s === 'held' || s === 'draft' || s === 'on_hold' || s === 'on hold' || s === 'hold';
+};
+
+const isOnlyDraftPurchaseStatus = (status: unknown): boolean => {
+  const s = String(status || '').trim().toLowerCase();
+  return s === 'draft' || s === 'pending';
 };
 
 function parseSignedNumeric(val: unknown): number {
@@ -241,14 +270,24 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   initialSubTab = 'new-invoice',
   resumePurchaseId,
   onClearResume,
+  onOpenSales,
   onBackToDashboard,
 }) => {
   const { user } = useAuth();
   const [subTab, setSubTab] = useState<PurchaseSubTab>(initialSubTab);
+  const [hasVisitedPurchaseReturn, setHasVisitedPurchaseReturn] = useState<boolean>(
+    initialSubTab === 'purchase-return'
+  );
 
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
+
+  useEffect(() => {
+    if (subTab === 'purchase-return') {
+      setHasVisitedPurchaseReturn(true);
+    }
+  }, [subTab]);
 
   // Master Data & Tax Settings
   const [items, setItems] = useState<Item[]>([]);
@@ -264,6 +303,24 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const registerPageSize = 50;
   const [loadingRegister, setLoadingRegister] = useState<boolean>(false);
   const [heldPurchases, setHeldPurchases] = useState<PurchaseInvoice[]>([]);
+  const [localPurchaseDrafts, setLocalPurchaseDrafts] = useState<LocalPurchaseDraftSnapshot[]>(() => {
+    try {
+      const raw = localStorage.getItem(PURCHASE_LOCAL_DRAFTS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const persistLocalPurchaseDrafts = useCallback((next: LocalPurchaseDraftSnapshot[]) => {
+    setLocalPurchaseDrafts(next);
+    try {
+      localStorage.setItem(PURCHASE_LOCAL_DRAFTS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
   const [showHeldModal, setShowHeldModal] = useState<boolean>(false);
   const [loadingHeld, setLoadingHeld] = useState<boolean>(false);
   const [returns, setReturns] = useState<PurchaseReturn[]>([]);
@@ -284,6 +341,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const isResumingPurchaseRef = useRef<boolean>(false);
   const purchaseLoadReqSeqRef = useRef<number>(0);
   const activeLoadingPurchaseIdRef = useRef<number | null>(null);
+  const archiveCurrentPurchaseToDraftRef = useRef<
+    () => Promise<{ archived: boolean; billNo?: string; localFallback?: boolean }>
+  >(async () => ({ archived: false }));
   useEffect(() => {
     editingPurchaseIdRef.current = editingPurchaseId;
   }, [editingPurchaseId]);
@@ -359,6 +419,16 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const itemDropdownContainerRef = useRef<HTMLDivElement | null>(null);
   const supplierListRef = useRef<HTMLDivElement | null>(null);
   const itemListRef = useRef<HTMLDivElement | null>(null);
+  const rowItemListRef = useRef<HTMLDivElement | null>(null);
+  const isInteractingWithPurchaseDropdownRef = useRef<boolean>(false);
+  const purchaseSearchNavOriginRef = useRef<'keyboard' | 'mouse'>('keyboard');
+  const purchaseSearchPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const [rowDropdownPos, setRowDropdownPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
   const priceDialogRef = useRef<HTMLDivElement | null>(null);
   const priceDialogPurchaseInputRef = useRef<HTMLInputElement | null>(null);
   const priceDialogRetailInputRef = useRef<HTMLInputElement | null>(null);
@@ -669,19 +739,14 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     };
   }, [subTab, purchaseViewMode, recalculateDatasheetRowCapacity, formError, formSuccess, isTaxOverridden]);
 
-  // Restore unsaved same-day Active Draft from localStorage on initial mount (just like SalesInvoiceDatasheet)
+  // Restore unsaved Active Draft from localStorage even across reloads or date changes
   useEffect(() => {
     try {
       const todayIso = getPakistanDateISO();
       const savedDraft = localStorage.getItem(ACTIVE_PURCHASE_DRAFT_KEY);
       if (savedDraft) {
         const parsed = JSON.parse(savedDraft);
-        const draftDate = String(parsed?.savedDate || parsed?.billDate || '').trim();
-        const isStaleOrDbBacked =
-          !parsed ||
-          Boolean(parsed.editingPurchaseId) ||
-          draftDate !== todayIso ||
-          String(parsed.billDate || '').trim() !== todayIso;
+        const isStaleOrDbBacked = !parsed || Boolean(parsed.editingPurchaseId);
         if (isStaleOrDbBacked) {
           localStorage.removeItem(ACTIVE_PURCHASE_DRAFT_KEY);
         } else if (Array.isArray(parsed.lines) && parsed.lines.some((l: any) => l.item_id > 0)) {
@@ -695,7 +760,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
           if (parsed.supplierId) setSupplierId(String(parsed.supplierId));
           if (parsed.supplierInvoiceNumber) setSupplierInvoiceNumber(String(parsed.supplierInvoiceNumber));
           if (parsed.supplierFilerStatus) setSupplierFilerStatus(parsed.supplierFilerStatus);
-          setBillDate(todayIso);
+          setBillDate(String(parsed.billDate || todayIso));
           if (parsed.paymentMode) setPaymentMode(parsed.paymentMode);
           if (parsed.notes) setNotes(String(parsed.notes));
           if (parsed.invoiceDiscountPercent) setInvoiceDiscountPercent(Number(parsed.invoiceDiscountPercent));
@@ -1412,6 +1477,189 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     [computeFilteredItems, rowItemSearchQuery]
   );
 
+  const scrollPurchaseDatasheetRowIntoView = useCallback(
+    (rowIdx: number, behavior: ScrollBehavior = 'auto') => {
+      window.requestAnimationFrame(() => {
+        const container =
+          purchaseViewMode === 'pos' ? posGridViewportRef.current : accessGridViewportRef.current;
+        const rowEl =
+          (container?.querySelector(
+            `[data-purchase-row-idx="${rowIdx}"]`
+          ) as HTMLElement | null) ||
+          (document.querySelector(
+            `[data-purchase-row-idx="${rowIdx}"]`
+          ) as HTMLElement | null);
+        if (!rowEl) return;
+        if (!container) {
+          rowEl.scrollIntoView({ block: 'nearest', behavior });
+          return;
+        }
+        const containerRect = container.getBoundingClientRect();
+        const rowRect = rowEl.getBoundingClientRect();
+        const theadEl = container.querySelector('thead') as HTMLElement | null;
+        const stickyHeaderHeight = theadEl ? theadEl.getBoundingClientRect().height : 0;
+        const visibleTop = containerRect.top + stickyHeaderHeight;
+        const visibleBottom = containerRect.bottom;
+
+        if (rowRect.top < visibleTop) {
+          const targetTop = Math.max(0, container.scrollTop + (rowRect.top - visibleTop));
+          if (typeof container.scrollTo === 'function') {
+            container.scrollTo({ top: targetTop, behavior });
+          } else {
+            container.scrollTop = targetTop;
+          }
+        } else if (rowRect.bottom > visibleBottom) {
+          const targetTop = container.scrollTop + (rowRect.bottom - visibleBottom);
+          if (typeof container.scrollTo === 'function') {
+            container.scrollTo({ top: targetTop, behavior });
+          } else {
+            container.scrollTop = targetTop;
+          }
+        }
+      });
+    },
+    [purchaseViewMode]
+  );
+
+  const scrollPurchaseDropdownRowIntoView = useCallback(
+    (mode: 'top' | 'row', rowIdx: number | null, nextIdx: number) => {
+      window.requestAnimationFrame(() => {
+        const container = mode === 'top' ? itemListRef.current : rowItemListRef.current;
+        if (!container) return;
+        const selector =
+          mode === 'top'
+            ? `[data-item-idx="${nextIdx}"]`
+            : `[data-row-item-idx="${rowIdx}-${nextIdx}"]`;
+        const rowEl = container.querySelector(selector) as HTMLElement | null;
+        if (!rowEl) return;
+
+        const containerRect = container.getBoundingClientRect();
+        const rowRect = rowEl.getBoundingClientRect();
+        const theadEl = container.querySelector('thead') as HTMLElement | null;
+        const stickyHeaderHeight = theadEl ? theadEl.getBoundingClientRect().height : 0;
+        const visibleTop = containerRect.top + stickyHeaderHeight;
+        const visibleBottom = containerRect.bottom;
+
+        if (rowRect.top < visibleTop) {
+          container.scrollTop += rowRect.top - visibleTop;
+        } else if (rowRect.bottom > visibleBottom) {
+          container.scrollTop += rowRect.bottom - visibleBottom;
+        }
+      });
+    },
+    []
+  );
+
+  // Auto-scroll top search dropdown when highlight moves via keyboard/search
+  useEffect(() => {
+    if (!showPurchaseSearchDropdown || purchaseSearchResults.length === 0) return;
+    if (purchaseSearchNavOriginRef.current !== 'keyboard') return;
+    scrollPurchaseDropdownRowIntoView('top', null, itemHighlightIndex);
+  }, [
+    showPurchaseSearchDropdown,
+    itemHighlightIndex,
+    purchaseSearchResults.length,
+    scrollPurchaseDropdownRowIntoView,
+  ]);
+
+  // Auto-scroll inline row search dropdown when highlight moves via keyboard/search
+  useEffect(() => {
+    if (activeRowItemSearchIdx === null || rowItemSearchResults.length === 0) return;
+    if (purchaseSearchNavOriginRef.current !== 'keyboard') return;
+    scrollPurchaseDropdownRowIntoView('row', activeRowItemSearchIdx, rowItemHighlightIndex);
+  }, [
+    activeRowItemSearchIdx,
+    rowItemHighlightIndex,
+    rowItemSearchResults.length,
+    scrollPurchaseDropdownRowIntoView,
+  ]);
+
+  // Compute viewport-safe fixed coordinates for inline row Item Name / Item Code dropdowns
+  const updatePurchaseRowDropdownPosition = useCallback(() => {
+    if (activeRowItemSearchIdx === null) {
+      setRowDropdownPos(null);
+      return;
+    }
+    const prefix = purchaseViewMode === 'pos' ? 'pos_row' : 'pur_cell';
+    const preferredField = activeRowItemSearchField === 'item_code' ? 'item_code' : 'item_name';
+    const anchorEl =
+      document.getElementById(`${prefix}_${activeRowItemSearchIdx}_${preferredField}`) ||
+      document.getElementById(`${prefix}_${activeRowItemSearchIdx}_item_name`) ||
+      document.getElementById(`${prefix}_${activeRowItemSearchIdx}_item_code`);
+    if (!anchorEl) return;
+
+    const rect = anchorEl.getBoundingClientRect();
+    const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const dropdownWidth = Math.min(960, Math.floor(viewportW * 0.94));
+    const headerChrome = 28;
+    const spaceBelow = viewportH - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow;
+    const availableHeight = Math.max(150, (openAbove ? spaceAbove : spaceBelow) - headerChrome);
+    const maxHeight = Math.min(340, availableHeight);
+
+    let left = rect.left;
+    if (left + dropdownWidth > viewportW - 10) {
+      left = Math.max(10, viewportW - dropdownWidth - 10);
+    }
+
+    setRowDropdownPos({
+      top: openAbove ? undefined : rect.bottom + 2,
+      bottom: openAbove ? Math.max(10, viewportH - rect.top + 2) : undefined,
+      left: Math.max(10, left),
+      maxHeight,
+    });
+  }, [activeRowItemSearchIdx, activeRowItemSearchField, purchaseViewMode]);
+
+  useEffect(() => {
+    if (activeRowItemSearchIdx === null) {
+      setRowDropdownPos(null);
+      return;
+    }
+    updatePurchaseRowDropdownPosition();
+    const scrollContainer =
+      purchaseViewMode === 'pos' ? posGridViewportRef.current : accessGridViewportRef.current;
+    const onScrollOrResize = () => updatePurchaseRowDropdownPosition();
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    scrollContainer?.addEventListener('scroll', onScrollOrResize);
+    return () => {
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      scrollContainer?.removeEventListener('scroll', onScrollOrResize);
+    };
+  }, [
+    activeRowItemSearchIdx,
+    rowItemSearchResults.length,
+    purchaseViewMode,
+    updatePurchaseRowDropdownPosition,
+  ]);
+
+  // Keep dropdown open and re-focus input when user drags dropdown scrollbar
+  useEffect(() => {
+    const handleGlobalDropdownMouseUp = () => {
+      if (!isInteractingWithPurchaseDropdownRef.current) return;
+      isInteractingWithPurchaseDropdownRef.current = false;
+      if (activeRowItemSearchIdx !== null) {
+        const prefix = purchaseViewMode === 'pos' ? 'pos_row' : 'pur_cell';
+        const field = activeRowItemSearchField === 'item_code' ? 'item_code' : 'item_name';
+        const inputEl = document.getElementById(
+          `${prefix}_${activeRowItemSearchIdx}_${field}`
+        ) as HTMLInputElement | null;
+        inputEl?.focus({ preventScroll: true });
+      } else if (showPurchaseSearchDropdown) {
+        itemSearchInputRef.current?.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener('mouseup', handleGlobalDropdownMouseUp);
+    window.addEventListener('blur', handleGlobalDropdownMouseUp);
+    return () => {
+      window.removeEventListener('mouseup', handleGlobalDropdownMouseUp);
+      window.removeEventListener('blur', handleGlobalDropdownMouseUp);
+    };
+  }, [activeRowItemSearchIdx, activeRowItemSearchField, showPurchaseSearchDropdown, purchaseViewMode]);
+
   // Live Supplier Ledger Balance Summary & Last Payment + Supplier Ledger Modal
   const [supplierBalanceSummary, setSupplierBalanceSummary] = useState<{
     previousBalance: number;
@@ -1875,9 +2123,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         ? round2(existingRow.loose_rate)
         : defaultLooseRate;
     const resolvedTax = resolveItemTaxConfig(chosenVariant || found);
+    const taxMode = resolvedTax.tax_mode;
     const taxType = resolvedTax.tax_type;
     const taxValue = resolvedTax.tax_value;
     const taxPct = resolvedTax.tax_percent;
+    const furtherTaxPct = resolvedTax.further_tax_percent;
     const gross = round2(qty * rate + looseQty * looseRate);
     const seq = calculateSequentialLineDiscount({
       originalRate: rate,
@@ -1889,11 +2139,18 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     const taxAmt = calculateLineTax({
       grossAmount: gross,
       quantity: qty,
+      bonusQuantity: bonusQty,
       looseQuantity: looseQty,
       unitsPerPack,
+      discountAmount: seq.discount_amount,
+      retailPrice,
+      tradePrice: Number((chosenVariant as any)?.effective_trade_price ?? (found as any)?.trade_price ?? rate),
+      purchasePrice: rate,
+      taxMode,
       taxType,
       taxValue,
       taxPercent: taxPct,
+      furtherTaxPercent: furtherTaxPct,
     });
     const net = round2(gross + taxAmt - seq.discount_amount);
     const thumb = chosenVariant
@@ -1946,9 +2203,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       discount_percent: seq.effective_discount_percent,
       discount_amount: seq.discount_amount,
       taxable_amount: seq.taxable_amount,
+      tax_mode: taxMode,
       tax_type: taxType,
       tax_value: taxValue,
       tax_percent: taxPct,
+      further_tax_percent: furtherTaxPct,
       tax_amount: taxAmt,
       line_total: net,
       remarks: !preserveQtyAndDiscountOnly ? String(existingRow?.remarks || '') : String(existingRow?.remarks || ''),
@@ -2426,8 +2685,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       // In Purchase POS mode, keep cursor on the Barcode / Search input after adding an item for rapid scanning
       requestAnimationFrame(() => {
         setTimeout(() => {
-          const rowEl = document.querySelector(`[data-purchase-row-idx="${idx}"]`) as HTMLElement | null;
-          rowEl?.scrollIntoView({ block: 'nearest' });
+          scrollPurchaseDatasheetRowIntoView(idx, 'auto');
           const barcodeEl =
             itemSearchInputRef.current ||
             (document.getElementById('pos_purchase_item_search_input') as HTMLInputElement | null);
@@ -2439,6 +2697,12 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       requestAnimationFrame(() => {
         setTimeout(() => {
           focusPurchaseCell(idx, 'quantity', 'pur_cell');
+        }, 30);
+      });
+    } else {
+      requestAnimationFrame(() => {
+        setTimeout(() => {
+          scrollPurchaseDatasheetRowIntoView(idx, 'auto');
         }, 30);
       });
     }
@@ -2538,8 +2802,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     requestAnimationFrame(() => {
       setTimeout(() => {
         if (purchaseViewMode === 'pos') {
-          const rowEl = document.querySelector(`[data-purchase-row-idx="${targetIdx}"]`) as HTMLElement | null;
-          rowEl?.scrollIntoView({ block: 'nearest' });
+          scrollPurchaseDatasheetRowIntoView(targetIdx, 'auto');
           const barcodeEl =
             itemSearchInputRef.current ||
             (document.getElementById('pos_purchase_item_search_input') as HTMLInputElement | null);
@@ -2737,11 +3000,17 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     const taxAmt = calculateLineTax({
       grossAmount: gross,
       quantity: qty,
+      bonusQuantity: bonusQty,
       looseQuantity: looseQty,
       unitsPerPack: upp,
+      discountAmount: seq.discount_amount,
+      retailPrice: Number(row.mrp_rate || 0),
+      purchasePrice: Number(row.purchase_rate || 0),
+      taxMode: resolvedTax.tax_mode,
       taxType,
       taxValue,
       taxPercent: taxPct,
+      furtherTaxPercent: resolvedTax.further_tax_percent,
     });
     const net = round2(gross + taxAmt - seq.discount_amount);
 
@@ -2760,9 +3029,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       discount_percent: seq.effective_discount_percent,
       discount_amount: seq.discount_amount,
       taxable_amount: seq.taxable_amount,
+      tax_mode: resolvedTax.tax_mode,
       tax_type: taxType,
       tax_value: taxValue,
       tax_percent: taxPct,
+      further_tax_percent: resolvedTax.further_tax_percent,
       tax_amount: taxAmt,
       line_total: net,
     };
@@ -3352,16 +3623,15 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     setShowPurchaseSearchDropdown(false);
     fetchPurchaseItemHistoryByCode(it.item_code, it.id, preMatchedVariant?.id || null);
 
-    // After selecting/scanning an item, keep cursor focused on the Barcode / Search field for continuous scanning
+    // After selecting/scanning an item, scroll the target row cleanly into the datasheet viewport and keep cursor ready for continuous scanning
     requestAnimationFrame(() => {
       setTimeout(() => {
-        const rowEl = document.querySelector(`[data-purchase-row-idx="${targetRowIdx}"]`) as HTMLElement | null;
-        rowEl?.scrollIntoView({ block: 'nearest' });
+        scrollPurchaseDatasheetRowIntoView(targetRowIdx, 'smooth');
         const barcodeEl =
           itemSearchInputRef.current ||
           (purchaseViewMode === 'pos'
             ? (document.getElementById('pos_purchase_item_search_input') as HTMLInputElement | null)
-            : null);
+            : (document.getElementById('access_purchase_item_search_input') as HTMLInputElement | null));
         barcodeEl?.focus();
         barcodeEl?.select?.();
       }, 35);
@@ -3372,16 +3642,15 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (!showPurchaseSearchDropdown) {
+        purchaseSearchNavOriginRef.current = 'keyboard';
         setShowPurchaseSearchDropdown(true);
         setItemHighlightIndex(0);
         return;
       }
+      purchaseSearchNavOriginRef.current = 'keyboard';
       setItemHighlightIndex((prev) => {
         const next = Math.min(prev + 1, Math.max(0, purchaseSearchResults.length - 1));
-        setTimeout(() => {
-          const el = itemListRef.current?.querySelector(`[data-item-idx="${next}"]`);
-          el?.scrollIntoView({ block: 'nearest' });
-        }, 0);
+        scrollPurchaseDropdownRowIntoView('top', null, next);
         return next;
       });
       return;
@@ -3390,15 +3659,36 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (!showPurchaseSearchDropdown) {
+        purchaseSearchNavOriginRef.current = 'keyboard';
         setShowPurchaseSearchDropdown(true);
         return;
       }
+      purchaseSearchNavOriginRef.current = 'keyboard';
       setItemHighlightIndex((prev) => {
         const next = Math.max(0, prev - 1);
-        setTimeout(() => {
-          const el = itemListRef.current?.querySelector(`[data-item-idx="${next}"]`);
-          el?.scrollIntoView({ block: 'nearest' });
-        }, 0);
+        scrollPurchaseDropdownRowIntoView('top', null, next);
+        return next;
+      });
+      return;
+    }
+
+    if (e.key === 'PageDown' && showPurchaseSearchDropdown && purchaseSearchResults.length > 0) {
+      e.preventDefault();
+      purchaseSearchNavOriginRef.current = 'keyboard';
+      setItemHighlightIndex((prev) => {
+        const next = Math.min(prev + 8, Math.max(0, purchaseSearchResults.length - 1));
+        scrollPurchaseDropdownRowIntoView('top', null, next);
+        return next;
+      });
+      return;
+    }
+
+    if (e.key === 'PageUp' && showPurchaseSearchDropdown && purchaseSearchResults.length > 0) {
+      e.preventDefault();
+      purchaseSearchNavOriginRef.current = 'keyboard';
+      setItemHighlightIndex((prev) => {
+        const next = Math.max(0, prev - 8);
+        scrollPurchaseDropdownRowIntoView('top', null, next);
         return next;
       });
       return;
@@ -3544,8 +3834,8 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       | HTMLSelectElement
       | null;
     if (el) {
-      el.focus();
-      el.closest('tr')?.scrollIntoView({ block: 'nearest' });
+      el.focus({ preventScroll: true });
+      scrollPurchaseDatasheetRowIntoView(rIdx, 'auto');
       if ('select' in el && typeof el.select === 'function') {
         el.select();
       }
@@ -3589,20 +3879,20 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     return lines.map((line, idx) => ({
       rowIndex: idx,
       itemId: line.item_id > 0 ? line.item_id : null,
-      itemCode: line.item_code || '',
-      itemName: line.item_name || '',
-      barcode: line.item_id > 0 ? barcodeByItemId.get(Number(line.item_id)) || '' : '',
+      itemCode: line.variant_code || line.item_code || '',
+      itemName: line.variant_name ? `${line.item_name} — ${line.variant_name}` : line.item_name || '',
+      barcode: line.barcode || (line.item_id > 0 ? barcodeByItemId.get(Number(line.item_id)) || '' : ''),
     }));
   }, [lines, items]);
 
-  const handlePreviewSearchedPurchaseRow = useCallback((rowIdx: number | null) => {
-    if (rowIdx === null || rowIdx < 0) return;
-    setSelectedPurchaseLineIndex(rowIdx);
-    const rowEl = document.querySelector(`[data-purchase-row-idx="${rowIdx}"]`) as HTMLElement | null;
-    if (rowEl) {
-      rowEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    }
-  }, []);
+  const handlePreviewSearchedPurchaseRow = useCallback(
+    (rowIdx: number | null) => {
+      if (rowIdx === null || rowIdx < 0) return;
+      setSelectedPurchaseLineIndex(rowIdx);
+      scrollPurchaseDatasheetRowIntoView(rowIdx, 'smooth');
+    },
+    [scrollPurchaseDatasheetRowIntoView]
+  );
 
   const handleNavigateToSearchedPurchaseRow = useCallback(
     (rowIdx: number) => {
@@ -3616,12 +3906,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       const prefix: 'pur_cell' | 'pos_row' =
         purchaseViewMode === 'pos' ? 'pos_row' : 'pur_cell';
       setTimeout(() => {
-        const rowEl = document.querySelector(`[data-purchase-row-idx="${rowIdx}"]`) as HTMLElement | null;
-        rowEl?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        scrollPurchaseDatasheetRowIntoView(rowIdx, 'smooth');
         focusPurchaseCell(rowIdx, 'quantity', prefix);
       }, 15);
     },
-    [lines.length, purchaseViewMode]
+    [lines.length, purchaseViewMode, scrollPurchaseDatasheetRowIntoView]
   );
 
   const handlePurchaseRecordJumpKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -4005,6 +4294,10 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     activeLoadingPurchaseIdRef.current = purId;
     try {
       setFormError(null);
+      // Auto-save currently active unposted purchase bill to Draft before switching
+      if (editingPurchaseIdRef.current !== purId) {
+        await archiveCurrentPurchaseToDraftRef.current().catch(() => ({ archived: false }));
+      }
 
       // Clear the current invoice's temporary item grid and active local draft BEFORE loading saved detail records
       try {
@@ -4216,11 +4509,186 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     return problems;
   };
 
-  // Submit Purchase Invoice (Save / Confirm or Hold)
+  const buildPurchaseDraftSnapshot = (): LocalPurchaseDraftSnapshot => {
+    const supName = selectedSupplier?.account_name || 'Unspecified Supplier (Local Draft)';
+    return {
+      localId: `pld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      savedAt: new Date().toISOString(),
+      billNumber,
+      billDate,
+      supplierId,
+      supplierName: supName,
+      supplierInvoiceNumber,
+      supplierFilerStatus,
+      paymentMode,
+      paymentAccountId,
+      paidAmount: round2(paidAmount),
+      paidAmountManuallyEdited,
+      notes,
+      invoiceDiscountPercent,
+      lines: validLines,
+      netTotal: netInvoiceAmount,
+      itemCount: validLines.length,
+    };
+  };
+
+  // Auto-save currently active unposted purchase bill to Draft (DB when supplier chosen, local fallback otherwise)
+  const archiveCurrentPurchaseToDraft = async (): Promise<{
+    archived: boolean;
+    billNo?: string;
+    localFallback?: boolean;
+  }> => {
+    if (validLines.length === 0) return { archived: false };
+    const activeEditingId = editingPurchaseId || editingPurchaseIdRef.current;
+    if (
+      activeEditingId &&
+      String(editingPurchaseStatus || '').trim().toLowerCase() === 'completed'
+    ) {
+      return { archived: false };
+    }
+    if (!supplierId) {
+      const snap = buildPurchaseDraftSnapshot();
+      persistLocalPurchaseDrafts([snap, ...localPurchaseDrafts]);
+      return { archived: true, billNo: billNumber, localFallback: true };
+    }
+    try {
+      const deduped = deduplicatePurchaseDetailRows(validLines, activeEditingId || undefined);
+      const sanitizedDraftItems = deduped.map((l) => ({
+        ...l,
+        id: l.id,
+        purchase_id: l.purchase_id || activeEditingId || undefined,
+        variant_id: l.variant_id || null,
+        variant_code: l.variant_id ? l.variant_code || null : null,
+        variant_name: l.variant_id ? l.variant_name || null : null,
+        batch_number:
+          l.batch_number?.trim() || `B-${l.variant_code || l.item_code || l.item_id}-01`,
+        expiry_date: l.expiry_date || '2028-12-31',
+        quantity: Number(l.quantity) || 0,
+        loose_quantity: Number(l.loose_quantity) || 0,
+        bonus_quantity: Number(l.bonus_quantity) || 0,
+        loose_rate: Number(l.loose_rate) || 0,
+        discount_1_percent: clampDiscountPercent(l.discount_1_percent ?? 0),
+        discount_2_percent: clampDiscountPercent(l.discount_2_percent ?? 0),
+        net_rate: Number(l.net_rate || 0),
+        discount_percent: Number(l.discount_percent || 0),
+        discount_amount: Number(l.discount_amount || 0),
+        tax_mode: resolveItemTaxConfig(l).tax_mode,
+        tax_type: resolveItemTaxConfig(l).tax_type,
+        tax_value: resolveItemTaxConfig(l).tax_value,
+        tax_percent: resolveItemTaxConfig(l).tax_percent,
+        further_tax_percent: resolveItemTaxConfig(l).further_tax_percent,
+        remarks: String(l.remarks || '').trim(),
+        update_master_purchase_price: false,
+        update_master_retail_price: false,
+      }));
+      const draftPayload = {
+        ...(activeEditingId ? { id: activeEditingId } : {}),
+        bill_number: billNumber,
+        supplier_invoice_number: supplierInvoiceNumber.trim() || billNumber,
+        bill_date: billDate,
+        supplier_account_id: parseInt(supplierId, 10),
+        supplier_filer_status: supplierFilerStatus,
+        invoice_discount_percent: invoiceDiscountPercent,
+        invoice_discount_amount: computedInvoiceDiscAmt,
+        is_tax_overridden: isTaxOverridden,
+        advance_tax_rate: appliedAdvanceTaxRate,
+        tax_override_reason: taxOverrideReason,
+        tax_override_authorized_by: taxOverrideAuthorizedBy,
+        payment_mode: paymentMode,
+        payment_account_id: paymentAccountId ? parseInt(paymentAccountId, 10) : null,
+        paid_amount: round2(paidAmount),
+        remarks: notes,
+        status: 'draft' as const,
+        client_request_id: `pur-drf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        items: sanitizedDraftItems,
+      };
+      const res: any = activeEditingId
+        ? await api.updatePurchase(activeEditingId, draftPayload)
+        : await api.createPurchase(draftPayload);
+      const savedNo = res?.purchase?.bill_number || billNumber;
+      void fetchHeldPurchases();
+      return { archived: true, billNo: savedNo, localFallback: false };
+    } catch {
+      const snap = buildPurchaseDraftSnapshot();
+      persistLocalPurchaseDrafts([snap, ...localPurchaseDrafts]);
+      return { archived: true, billNo: billNumber, localFallback: true };
+    }
+  };
+  archiveCurrentPurchaseToDraftRef.current = archiveCurrentPurchaseToDraft;
+
+  // Non-destructive "New Purchase Invoice": auto-saves current bill into Draft before opening blank bill
+  const handleStartNewPurchase = async () => {
+    if (savingInvoice || savingInvoiceRef.current) return;
+    savingInvoiceRef.current = true;
+    try {
+      setFormError(null);
+      let archiveResult: { archived: boolean; billNo?: string; localFallback?: boolean } = {
+        archived: false,
+      };
+      const isEditingCompleted =
+        Boolean(editingPurchaseId) &&
+        String(editingPurchaseStatus || '').trim().toLowerCase() === 'completed';
+      if (validLines.length > 0 && !isEditingCompleted) {
+        setSavingInvoice(true);
+        archiveResult = await archiveCurrentPurchaseToDraft();
+      }
+      await resetInvoiceForm();
+      if (archiveResult.archived) {
+        setFormSuccess(
+          archiveResult.localFallback
+            ? `Purchase ${archiveResult.billNo || ''} auto-saved to Local Drafts (select supplier before posting) — started new bill.`
+            : `Purchase ${archiveResult.billNo || ''} auto-saved to Drafts — started new bill.`
+        );
+      }
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      savingInvoiceRef.current = false;
+      setSavingInvoice(false);
+    }
+  };
+
+  const handleResumeLocalPurchaseDraft = async (draft: LocalPurchaseDraftSnapshot) => {
+    try {
+      await archiveCurrentPurchaseToDraftRef.current().catch(() => ({ archived: false }));
+      editingPurchaseIdRef.current = null;
+      setEditingPurchaseId(null);
+      setEditingPurchaseStatus(null);
+      setBillNumber(draft.billNumber || billNumber);
+      setBillDate(draft.billDate || getPakistanDateISO());
+      setSupplierId(draft.supplierId || '');
+      setSupplierInvoiceNumber(draft.supplierInvoiceNumber || '');
+      setSupplierFilerStatus(draft.supplierFilerStatus || 'Filer');
+      setPaymentMode(draft.paymentMode || 'Cash');
+      setPaymentAccountId(draft.paymentAccountId || '');
+      setPaidAmount(round2(draft.paidAmount || 0));
+      setPaidAmountManuallyEdited(Boolean(draft.paidAmountManuallyEdited));
+      setNotes(draft.notes || '');
+      setInvoiceDiscountPercent(Number(draft.invoiceDiscountPercent || 0));
+      setLines(
+        ensureMinimumPurchaseRows(draft.lines || [], visibleRowCapacityRef.current, 0)
+      );
+      setSelectedPurchaseLineIndex(0);
+      persistLocalPurchaseDrafts(
+        localPurchaseDrafts.filter((d) => d.localId !== draft.localId)
+      );
+      setShowHeldModal(false);
+      setSubTab('new-invoice');
+      setFormSuccess(`Resumed local purchase draft ${draft.billNumber} into datasheet.`);
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteLocalPurchaseDraft = (localId: string) => {
+    persistLocalPurchaseDrafts(localPurchaseDrafts.filter((d) => d.localId !== localId));
+  };
+
+  // Submit Purchase Invoice (Save / Confirm, Hold, or Draft)
   const handleSavePurchaseInvoice = async (
     e?: React.FormEvent,
     autoPrintAfterSave: boolean = false,
-    targetStatus: 'completed' | 'held' = 'completed'
+    targetStatus: 'completed' | 'held' | 'draft' = 'completed'
   ) => {
     if (e) e.preventDefault();
     if (savingInvoice || savingInvoiceRef.current) return;
@@ -4229,15 +4697,26 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       setFormError(null);
       setFormSuccess(null);
 
-      const resolvedSupplierId = supplierId;
-      if (!resolvedSupplierId) {
-        setFormError('Please select or add a Supplier Account before saving or holding.');
-        supplierSearchInputRef.current?.focus();
-        return;
-      }
       if (validLines.length === 0) {
         setFormError('Please add at least one Medicine Item to the Purchase Invoice before saving or holding.');
         itemSearchInputRef.current?.focus();
+        return;
+      }
+
+      const resolvedSupplierId = supplierId;
+      // Allow saving Draft even without a supplier selected yet (stored as Local Draft)
+      if (!resolvedSupplierId && targetStatus === 'draft') {
+        const snap = buildPurchaseDraftSnapshot();
+        persistLocalPurchaseDrafts([snap, ...localPurchaseDrafts]);
+        await resetInvoiceForm();
+        setFormSuccess(
+          `Purchase draft ${snap.billNumber} saved locally (select supplier before posting). No stock or ledger was affected.`
+        );
+        return;
+      }
+      if (!resolvedSupplierId) {
+        setFormError('Please select or add a Supplier Account before saving or holding.');
+        supplierSearchInputRef.current?.focus();
         return;
       }
 
@@ -4294,11 +4773,13 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         net_rate: Number(l.net_rate || 0),
         discount_percent: Number(l.discount_percent || 0),
         discount_amount: Number(l.discount_amount || 0),
+        tax_mode: resolveItemTaxConfig(l).tax_mode,
         tax_type: resolveItemTaxConfig(l).tax_type,
         tax_value: resolveItemTaxConfig(l).tax_value,
         tax_percent: resolveItemTaxConfig(l).tax_percent,
+        further_tax_percent: resolveItemTaxConfig(l).further_tax_percent,
         remarks: String(l.remarks || '').trim(),
-        ...(targetStatus === 'held'
+        ...(targetStatus === 'held' || targetStatus === 'draft'
           ? { update_master_purchase_price: false, update_master_retail_price: false }
           : {}),
       }));
@@ -4341,7 +4822,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         }
         setFormSuccess(
           targetStatus === 'held'
-            ? `Purchase Invoice held successfully (Draft #${savedBillNo}). No stock or ledger was affected.`
+            ? `Purchase Invoice held successfully (Held #${savedBillNo}). No stock or ledger was affected.`
+            : targetStatus === 'draft'
+            ? `Purchase Invoice saved to Drafts (Draft #${savedBillNo}). No stock or ledger was affected.`
             : res.message || `Purchase Invoice ${savedBillNo} confirmed! Stock & Supplier Ledger updated.`
         );
         try {
@@ -4371,7 +4854,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         const savedBillNo = res.purchase?.bill_number || billNumber;
         setFormSuccess(
           targetStatus === 'held'
-            ? `Purchase Invoice held successfully (Draft #${savedBillNo}). No stock or ledger was affected.`
+            ? `Purchase Invoice held successfully (Held #${savedBillNo}). No stock or ledger was affected.`
+            : targetStatus === 'draft'
+            ? `Purchase Invoice saved to Drafts (Draft #${savedBillNo}). No stock or ledger was affected.`
             : res.message || `Purchase Invoice ${savedBillNo} confirmed! Stock & Supplier Ledger updated.`
         );
         try {
@@ -4750,9 +5235,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         discount_percent: Number(l.discount_percent) || 0,
         discount_amount: Number(l.discount_amount) || 0,
         taxable_amount: Number(l.taxable_amount) || 0,
+        tax_mode: resolveItemTaxConfig(l).tax_mode,
         tax_type: resolveItemTaxConfig(l).tax_type,
         tax_value: resolveItemTaxConfig(l).tax_value,
         tax_percent: Number(l.tax_percent) || 0,
+        further_tax_percent: resolveItemTaxConfig(l).further_tax_percent,
         tax_amount: Number(l.tax_amount) || 0,
         gross_amount: Number(l.gross_amount) || 0,
         line_total: Number(l.line_total) || 0,
@@ -4954,7 +5441,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         setShowPurchaseCompactHistoryPopup(false);
-        resetInvoiceForm();
+        void handleStartNewPurchase();
       } else if (e.key === 'Escape' && showPurchaseCompactHistoryPopup) {
         e.preventDefault();
         setShowPurchaseCompactHistoryPopup(false);
@@ -5138,6 +5625,18 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     }
   };
 
+  const handleHoldPurchase = async (pur: PurchaseInvoice) => {
+    try {
+      setFormError(null);
+      const res = await api.holdPurchase(pur.id);
+      setFormSuccess(res.message || `Purchase Invoice ${pur.bill_number} moved to Hold successfully.`);
+      await fetchWorkspaceData();
+      await fetchHeldPurchases();
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const navItems: Array<{ id: PurchaseSubTab; label: string; icon: React.ElementType }> = [
     {
       id: 'new-invoice',
@@ -5294,8 +5793,16 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const renderTopItemSearchDropdown = () => {
     if (!showPurchaseSearchDropdown) return null;
     return (
-      <div className="absolute right-0 top-full mt-1 z-[100] w-[980px] max-w-[95vw] bg-white text-slate-900 rounded-lg border border-slate-400 shadow-2xl overflow-hidden">
-        <div className="px-3 py-1 bg-slate-100 border-b border-slate-300 text-[10px] font-bold uppercase tracking-wider text-slate-700 flex justify-between items-center">
+      <div
+        onMouseDown={() => {
+          isInteractingWithPurchaseDropdownRef.current = true;
+        }}
+        className="absolute right-0 top-full mt-1 z-[150] w-[980px] max-w-[95vw] bg-white text-slate-900 rounded-lg border border-slate-400 shadow-2xl overflow-hidden"
+      >
+        <div
+          onMouseDown={(e) => e.preventDefault()}
+          className="px-3 py-1 bg-slate-100 border-b border-slate-300 text-[10px] font-bold uppercase tracking-wider text-slate-700 flex justify-between items-center"
+        >
           <span>
             Matching Items ({purchaseSearchResults.length})
             {selectedCompanyFilter
@@ -5303,7 +5810,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
               : ' • Search by Item Name, Company, Code or Barcode'}
           </span>
           <span className="font-mono text-sky-700">
-            ↑/↓ Navigate • Enter Select • Esc Close
+            ↑/↓ Navigate • PgUp/PgDn • Enter Select • Esc Close
           </span>
         </div>
         <div ref={itemListRef} className="max-h-[340px] overflow-auto">
@@ -5350,9 +5857,18 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                       key={it.id}
                       data-item-idx={idx}
                       tabIndex={-1}
-                      onMouseEnter={() => setItemHighlightIndex(idx)}
+                      onMouseMove={(e) => {
+                        const last = purchaseSearchPointerRef.current;
+                        if (last && last.x === e.clientX && last.y === e.clientY) return;
+                        purchaseSearchPointerRef.current = { x: e.clientX, y: e.clientY };
+                        if (itemHighlightIndex !== idx) {
+                          purchaseSearchNavOriginRef.current = 'mouse';
+                          setItemHighlightIndex(idx);
+                        }
+                      }}
                       onMouseDown={(e) => {
                         e.preventDefault();
+                        isInteractingWithPurchaseDropdownRef.current = false;
                         handleSelectPurchaseSearchItem(it);
                       }}
                       className={`cursor-pointer transition-colors h-[26px] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-400 ${
@@ -5482,18 +5998,47 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
   const renderRowItemSearchCombobox = (rowIdx: number, fromPosRow: boolean) => {
     if (!ROW_SUGGESTIONS_ENABLED || activeRowItemSearchIdx !== rowIdx) return null;
     void fromPosRow;
+    const isFixedRowOverlay = rowDropdownPos !== null;
     return (
-      <div className="absolute left-0 top-full mt-0.5 z-[100] bg-white text-slate-900 rounded-lg border border-slate-400 shadow-2xl w-[960px] max-w-[94vw] overflow-hidden">
-        <div className="px-2.5 py-1 bg-slate-100 border-b border-slate-300 text-[10px] font-bold uppercase tracking-wider text-slate-700 flex justify-between items-center">
-          <span>
+      <div
+        onMouseDown={() => {
+          isInteractingWithPurchaseDropdownRef.current = true;
+        }}
+        style={
+          isFixedRowOverlay
+            ? {
+                position: 'fixed',
+                top: rowDropdownPos?.top !== undefined ? `${rowDropdownPos.top}px` : undefined,
+                bottom:
+                  rowDropdownPos?.bottom !== undefined ? `${rowDropdownPos.bottom}px` : undefined,
+                left: `${rowDropdownPos?.left ?? 16}px`,
+                width: '960px',
+                maxWidth: '94vw',
+                zIndex: 150,
+              }
+            : undefined
+        }
+        className={`${
+          isFixedRowOverlay ? '' : 'absolute left-0 top-full mt-0.5 z-[150]'
+        } bg-white text-slate-900 rounded-lg border-2 border-slate-500 shadow-2xl w-[960px] max-w-[94vw] overflow-hidden`}
+      >
+        <div
+          onMouseDown={(e) => e.preventDefault()}
+          className="px-2.5 py-1 bg-slate-100 border-b border-slate-300 text-[10px] font-bold uppercase tracking-wider text-slate-700 flex justify-between items-center gap-2"
+        >
+          <span className="truncate">
             Matching Items ({rowItemSearchResults.length})
             {selectedCompanyFilter
               ? ` • Company: ${selectedCompanyFilter}`
               : ' • Search by Name, Company, Code or Barcode'}
           </span>
-          <span className="font-mono text-sky-700">↑/↓ Navigate • Enter Select • Esc Close</span>
+          <span className="font-mono text-sky-700 shrink-0">↑/↓ Navigate • PgUp/PgDn • Enter Select • Esc Close</span>
         </div>
-        <div className="max-h-[340px] overflow-auto">
+        <div
+          ref={rowItemListRef}
+          style={isFixedRowOverlay ? { maxHeight: `${rowDropdownPos?.maxHeight ?? 340}px` } : undefined}
+          className="relative max-h-[340px] overflow-auto"
+        >
           {rowItemSearchResults.length === 0 ? (
             <div className="p-4 text-center text-base font-bold text-slate-600">
               No Item Found{selectedCompanyFilter ? ` in ${selectedCompanyFilter}` : ''}
@@ -5537,9 +6082,18 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                       key={it.id}
                       data-row-item-idx={`${rowIdx}-${iIdx}`}
                       tabIndex={-1}
-                      onMouseEnter={() => setRowItemHighlightIndex(iIdx)}
+                      onMouseMove={(e) => {
+                        const last = purchaseSearchPointerRef.current;
+                        if (last && last.x === e.clientX && last.y === e.clientY) return;
+                        purchaseSearchPointerRef.current = { x: e.clientX, y: e.clientY };
+                        if (rowItemHighlightIndex !== iIdx) {
+                          purchaseSearchNavOriginRef.current = 'mouse';
+                          setRowItemHighlightIndex(iIdx);
+                        }
+                      }}
                       onMouseDown={(ev) => {
                         ev.preventDefault();
+                        isInteractingWithPurchaseDropdownRef.current = false;
                         populatePurchaseRowWithItem(rowIdx, it, true);
                       }}
                       className={`cursor-pointer transition-colors h-[26px] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-400 ${
@@ -5697,6 +6251,17 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back</span>
+            </button>
+          )}
+          {onOpenSales && (
+            <button
+              type="button"
+              onClick={onOpenSales}
+              className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 text-white border border-sky-500/60 font-bold flex items-center gap-1 cursor-pointer"
+              title="Open Sales Invoice (current purchase draft stays safely saved)"
+            >
+              <ShoppingCart className="w-3.5 h-3.5 text-sky-100" />
+              <span>Sales</span>
             </button>
           )}
           {navItems.map((tab) => {
@@ -6027,9 +6592,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                       <div className="flex items-center gap-1 pl-2 border-l border-slate-200">
                         <button
                           type="button"
-                          onClick={resetInvoiceForm}
+                          onClick={() => void handleStartNewPurchase()}
                           className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="New Purchase Invoice (Ctrl+N)"
+                          title="Auto-save current bill to Draft and open New Purchase Invoice (Ctrl+N)"
                         >
                           <Plus className="w-3.5 h-3.5 text-emerald-600" />
                           <span>New</span>
@@ -6038,10 +6603,26 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                           type="button"
                           onClick={openHeldPurchasesModal}
                           className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="View Held Purchase Drafts"
+                          title="View Held & Draft Purchase Invoices"
                         >
                           <Clock className="w-3.5 h-3.5 text-amber-600" />
-                          <span>Held ({heldPurchases.length})</span>
+                          <span>
+                            Held ({heldPurchases.filter((h) => !isOnlyDraftPurchaseStatus(h.status)).length})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={openHeldPurchasesModal}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                          title="View Draft Purchase Invoices"
+                        >
+                          <FileClock className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>
+                            Drafts (
+                            {heldPurchases.filter((h) => isOnlyDraftPurchaseStatus(h.status)).length +
+                              localPurchaseDrafts.length}
+                            )
+                          </span>
                         </button>
                         {purchases.length > 0 && (
                           <button
@@ -6240,12 +6821,15 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                               setItemHighlightIndex(0);
                             }}
                             onBlur={() => {
+                              if (isInteractingWithPurchaseDropdownRef.current) return;
                               setTimeout(() => {
+                                if (isInteractingWithPurchaseDropdownRef.current) return;
                                 setShowPurchaseSearchDropdown(false);
                               }, 160);
                             }}
                             onChange={(e) => {
                               const q = e.target.value;
+                              purchaseSearchNavOriginRef.current = 'keyboard';
                               setPurchaseSearchQuery(q);
                               setItemHighlightIndex(0);
                               setShowPurchaseSearchDropdown(
@@ -6765,7 +7349,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                         }
                                       }}
                                       onBlur={() => {
+                                        if (isInteractingWithPurchaseDropdownRef.current) return;
                                         setTimeout(() => {
+                                          if (isInteractingWithPurchaseDropdownRef.current) return;
                                           setActiveRowItemSearchIdx((prev) =>
                                             prev === rIdx ? null : prev
                                           );
@@ -6775,6 +7361,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                       }}
                                       onChange={(e) => {
                                         const v = e.target.value;
+                                        purchaseSearchNavOriginRef.current = 'keyboard';
                                         setSelectedPurchaseLineIndex(rIdx);
                                         setRowItemSearchQuery(v);
                                         setRowItemHighlightIndex(0);
@@ -6797,29 +7384,46 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                         ) {
                                           if (e.key === 'ArrowDown') {
                                             e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
                                             setRowItemHighlightIndex((prev) => {
                                               const next = Math.min(
                                                 prev + 1,
                                                 rowItemSearchResults.length - 1
                                               );
-                                              setTimeout(() => {
-                                                document
-                                                  .querySelector(`[data-row-item-idx="${rIdx}-${next}"]`)
-                                                  ?.scrollIntoView({ block: 'nearest' });
-                                              }, 0);
+                                              scrollPurchaseDropdownRowIntoView('row', rIdx, next);
                                               return next;
                                             });
                                             return;
                                           }
                                           if (e.key === 'ArrowUp') {
                                             e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
                                             setRowItemHighlightIndex((prev) => {
                                               const next = Math.max(0, prev - 1);
-                                              setTimeout(() => {
-                                                document
-                                                  .querySelector(`[data-row-item-idx="${rIdx}-${next}"]`)
-                                                  ?.scrollIntoView({ block: 'nearest' });
-                                              }, 0);
+                                              scrollPurchaseDropdownRowIntoView('row', rIdx, next);
+                                              return next;
+                                            });
+                                            return;
+                                          }
+                                          if (e.key === 'PageDown') {
+                                            e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
+                                            setRowItemHighlightIndex((prev) => {
+                                              const next = Math.min(
+                                                prev + 8,
+                                                rowItemSearchResults.length - 1
+                                              );
+                                              scrollPurchaseDropdownRowIntoView('row', rIdx, next);
+                                              return next;
+                                            });
+                                            return;
+                                          }
+                                          if (e.key === 'PageUp') {
+                                            e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
+                                            setRowItemHighlightIndex((prev) => {
+                                              const next = Math.max(0, prev - 8);
+                                              scrollPurchaseDropdownRowIntoView('row', rIdx, next);
                                               return next;
                                             });
                                             return;
@@ -6937,7 +7541,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                             : 'Type Item Name or Code (or F2)'
                                         }
                                         onBlur={() => {
+                                          if (isInteractingWithPurchaseDropdownRef.current) return;
                                           setTimeout(() => {
+                                            if (isInteractingWithPurchaseDropdownRef.current) return;
                                             setActiveRowItemSearchIdx((prev) =>
                                               prev === rIdx ? null : prev
                                             );
@@ -6947,6 +7553,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                         }}
                                         onChange={(e) => {
                                           const v = e.target.value;
+                                          purchaseSearchNavOriginRef.current = 'keyboard';
                                           setSelectedPurchaseLineIndex(rIdx);
                                           setRowItemSearchQuery(v);
                                           setRowItemHighlightIndex(0);
@@ -6960,7 +7567,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                             !e.altKey &&
                                             !e.metaKey &&
                                             !e.shiftKey &&
-                                            (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
+                                            (e.key === 'Delete' || e.code === 'Delete')
                                           ) {
                                             e.preventDefault();
                                             e.stopPropagation();
@@ -6981,29 +7588,46 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                           ) {
                                             if (e.key === 'ArrowDown') {
                                               e.preventDefault();
+                                              purchaseSearchNavOriginRef.current = 'keyboard';
                                               setRowItemHighlightIndex((prev) => {
                                                 const next = Math.min(
                                                   prev + 1,
                                                   rowItemSearchResults.length - 1
                                                 );
-                                                setTimeout(() => {
-                                                  document
-                                                    .querySelector(`[data-row-item-idx="${rIdx}-${next}"]`)
-                                                    ?.scrollIntoView({ block: 'nearest' });
-                                                }, 0);
+                                                scrollPurchaseDropdownRowIntoView('row', rIdx, next);
                                                 return next;
                                               });
                                               return;
                                             }
                                             if (e.key === 'ArrowUp') {
                                               e.preventDefault();
+                                              purchaseSearchNavOriginRef.current = 'keyboard';
                                               setRowItemHighlightIndex((prev) => {
                                                 const next = Math.max(0, prev - 1);
-                                                setTimeout(() => {
-                                                  document
-                                                    .querySelector(`[data-row-item-idx="${rIdx}-${next}"]`)
-                                                    ?.scrollIntoView({ block: 'nearest' });
-                                                }, 0);
+                                                scrollPurchaseDropdownRowIntoView('row', rIdx, next);
+                                                return next;
+                                              });
+                                              return;
+                                            }
+                                            if (e.key === 'PageDown') {
+                                              e.preventDefault();
+                                              purchaseSearchNavOriginRef.current = 'keyboard';
+                                              setRowItemHighlightIndex((prev) => {
+                                                const next = Math.min(
+                                                  prev + 8,
+                                                  rowItemSearchResults.length - 1
+                                                );
+                                                scrollPurchaseDropdownRowIntoView('row', rIdx, next);
+                                                return next;
+                                              });
+                                              return;
+                                            }
+                                            if (e.key === 'PageUp') {
+                                              e.preventDefault();
+                                              purchaseSearchNavOriginRef.current = 'keyboard';
+                                              setRowItemHighlightIndex((prev) => {
+                                                const next = Math.max(0, prev - 8);
+                                                scrollPurchaseDropdownRowIntoView('row', rIdx, next);
                                                 return next;
                                               });
                                               return;
@@ -7745,8 +8369,25 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
 
                         <button
                           type="button"
+                          disabled={savingInvoice}
+                          onClick={() => {
+                            if (validLines.length > 0) {
+                              void handleSavePurchaseInvoice(undefined, false, 'draft');
+                            } else {
+                              void openHeldPurchasesModal();
+                            }
+                          }}
+                          className="py-2 px-2.5 rounded-lg bg-indigo-700 hover:bg-indigo-600 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer border border-indigo-500/70 disabled:opacity-50 transition-colors"
+                          title="Save current purchase bill as Draft without affecting stock or ledger"
+                        >
+                          <FileClock className="w-3.5 h-3.5 text-indigo-200" />
+                          <span>Save Draft</span>
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={handleSendPurchaseOrderSms}
-                          className="py-2 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                          className="col-span-2 py-1.5 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                           title="Send Order via SMS for Current Purchase Invoice"
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
@@ -7852,9 +8493,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 <div className="flex flex-wrap items-center gap-1">
                   <button
                     type="button"
-                    onClick={resetInvoiceForm}
+                    onClick={() => void handleStartNewPurchase()}
                     className="px-1.5 py-0 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
-                    title="New Purchase Bill (Ctrl+N)"
+                    title="Auto-save current bill to Draft and start New Purchase Bill (Ctrl+N)"
                   >
                     <Plus className="w-3 h-3 text-emerald-400" />
                     <span>New</span>
@@ -7888,11 +8529,27 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                   <button
                     type="button"
                     onClick={openHeldPurchasesModal}
-                    className="px-1.5 py-0 rounded bg-indigo-700 hover:bg-indigo-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
-                    title="View Held Purchase Drafts"
+                    className="px-1.5 py-0 rounded bg-amber-700 hover:bg-amber-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                    title="View Held Purchase Invoices"
                   >
-                    <Clock className="w-3 h-3 text-indigo-300" />
-                    <span>Held ({heldPurchases.length})</span>
+                    <Clock className="w-3 h-3 text-amber-200" />
+                    <span>
+                      Held ({heldPurchases.filter((h) => !isOnlyDraftPurchaseStatus(h.status)).length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openHeldPurchasesModal}
+                    className="px-1.5 py-0 rounded bg-indigo-700 hover:bg-indigo-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                    title="View Draft Purchase Invoices"
+                  >
+                    <FileClock className="w-3 h-3 text-indigo-200" />
+                    <span>
+                      Drafts (
+                      {heldPurchases.filter((h) => isOnlyDraftPurchaseStatus(h.status)).length +
+                        localPurchaseDrafts.length}
+                      )
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -8143,12 +8800,15 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                           setItemHighlightIndex(0);
                         }}
                         onBlur={() => {
+                          if (isInteractingWithPurchaseDropdownRef.current) return;
                           setTimeout(() => {
+                            if (isInteractingWithPurchaseDropdownRef.current) return;
                             setShowPurchaseSearchDropdown(false);
                           }, 160);
                         }}
                         onChange={(e) => {
                           const q = e.target.value;
+                          purchaseSearchNavOriginRef.current = 'keyboard';
                           setPurchaseSearchQuery(q);
                           setItemHighlightIndex(0);
                           setShowPurchaseSearchDropdown(
@@ -8452,7 +9112,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                       }
                                     }}
                                     onBlur={() => {
+                                      if (isInteractingWithPurchaseDropdownRef.current) return;
                                       setTimeout(() => {
+                                        if (isInteractingWithPurchaseDropdownRef.current) return;
                                         setActiveRowItemSearchIdx((prev) =>
                                           prev === idx ? null : prev
                                         );
@@ -8462,6 +9124,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                     }}
                                     onChange={(e) => {
                                       const v = e.target.value;
+                                      purchaseSearchNavOriginRef.current = 'keyboard';
                                       setSelectedPurchaseLineIndex(idx);
                                       setRowItemSearchQuery(v);
                                       setRowItemHighlightIndex(0);
@@ -8484,29 +9147,46 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                       ) {
                                         if (e.key === 'ArrowDown') {
                                           e.preventDefault();
+                                          purchaseSearchNavOriginRef.current = 'keyboard';
                                           setRowItemHighlightIndex((prev) => {
                                             const next = Math.min(
                                               prev + 1,
                                               rowItemSearchResults.length - 1
                                             );
-                                            setTimeout(() => {
-                                              document
-                                                .querySelector(`[data-row-item-idx="${idx}-${next}"]`)
-                                                ?.scrollIntoView({ block: 'nearest' });
-                                            }, 0);
+                                            scrollPurchaseDropdownRowIntoView('row', idx, next);
                                             return next;
                                           });
                                           return;
                                         }
                                         if (e.key === 'ArrowUp') {
                                           e.preventDefault();
+                                          purchaseSearchNavOriginRef.current = 'keyboard';
                                           setRowItemHighlightIndex((prev) => {
                                             const next = Math.max(0, prev - 1);
-                                            setTimeout(() => {
-                                              document
-                                                .querySelector(`[data-row-item-idx="${idx}-${next}"]`)
-                                                ?.scrollIntoView({ block: 'nearest' });
-                                            }, 0);
+                                            scrollPurchaseDropdownRowIntoView('row', idx, next);
+                                            return next;
+                                          });
+                                          return;
+                                        }
+                                        if (e.key === 'PageDown') {
+                                          e.preventDefault();
+                                          purchaseSearchNavOriginRef.current = 'keyboard';
+                                          setRowItemHighlightIndex((prev) => {
+                                            const next = Math.min(
+                                              prev + 8,
+                                              rowItemSearchResults.length - 1
+                                            );
+                                            scrollPurchaseDropdownRowIntoView('row', idx, next);
+                                            return next;
+                                          });
+                                          return;
+                                        }
+                                        if (e.key === 'PageUp') {
+                                          e.preventDefault();
+                                          purchaseSearchNavOriginRef.current = 'keyboard';
+                                          setRowItemHighlightIndex((prev) => {
+                                            const next = Math.max(0, prev - 8);
+                                            scrollPurchaseDropdownRowIntoView('row', idx, next);
                                             return next;
                                           });
                                           return;
@@ -8629,7 +9309,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                           : 'Type Item Name or Code'
                                       }
                                       onBlur={() => {
+                                        if (isInteractingWithPurchaseDropdownRef.current) return;
                                         setTimeout(() => {
+                                          if (isInteractingWithPurchaseDropdownRef.current) return;
                                           setActiveRowItemSearchIdx((prev) =>
                                             prev === idx ? null : prev
                                           );
@@ -8639,6 +9321,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                       }}
                                       onChange={(e) => {
                                         const v = e.target.value;
+                                        purchaseSearchNavOriginRef.current = 'keyboard';
                                         setSelectedPurchaseLineIndex(idx);
                                         setRowItemSearchQuery(v);
                                         setRowItemHighlightIndex(0);
@@ -8652,7 +9335,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                           !e.altKey &&
                                           !e.metaKey &&
                                           !e.shiftKey &&
-                                          (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
+                                          (e.key === 'Delete' || e.code === 'Delete')
                                         ) {
                                           e.preventDefault();
                                           e.stopPropagation();
@@ -8673,29 +9356,46 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                                         ) {
                                           if (e.key === 'ArrowDown') {
                                             e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
                                             setRowItemHighlightIndex((prev) => {
                                               const next = Math.min(
                                                 prev + 1,
                                                 rowItemSearchResults.length - 1
                                               );
-                                              setTimeout(() => {
-                                                document
-                                                  .querySelector(`[data-row-item-idx="${idx}-${next}"]`)
-                                                  ?.scrollIntoView({ block: 'nearest' });
-                                              }, 0);
+                                              scrollPurchaseDropdownRowIntoView('row', idx, next);
                                               return next;
                                             });
                                             return;
                                           }
                                           if (e.key === 'ArrowUp') {
                                             e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
                                             setRowItemHighlightIndex((prev) => {
                                               const next = Math.max(0, prev - 1);
-                                              setTimeout(() => {
-                                                document
-                                                  .querySelector(`[data-row-item-idx="${idx}-${next}"]`)
-                                                  ?.scrollIntoView({ block: 'nearest' });
-                                              }, 0);
+                                              scrollPurchaseDropdownRowIntoView('row', idx, next);
+                                              return next;
+                                            });
+                                            return;
+                                          }
+                                          if (e.key === 'PageDown') {
+                                            e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
+                                            setRowItemHighlightIndex((prev) => {
+                                              const next = Math.min(
+                                                prev + 8,
+                                                rowItemSearchResults.length - 1
+                                              );
+                                              scrollPurchaseDropdownRowIntoView('row', idx, next);
+                                              return next;
+                                            });
+                                            return;
+                                          }
+                                          if (e.key === 'PageUp') {
+                                            e.preventDefault();
+                                            purchaseSearchNavOriginRef.current = 'keyboard';
+                                            setRowItemHighlightIndex((prev) => {
+                                              const next = Math.max(0, prev - 8);
+                                              scrollPurchaseDropdownRowIntoView('row', idx, next);
                                               return next;
                                             });
                                             return;
@@ -9535,6 +10235,27 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                       <PauseCircle className="w-3 h-3 text-amber-400" />
                       <span>Hold (F3)</span>
                     </button>
+                    <button
+                      type="button"
+                      disabled={savingInvoice}
+                      onClick={() => {
+                        if (validLines.length > 0) {
+                          void handleSavePurchaseInvoice(undefined, false, 'draft');
+                        } else {
+                          void openHeldPurchasesModal();
+                        }
+                      }}
+                      title="Save current purchase bill to Drafts without affecting stock or ledger"
+                      className="px-2 py-0.5 rounded bg-indigo-700 hover:bg-indigo-600 text-white border border-indigo-500/70 font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <FileClock className="w-3 h-3 text-indigo-200" />
+                      <span>
+                        Draft (
+                        {heldPurchases.filter((h) => isOnlyDraftPurchaseStatus(h.status)).length +
+                          localPurchaseDrafts.length}
+                        )
+                      </span>
+                    </button>
                   </div>
                   <div className="flex items-center gap-1">
                     <button
@@ -9758,6 +10479,14 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                             <>
                               <button
                                 type="button"
+                                onClick={() => handleHoldPurchase(p)}
+                                className="p-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 cursor-pointer"
+                                title="Hold Invoice (Move posted purchase invoice back to Hold)"
+                              >
+                                <PauseCircle className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => handleEditPurchase(p.id)}
                                 className="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 cursor-pointer"
                                 title="Edit Invoice (with Reversal Entry)"
@@ -9825,20 +10554,25 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: PURCHASE RETURN (DEBIT NOTE) */}
-      {subTab === 'purchase-return' && (
-        <PurchaseReturnPanel
-          suppliers={suppliers}
-          financialAccounts={financialAccounts}
-          purchases={purchases}
-          returns={returns}
-          nextReturnNumber={nextReturnNo}
-          onReturnCreated={async (newRetId) => {
-            await fetchPurchaseReturnsData();
-            handleOpenPrintReturn(newRetId);
-          }}
-          onPrintReturn={handleOpenPrintReturn}
-        />
+      {/* TAB 3: PURCHASE RETURN (DEBIT NOTE) - Kept mounted once visited to preserve in-progress drafts */}
+      {hasVisitedPurchaseReturn && (
+        <div className={subTab === 'purchase-return' ? 'block' : 'hidden'}>
+          <PurchaseReturnPanel
+            suppliers={suppliers}
+            financialAccounts={financialAccounts}
+            purchases={purchases}
+            returns={returns}
+            nextReturnNumber={nextReturnNo}
+            onReturnCreated={async (newRetId, shouldPrint = true) => {
+              await fetchPurchaseReturnsData();
+              if (shouldPrint && newRetId > 0) {
+                handleOpenPrintReturn(newRetId);
+              }
+            }}
+            onRefreshReturns={fetchPurchaseReturnsData}
+            onPrintReturn={handleOpenPrintReturn}
+          />
+        </div>
       )}
 
       {/* TAB 4: BATCH-WISE INVENTORY & STOCK LEDGER */}
@@ -10285,27 +11019,42 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
       {showHeldModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-3xl p-5 text-xs space-y-4 max-h-[85vh] flex flex-col">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-3 shrink-0">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3 shrink-0 gap-2">
               <div className="flex items-center gap-2">
                 <div className="p-1.5 rounded-lg bg-amber-100 text-amber-800">
                   <PauseCircle className="w-4 h-4" />
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
-                    Held &amp; Draft Purchase Invoices ({heldPurchases.length})
+                    Held &amp; Draft Purchase Invoices ({heldPurchases.length + localPurchaseDrafts.length})
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Saved pending purchase drafts. Stock and supplier ledger are NOT affected until confirmed.
+                    Saved pending purchase drafts. Stock and supplier ledger are NOT affected until posted. Switching auto-saves your active bill.
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowHeldModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {validLines.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={savingInvoice}
+                    onClick={async () => {
+                      setShowHeldModal(false);
+                      await handleStartNewPurchase();
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer"
+                  >
+                    + Save Current &amp; New
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowHeldModal(false)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto border border-slate-200 rounded-lg min-h-0">
@@ -10322,79 +11071,137 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {loadingHeld && heldPurchases.length === 0 ? (
+                  {loadingHeld && heldPurchases.length === 0 && localPurchaseDrafts.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="p-8 text-center text-slate-500">
-                        <p className="font-semibold">Loading held purchase invoices from active database...</p>
+                        <p className="font-semibold">Loading held &amp; draft purchase invoices from active database...</p>
                       </td>
                     </tr>
-                  ) : heldPurchases.length === 0 ? (
+                  ) : heldPurchases.length === 0 && localPurchaseDrafts.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="p-8 text-center text-slate-400">
                         <PauseCircle className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                        <p className="font-semibold text-slate-600">No held purchase invoices</p>
+                        <p className="font-semibold text-slate-600">No held or draft purchase invoices</p>
                         <p className="text-[11px] text-slate-400 mt-0.5">
-                          Click "Hold (F3)" while entering a purchase to temporarily hold it without updating stock or accounts.
+                          Click &ldquo;Save Draft&rdquo;, &ldquo;Hold (F3)&rdquo;, or &ldquo;New&rdquo; while entering a purchase to save it safely without updating stock or accounts.
                         </p>
                       </td>
                     </tr>
                   ) : (
-                    heldPurchases.map((h) => (
-                      <tr
-                        key={h.id}
-                        onClick={() => handleResumeHeldPurchase(h.id)}
-                        className="hover:bg-amber-50/70 transition-colors cursor-pointer"
-                        title="Click to open this held purchase invoice in the datasheet"
-                      >
-                        <td className="px-3 py-2 font-mono font-bold text-slate-900">{h.bill_number}</td>
-                        <td className="px-3 py-2 font-mono text-slate-600">{formatAppDate(h.bill_date)}</td>
-                        <td className="px-3 py-2 font-semibold text-slate-800">
-                          {h.supplier_name || 'Unspecified Supplier'}
-                        </td>
-                        <td className="px-3 py-2 text-center font-mono text-slate-600">
-                          {h.item_count ?? '—'} Items ({h.total_packs ?? '—'} Pk)
-                        </td>
-                        <td className="px-3 py-2">
-                          <span className="px-1.5 py-0.5 rounded-lg text-[10px] font-bold uppercase bg-amber-100 text-amber-800 border border-amber-300">
-                            {h.status}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono font-bold text-slate-900">
-                          {formatPKR(h.net_total ?? (h as any).total_amount ?? 0)}
-                        </td>
-                        <td className="px-3 py-2 text-right space-x-1 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleResumeHeldPurchase(h.id);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer text-[10px]"
-                            title="Resume this draft in datasheet"
+                    <>
+                      {localPurchaseDrafts.map((ld) => (
+                        <tr
+                          key={ld.localId}
+                          onClick={() => void handleResumeLocalPurchaseDraft(ld)}
+                          className="bg-amber-50/40 hover:bg-amber-50 transition-colors cursor-pointer"
+                          title="Click to reopen this local purchase draft"
+                        >
+                          <td className="px-3 py-2 font-mono font-bold text-slate-900">{ld.billNumber}</td>
+                          <td className="px-3 py-2 font-mono text-slate-600">{formatAppDate(ld.billDate)}</td>
+                          <td className="px-3 py-2 font-semibold text-slate-800">
+                            {ld.supplierName || 'Unspecified Supplier'}
+                          </td>
+                          <td className="px-3 py-2 text-center font-mono text-slate-600 tabular-nums">
+                            {ld.itemCount} Items
+                          </td>
+                          <td className="px-3 py-2">
+                            <span className="px-1.5 py-0.5 rounded-lg text-[10px] font-bold uppercase bg-amber-100 text-amber-800 border border-amber-300">
+                              Local Draft
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono font-bold text-slate-900 tabular-nums">
+                            {formatPKR(ld.netTotal)}
+                          </td>
+                          <td className="px-3 py-2 text-right space-x-1 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleResumeLocalPurchaseDraft(ld);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer text-[10px]"
+                            >
+                              Resume
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteLocalPurchaseDraft(ld.localId);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold cursor-pointer text-[10px]"
+                            >
+                              Discard
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {heldPurchases.map((h) => {
+                        const isDraftRow = isOnlyDraftPurchaseStatus(h.status);
+                        return (
+                          <tr
+                            key={h.id}
+                            onClick={() => handleResumeHeldPurchase(h.id)}
+                            className="hover:bg-indigo-50/60 transition-colors cursor-pointer"
+                            title="Click to open this purchase invoice in the datasheet"
                           >
-                            Resume
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDiscardHeldPurchase(h.id, h.bill_number);
-                            }}
-                            className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold cursor-pointer text-[10px]"
-                            title="Discard draft permanently"
-                          >
-                            Discard
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                            <td className="px-3 py-2 font-mono font-bold text-slate-900">{h.bill_number}</td>
+                            <td className="px-3 py-2 font-mono text-slate-600">{formatAppDate(h.bill_date)}</td>
+                            <td className="px-3 py-2 font-semibold text-slate-800">
+                              {h.supplier_name || 'Unspecified Supplier'}
+                            </td>
+                            <td className="px-3 py-2 text-center font-mono text-slate-600 tabular-nums">
+                              {h.item_count ?? '—'} Items ({h.total_packs ?? '—'} Pk)
+                            </td>
+                            <td className="px-3 py-2">
+                              <span
+                                className={`px-1.5 py-0.5 rounded-lg text-[10px] font-bold uppercase border ${
+                                  isDraftRow
+                                    ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
+                                    : 'bg-amber-100 text-amber-800 border-amber-300'
+                                }`}
+                              >
+                                {isDraftRow ? 'Draft' : h.status}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono font-bold text-slate-900 tabular-nums">
+                              {formatPKR(h.net_total ?? (h as any).total_amount ?? 0)}
+                            </td>
+                            <td className="px-3 py-2 text-right space-x-1 whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleResumeHeldPurchase(h.id);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer text-[10px]"
+                                title="Resume this draft in datasheet"
+                              >
+                                Resume
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDiscardHeldPurchase(h.id, h.bill_number);
+                                }}
+                                className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold cursor-pointer text-[10px]"
+                                title="Discard draft permanently"
+                              >
+                                Discard
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </>
                   )}
                 </tbody>
               </table>
             </div>
 
             <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-500 shrink-0">
-              <span>Total Drafts: {heldPurchases.length}</span>
+              <span>Total Saved: {heldPurchases.length + localPurchaseDrafts.length}</span>
               <button
                 type="button"
                 onClick={() => setShowHeldModal(false)}
@@ -10883,11 +11690,18 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 const taxAmt = calculateLineTax({
                   grossAmount: gross,
                   quantity: qty,
+                  bonusQuantity: Number(l.bonus_quantity || 0),
                   looseQuantity: looseQty,
                   unitsPerPack: upp,
+                  discountAmount: seq.discount_amount,
+                  retailPrice: Number((matchedVar as any)?.effective_retail_price ?? updatedItem.retail_price ?? l.mrp_rate ?? 0),
+                  tradePrice: Number((matchedVar as any)?.effective_trade_price ?? updatedItem.trade_price ?? 0),
+                  purchasePrice: Number((matchedVar as any)?.effective_purchase_price ?? updatedItem.purchase_price ?? l.purchase_rate ?? 0),
+                  taxMode: resolvedTax.tax_mode,
                   taxType,
                   taxValue,
                   taxPercent: taxPct,
+                  furtherTaxPercent: resolvedTax.further_tax_percent,
                 });
                 const net = round2(gross + taxAmt - seq.discount_amount);
 
@@ -11210,21 +12024,34 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setShowPurchaseWaModal(false)}
-                  className="px-3 py-1.5 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                  onClick={() => {
+                    setPurchaseWaPhoneError(null);
+                    setShowPurchaseWaModal(false);
+                    openWhatsAppDesktopDirect(null, purchaseWaMessage);
+                  }}
+                  className="px-3 py-1.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold cursor-pointer"
                 >
-                  Cancel
+                  Open WhatsApp Directly
                 </button>
-                <button
-                  type="submit"
-                  className="px-3.5 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>Send</span>
-                </button>
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setShowPurchaseWaModal(false)}
+                    className="px-3 py-1.5 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-3.5 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>Send</span>
+                  </button>
+                </div>
               </div>
             </div>
           </form>

@@ -12,7 +12,11 @@ import {
   Copy,
   Check,
 } from 'lucide-react';
-import { buildDefaultSmsAppUri, normalizePakistaniSmsNumber } from '../../utils/invoiceSms';
+import {
+  buildDefaultSmsAppUri,
+  generateSalesInvoiceSmsText,
+  normalizePakistaniSmsNumber,
+} from '../../utils/invoiceSms';
 
 export interface InvoiceSmsModalProps {
   isOpen: boolean;
@@ -22,6 +26,8 @@ export interface InvoiceSmsModalProps {
   isPhoneFromAccounts?: boolean;
   customerLabel?: string;
   initialMessage: string;
+  rows?: any[];
+  rowsRef?: React.MutableRefObject<any[]>;
   onClose: () => void;
 }
 
@@ -33,11 +39,14 @@ export const InvoiceSmsModal: React.FC<InvoiceSmsModalProps> = ({
   isPhoneFromAccounts = false,
   customerLabel = '',
   initialMessage,
+  rows,
+  rowsRef,
   onClose,
 }) => {
   const [phoneInput, setPhoneInput] = useState<string>(initialPhone);
   const [allowOverrideRegisteredPhone, setAllowOverrideRegisteredPhone] = useState<boolean>(false);
   const [messageText, setMessageText] = useState<string>(initialMessage);
+  const [selectedFormat, setSelectedFormat] = useState<1 | 2>(1);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [showConfirmStep, setShowConfirmStep] = useState<boolean>(false);
   const [handedOffToSmsApp, setHandedOffToSmsApp] = useState<boolean>(false);
@@ -51,6 +60,7 @@ export const InvoiceSmsModal: React.FC<InvoiceSmsModalProps> = ({
     setPhoneInput(preNormalized);
     setAllowOverrideRegisteredPhone(false);
     setMessageText(initialMessage);
+    setSelectedFormat(1);
     setValidationError(null);
     setShowConfirmStep(false);
     setHandedOffToSmsApp(false);
@@ -235,9 +245,47 @@ export const InvoiceSmsModal: React.FC<InvoiceSmsModalProps> = ({
           {/* Editable SMS Message Preview */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <label className="font-bold text-slate-800 text-xs">
-                SMS Preview (Editable — 1 Item per Line):
-              </label>
+              <div className="space-y-1">
+                <label className="font-bold text-slate-800 text-xs">
+                  SMS Preview (Editable):
+                </label>
+                {mode === 'sales' && (
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const activeRows = rows ?? rowsRef?.current ?? [];
+                        const newText = generateSalesInvoiceSmsText(activeRows, 1);
+                        setSelectedFormat(1);
+                        setMessageText(newText);
+                      }}
+                      className={`px-2 py-0.5 rounded border font-bold text-[10px] cursor-pointer transition-colors ${
+                        selectedFormat === 1
+                          ? 'bg-indigo-600 text-white border-indigo-700'
+                          : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
+                      }`}
+                    >
+                      Format 1 (Details)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const activeRows = rows ?? rowsRef?.current ?? [];
+                        const newText = generateSalesInvoiceSmsText(activeRows, 2);
+                        setSelectedFormat(2);
+                        setMessageText(newText);
+                      }}
+                      className={`px-2 py-0.5 rounded border font-bold text-[10px] cursor-pointer transition-colors ${
+                        selectedFormat === 2
+                          ? 'bg-emerald-600 text-white border-emerald-700'
+                          : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      Format 2 (Qty = Item)
+                    </button>
+                  </div>
+                )}
+              </div>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"

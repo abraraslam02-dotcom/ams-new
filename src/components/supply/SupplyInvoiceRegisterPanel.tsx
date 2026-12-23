@@ -17,6 +17,8 @@ import {
   Layers,
   AlertTriangle,
   Lock,
+  RotateCcw,
+  DollarSign,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import type {
@@ -25,6 +27,7 @@ import type {
   InvoiceSupplySettings,
   EligibleSupplyInvoice,
   AutoSupplyGroupPreview,
+  InvoiceSupplyRefGroup,
   InvoiceSupplyRegisterRow,
   InvoiceSupplyDetail,
 } from '../../types/supply';
@@ -34,6 +37,9 @@ import {
   type BatchPrintMode,
 } from './SupplyInvoiceBatchPrintModal';
 import { SalesPrintModal } from '../sales/SalesPrintModal';
+import { InvoiceSupplyFinalizeModal } from './InvoiceSupplyFinalizeModal';
+import { InvoiceSupplyReturnModal } from './InvoiceSupplyReturnModal';
+import { InvoiceSupplyRecoveryModal } from './InvoiceSupplyRecoveryModal';
 
 interface SupplyInvoiceRegisterPanelProps {
   towns: TownRecord[];
@@ -78,6 +84,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
 
   // Core Register & Settings State
   const [supplies, setSupplies] = useState<InvoiceSupplyRegisterRow[]>([]);
+  const [supplyRefGroups, setSupplyRefGroups] = useState<InvoiceSupplyRefGroup[]>([]);
   const [supplySettings, setSupplySettings] = useState<InvoiceSupplySettings | null>(null);
   const [deliverymen, setDeliverymen] = useState<Array<{ id: number; name: string; mobile?: string }>>([]);
 
@@ -102,10 +109,12 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
   const [manFilterTownId, setManFilterTownId] = useState('');
   const [manFilterCustomerId, setManFilterCustomerId] = useState('');
   const [manFilterInvoiceNo, setManFilterInvoiceNo] = useState('');
+  const [manFilterSupplyRef, setManFilterSupplyRef] = useState('');
   const [manFilterSupplyStatus, setManFilterSupplyStatus] = useState<'UNASSIGNED' | 'ALL' | 'ASSIGNED'>('UNASSIGNED');
   const [manEligible, setManEligible] = useState<EligibleSupplyInvoice[]>([]);
   const [manLoading, setManLoading] = useState(false);
   const [manSelectedIds, setManSelectedIds] = useState<number[]>([]);
+  const [manSupplyNo, setManSupplyNo] = useState('');
   const [manSupplyDate, setManSupplyDate] = useState(today);
   const [manTownId, setManTownId] = useState('');
   const [manTownNameCustom, setManTownNameCustom] = useState('');
@@ -120,6 +129,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
   const [autoFromDate, setAutoFromDate] = useState(today);
   const [autoToDate, setAutoToDate] = useState(today);
   const [autoTownId, setAutoTownId] = useState('');
+  const [autoGroupBy, setAutoGroupBy] = useState<'town' | 'supply_ref'>('town');
   const [autoVanNo, setAutoVanNo] = useState('');
   const [autoDeliveryPersonName, setAutoDeliveryPersonName] = useState('');
   const [autoDeliveryPersonId, setAutoDeliveryPersonId] = useState<number | null>(null);
@@ -165,6 +175,82 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
   const [cancelReason, setCancelReason] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
 
+  // Finalize, Return & Recovery Modals State
+  const [finalizeTarget, setFinalizeTarget] = useState<InvoiceSupplyDetail | null>(null);
+  const [returnTarget, setReturnTarget] = useState<{ supply: InvoiceSupplyDetail; invoice?: Record<string, any> | null } | null>(null);
+  const [recoveryTarget, setRecoveryTarget] = useState<{ supply: InvoiceSupplyDetail; invoice?: Record<string, any> | null } | null>(null);
+
+  // Quick Handlers for Return, Recovery, Finalize, Reopen, and Void Recovery
+  const [confirmCancelRecId, setConfirmCancelRecId] = useState<number | null>(null);
+
+  const handleOpenFinalize = async (row: InvoiceSupplyRegisterRow | InvoiceSupplyDetail) => {
+    try {
+      const res = await api.getInvoiceSupplyDetail(row.id);
+      if (res.supply) {
+        setFinalizeTarget(res.supply);
+      }
+    } catch (err: unknown) {
+      setBanner({ type: 'error', msg: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleOpenQuickReturn = async (row: InvoiceSupplyRegisterRow | InvoiceSupplyDetail) => {
+    try {
+      const res = await api.getInvoiceSupplyDetail(row.id);
+      if (res.supply) {
+        setReturnTarget({ supply: res.supply });
+      }
+    } catch (err: unknown) {
+      setBanner({ type: 'error', msg: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleOpenQuickRecovery = async (row: InvoiceSupplyRegisterRow | InvoiceSupplyDetail) => {
+    try {
+      const res = await api.getInvoiceSupplyDetail(row.id);
+      if (res.supply) {
+        setRecoveryTarget({ supply: res.supply });
+      }
+    } catch (err: unknown) {
+      setBanner({ type: 'error', msg: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleCancelRecovery = async (supplyId: number, recoveryId: number) => {
+    setActionBusy(true);
+    try {
+      const res = await api.cancelInvoiceSupplyRecovery(supplyId, recoveryId);
+      if (res.supply) {
+        setDetailData(res.supply);
+      }
+      setConfirmCancelRecId(null);
+      await loadRegisterAndSettings();
+      onRefreshCore?.();
+      setBanner({ type: 'success', msg: 'Recovery receipt cancelled and ledger balances reversed.' });
+    } catch (err: unknown) {
+      setBanner({ type: 'error', msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleUnfinalize = async (supplyId: number) => {
+    setActionBusy(true);
+    try {
+      const res = await api.unfinalizeInvoiceSupply(supplyId);
+      if (res.supply) {
+        setDetailData(res.supply);
+        await loadRegisterAndSettings();
+        onRefreshCore?.();
+        setBanner({ type: 'success', msg: `Supply ${res.supply.supply_no} reopened to Draft.` });
+      }
+    } catch (err: unknown) {
+      setBanner({ type: 'error', msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   // Printing Modals
   const [batchPrintState, setBatchPrintState] = useState<{
     isOpen: boolean;
@@ -202,7 +288,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
   const loadRegisterAndSettings = useCallback(async () => {
     setLoading(true);
     try {
-      const [regRes, setRes, dmRes] = await Promise.all([
+      const [regRes, setRes, dmRes, refGrpRes] = await Promise.all([
         api.getInvoiceSupplies({
           from_date: regFromDate || undefined,
           to_date: regToDate || undefined,
@@ -212,8 +298,10 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
         }),
         api.getInvoiceSupplySettings(),
         api.getDeliverymen({ status: 'Active' }).catch(() => ({ deliverymen: [] })),
+        api.getInvoiceSupplyRefGroups().catch(() => ({ groups: [] })),
       ]);
       setSupplies(regRes.supplies || []);
+      setSupplyRefGroups(refGrpRes.groups || []);
       const s: InvoiceSupplySettings | null = setRes.settings || null;
       setSupplySettings(s);
       if (s) {
@@ -243,6 +331,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
     town_id?: string;
     customer_id?: string;
     invoice_number?: string;
+    supply_ref?: string;
     supply_status?: 'UNASSIGNED' | 'ALL' | 'ASSIGNED';
   }) => {
     setManLoading(true);
@@ -252,6 +341,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
       const fTown = overrides?.town_id !== undefined ? overrides.town_id : manFilterTownId;
       const fCust = overrides?.customer_id !== undefined ? overrides.customer_id : manFilterCustomerId;
       const fInv = overrides?.invoice_number !== undefined ? overrides.invoice_number : manFilterInvoiceNo;
+      const fSupRef = overrides?.supply_ref !== undefined ? overrides.supply_ref : manFilterSupplyRef;
       const fStat = overrides?.supply_status !== undefined ? overrides.supply_status : manFilterSupplyStatus;
 
       const res = await api.getEligibleSupplyInvoices({
@@ -260,18 +350,23 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
         town_id: fTown || undefined,
         customer_id: fCust || undefined,
         invoice_number: fInv.trim() || undefined,
+        supply_ref: fSupRef.trim() || undefined,
         supply_status: fStat,
       });
       setManEligible(res.invoices || []);
+      return res.invoices || [];
     } catch (err: any) {
       setBanner({ type: 'error', msg: err?.message || 'Failed to load eligible invoices.' });
+      return [];
     } finally {
       setManLoading(false);
     }
-  }, [manFilterFrom, manFilterTo, manFilterTownId, manFilterCustomerId, manFilterInvoiceNo, manFilterSupplyStatus]);
+  }, [manFilterFrom, manFilterTo, manFilterTownId, manFilterCustomerId, manFilterInvoiceNo, manFilterSupplyRef, manFilterSupplyStatus]);
 
   const openManualCreator = useCallback(() => {
     setManSelectedIds([]);
+    setManSupplyNo('');
+    setManFilterSupplyRef('');
     setManSupplyDate(today);
     setManTownId('');
     setManTownNameCustom('');
@@ -286,10 +381,46 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
       town_id: manFilterTownId,
       customer_id: manFilterCustomerId,
       invoice_number: manFilterInvoiceNo,
+      supply_ref: '',
       supply_status: 'UNASSIGNED',
     });
     setManFilterSupplyStatus('UNASSIGNED');
   }, [loadManualEligibleInvoices, manFilterCustomerId, manFilterFrom, manFilterInvoiceNo, manFilterTo, manFilterTownId, today]);
+
+  const openManualCreatorFromSupplyRef = useCallback(async (grp: InvoiceSupplyRefGroup) => {
+    const preIds = grp.invoices
+      .filter((inv) => !inv.supply_id)
+      .map((inv) => Number(inv.invoice_id));
+    setManFilterFrom('');
+    setManFilterTo('');
+    setManFilterTownId('');
+    setManFilterCustomerId('');
+    setManFilterInvoiceNo('');
+    setManFilterSupplyRef(grp.supply_ref);
+    setManFilterSupplyStatus('UNASSIGNED');
+    setManSelectedIds(preIds);
+    setManSupplyDate(today);
+    setManTownId(grp.town_id ? String(grp.town_id) : '');
+    setManTownNameCustom(grp.town_id ? '' : grp.town_name || '');
+    const alreadyUsed = supplies.some(
+      (s) => String(s.supply_no || '').trim().toLowerCase() === grp.supply_ref.toLowerCase()
+    );
+    setManSupplyNo(alreadyUsed ? '' : grp.supply_ref);
+    setManVanNo('');
+    setManDeliveryPersonName('');
+    setManDeliveryPersonId(null);
+    setManRemarks(`From Sales Supply Ref: ${grp.supply_ref}`);
+    setManualOpen(true);
+    await loadManualEligibleInvoices({
+      from_date: '',
+      to_date: '',
+      town_id: '',
+      customer_id: '',
+      invoice_number: '',
+      supply_ref: grp.supply_ref,
+      supply_status: 'UNASSIGNED',
+    });
+  }, [loadManualEligibleInvoices, supplies, today]);
 
   const openAutoGenerator = useCallback(() => {
     setAutoGroups([]);
@@ -393,6 +524,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
         manSelectionSummary.selectedTownText;
 
       const res = await api.createManualInvoiceSupply({
+        supply_no: manSupplyNo.trim() || undefined,
         supply_date: manSupplyDate || today,
         town_id: effectiveTownId,
         town_name: effectiveTownName,
@@ -430,6 +562,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
         van_number: autoVanNo.trim() || undefined,
         delivery_person_id: autoDeliveryPersonId,
         delivery_person_name: autoDeliveryPersonName.trim() || undefined,
+        group_by: autoGroupBy,
       });
       const groups: AutoSupplyGroupPreview[] = res.groups || [];
       setAutoGroups(groups);
@@ -502,14 +635,23 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
         delivery_person_id: autoDeliveryPersonId,
         delivery_person_name: autoDeliveryPersonName.trim(),
         remarks: autoRemarks.trim(),
-        groups: chosenGroups.map((g) => ({
-          town_id: g.town_id,
-          town_name: g.town_name,
-          van_number: g.van_number,
-          delivery_person_id: g.delivery_person_id,
-          delivery_person_name: g.delivery_person_name,
-          invoice_ids: g.invoices.map((i) => Number(i.invoice_id)),
-        })),
+        groups: chosenGroups.map((g) => {
+          const proposedRef = String(g.supply_ref || '').trim();
+          const canUseRefAsSupplyNo =
+            proposedRef &&
+            !supplies.some(
+              (s) => String(s.supply_no || '').trim().toLowerCase() === proposedRef.toLowerCase()
+            );
+          return {
+            supply_no: canUseRefAsSupplyNo ? proposedRef : undefined,
+            town_id: g.town_id,
+            town_name: g.town_name,
+            van_number: g.van_number,
+            delivery_person_id: g.delivery_person_id,
+            delivery_person_name: g.delivery_person_name,
+            invoice_ids: g.invoices.map((i) => Number(i.invoice_id)),
+          };
+        }),
       });
       const createdNos = (res.supplies || []).map((s: any) => s.supply_no).join(', ');
       setAutoOpen(false);
@@ -565,6 +707,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
       detailData.dispatch_status !== 'Dispatched' &&
       detailData.status !== 'Dispatched' &&
       detailData.status !== 'Delivered' &&
+      detailData.status !== 'Finalized' &&
       detailData.status !== 'Cancelled'
     );
   }, [detailData]);
@@ -834,6 +977,57 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
         </div>
       )}
 
+      {/* Sales Invoice Supply References Ready for Town Supply */}
+      {supplyRefGroups.length > 0 && (
+        <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="w-4 h-4 text-indigo-700" />
+              <span className="text-xs font-bold text-indigo-950">
+                Sales Invoice Supply References Ready for Town Supply ({supplyRefGroups.length})
+              </span>
+              <span className="text-[11px] text-indigo-700">
+                Tagged on Sales Invoices and not yet added to a Town Supply sheet
+              </span>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+            {supplyRefGroups.map((grp) => (
+              <div
+                key={grp.supply_ref}
+                className="bg-white border border-indigo-200 rounded-lg p-2.5 flex items-center justify-between gap-2 shadow-2xs"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-indigo-100 text-indigo-900">
+                      {grp.supply_ref}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-800 truncate">
+                      {grp.town_name || 'Unassigned Town'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-600 mt-1 flex flex-wrap gap-2">
+                    <span>
+                      <strong>{grp.total_invoices}</strong> Inv ({grp.invoice_from === grp.invoice_to ? grp.invoice_from : `${grp.invoice_from}–${grp.invoice_to}`})
+                    </span>
+                    <span className="font-mono font-bold text-emerald-700">
+                      {formatMoney(grp.total_amount)}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void openManualCreatorFromSupplyRef(grp)}
+                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  Make Town Supply
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Filter Bar & Supply Register Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="p-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-end gap-2.5">
@@ -879,6 +1073,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
             >
               <option value="ALL">All Statuses</option>
               <option value="Draft">Draft</option>
+              <option value="Finalized">Finalized</option>
               <option value="Dispatched">Dispatched</option>
               <option value="Delivered">Delivered</option>
               <option value="Cancelled">Cancelled</option>
@@ -931,14 +1126,15 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                 <th className="px-3 py-2.5 text-left whitespace-nowrap">Supply Date</th>
                 <th className="px-3 py-2.5 text-left">Town</th>
                 <th className="px-3 py-2.5 text-left whitespace-nowrap">Van Number</th>
-                <th className="px-3 py-2.5 text-left whitespace-nowrap">Delivery Person</th>
-                <th className="px-3 py-2.5 text-left whitespace-nowrap">Invoice From</th>
-                <th className="px-3 py-2.5 text-left whitespace-nowrap">Invoice To</th>
-                <th className="px-3 py-2.5 text-right whitespace-nowrap">Total Invoices</th>
-                <th className="px-3 py-2.5 text-right whitespace-nowrap">Total Customers</th>
-                <th className="px-3 py-2.5 text-right whitespace-nowrap">Total Amount</th>
-                <th className="px-3 py-2.5 text-left whitespace-nowrap">Dispatch Status</th>
-                <th className="px-3 py-2.5 text-left whitespace-nowrap">Delivery Status</th>
+                <th className="px-3 py-2.5 text-left whitespace-nowrap">Delivery / Salesman</th>
+                <th className="px-3 py-2.5 text-left whitespace-nowrap">Invoices (From–To)</th>
+                <th className="px-3 py-2.5 text-right whitespace-nowrap">Invoices</th>
+                <th className="px-3 py-2.5 text-right whitespace-nowrap">Gross Amount</th>
+                <th className="px-3 py-2.5 text-right whitespace-nowrap">Returns (Rs.)</th>
+                <th className="px-3 py-2.5 text-right whitespace-nowrap font-bold text-indigo-950">Net Delivered</th>
+                <th className="px-3 py-2.5 text-right whitespace-nowrap font-bold text-emerald-800">Paid & Rec.</th>
+                <th className="px-3 py-2.5 text-right whitespace-nowrap font-bold text-rose-800">Balance Due</th>
+                <th className="px-3 py-2.5 text-center whitespace-nowrap">Status</th>
                 <th className="px-3 py-2.5 text-right whitespace-nowrap">Actions</th>
               </tr>
             </thead>
@@ -946,14 +1142,14 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
               {loading && supplies.length === 0 ? (
                 Array.from({ length: 4 }).map((_, idx) => (
                   <tr key={idx} className="animate-pulse">
-                    <td colSpan={13} className="px-3 py-3 text-slate-400">
+                    <td colSpan={14} className="px-3 py-3 text-slate-400">
                       Loading Supply Register...
                     </td>
                   </tr>
                 ))
               ) : supplies.length === 0 ? (
                 <tr>
-                  <td colSpan={13} className="px-6 py-10 text-center text-slate-500">
+                  <td colSpan={14} className="px-6 py-10 text-center text-slate-500">
                     <p className="font-semibold text-slate-700 mb-1">
                       No Invoice Supplies found matching your criteria.
                     </p>
@@ -980,10 +1176,16 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                 </tr>
               ) : (
                 supplies.map((row) => {
+                  const isFinalized = row.status === 'Finalized';
                   const isCancelled = row.status === 'Cancelled';
                   const isDispatched = row.dispatch_status === 'Dispatched' || row.status === 'Dispatched';
                   const isDelivered = row.delivery_status === 'Delivered' || row.status === 'Delivered';
-                  const canEditDraft = !isDispatched && !isDelivered && !isCancelled;
+                  const canEditDraft = !isDispatched && !isDelivered && !isCancelled && !isFinalized;
+
+                  const retAmt = Number(row.total_return_amount || 0);
+                  const netDelivered = Number(row.net_final_amount ?? Math.max(0, row.total_amount - retAmt));
+                  const recAmt = Number(row.total_effective_collected ?? row.total_recovered_amount ?? row.total_paid ?? 0);
+                  const remBal = Number(row.remaining_balance ?? Math.max(0, netDelivered - recAmt));
 
                   return (
                     <tr key={row.id} className="hover:bg-slate-50 transition-colors">
@@ -1009,50 +1211,59 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                         {row.van_number || '—'}
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap text-slate-700">
-                        {row.delivery_person_name || '—'}
+                        {row.salesman_name || row.delivery_person_name || '—'}
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap font-mono text-slate-700">
-                        {row.invoice_from || '—'}
-                      </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap font-mono text-slate-700">
-                        {row.invoice_to || '—'}
+                        {row.invoice_from && row.invoice_to
+                          ? `${row.invoice_from} … ${row.invoice_to}`
+                          : row.invoice_from || '—'}
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold text-slate-900">
                         {row.total_invoices}
                       </td>
-                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700">
-                        {row.total_customers}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold text-slate-900">
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-800 font-semibold">
                         {formatMoney(row.total_amount)}
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap font-semibold">
-                        <span
-                          className={
-                            isCancelled
-                              ? 'text-rose-700'
-                              : isDispatched || isDelivered
-                              ? 'text-emerald-700'
-                              : 'text-amber-700'
-                          }
-                        >
-                          {row.dispatch_status}
-                        </span>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums">
+                        {retAmt > 0 ? (
+                          <span className="text-amber-800 font-bold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                            - {formatMoney(retAmt)}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap font-semibold">
-                        <span
-                          className={
-                            isCancelled
-                              ? 'text-rose-700'
-                              : isDelivered
-                              ? 'text-emerald-700'
-                              : isDispatched
-                              ? 'text-amber-700'
-                              : 'text-slate-600'
-                          }
-                        >
-                          {row.delivery_status}
-                        </span>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums font-black text-indigo-950">
+                        {formatMoney(netDelivered)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold text-emerald-700">
+                        {formatMoney(recAmt)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums font-bold text-rose-700">
+                        {formatMoney(remBal)}
+                      </td>
+                      <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                        {isFinalized ? (
+                          <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold text-[10px] border border-indigo-200">
+                            Finalized
+                          </span>
+                        ) : isDelivered ? (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[10px] border border-emerald-200">
+                            Delivered
+                          </span>
+                        ) : isDispatched ? (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px] border border-amber-200">
+                            Dispatched
+                          </span>
+                        ) : isCancelled ? (
+                          <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px] border border-rose-200">
+                            Cancelled
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-bold text-[10px] border border-slate-200">
+                            Draft
+                          </span>
+                        )}
                       </td>
                       <td className="px-3 py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
@@ -1103,7 +1314,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                               Dispatch
                             </button>
                           )}
-                          {isDispatched && !isDelivered && !isCancelled && (
+                          {isDispatched && !isDelivered && !isCancelled && !isFinalized && (
                             <button
                               type="button"
                               onClick={() => setDeliverTarget(row)}
@@ -1114,7 +1325,50 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                               Deliver
                             </button>
                           )}
-                          {!isDelivered && !isCancelled && (
+                          {!isCancelled && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenQuickReturn(row)}
+                                title="Record Return on this Supply"
+                                className="px-2 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Return
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenQuickRecovery(row)}
+                                title="Collect Recovery Payment"
+                                className="px-2 py-1 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <DollarSign className="w-3 h-3" />
+                                Collect
+                              </button>
+                            </>
+                          )}
+                          {!isFinalized && !isCancelled && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenFinalize(row)}
+                              title="Finalize Supply: reconcile returns & collections"
+                              className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer shadow-xs"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              Finalize
+                            </button>
+                          )}
+                          {isFinalized && (
+                            <button
+                              type="button"
+                              onClick={() => handleUnfinalize(row.id)}
+                              title="Reopen finalized supply back to Draft"
+                              className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                            >
+                              Reopen
+                            </button>
+                          )}
+                          {!isDelivered && !isCancelled && !isFinalized && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1163,7 +1417,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
             </div>
 
             {/* Filters Bar */}
-            <div className="p-3 bg-slate-50 border-b border-slate-200 grid grid-cols-2 sm:grid-cols-7 gap-2 items-end">
+            <div className="p-3 bg-slate-50 border-b border-slate-200 grid grid-cols-2 sm:grid-cols-8 gap-2 items-end">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">From Date</label>
                 <input
@@ -1223,6 +1477,16 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                 />
               </div>
               <div>
+                <label className="block text-[11px] font-semibold text-indigo-700 mb-1">Invoice Supply Ref</label>
+                <input
+                  type="text"
+                  value={manFilterSupplyRef}
+                  onChange={(e) => setManFilterSupplyRef(e.target.value)}
+                  placeholder="SUP-..."
+                  className="w-full px-2 py-1.5 text-xs font-mono border border-indigo-300 rounded bg-white"
+                />
+              </div>
+              <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">Supply Status</label>
                 <select
                   value={manFilterSupplyStatus}
@@ -1237,7 +1501,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
               <div className="flex gap-1.5">
                 <button
                   type="button"
-                  onClick={() => loadManualEligibleInvoices()}
+                  onClick={() => void loadManualEligibleInvoices()}
                   className="flex-1 px-3 py-1.5 rounded bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
                 >
                   Apply
@@ -1322,6 +1586,11 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                           </td>
                           <td className="px-3 py-2 font-mono font-bold text-slate-900">
                             {inv.invoice_number}
+                            {inv.invoice_supply_ref && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold">
+                                Ref: {inv.invoice_supply_ref}
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-2 tabular-nums text-slate-600">
                             {formatAppDate(inv.invoice_date)}
@@ -1398,7 +1667,20 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-semibold text-indigo-700 mb-1">
+                    Supply No (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={manSupplyNo}
+                    onChange={(e) => setManSupplyNo(e.target.value)}
+                    placeholder={supplySettings?.preview_next_no || 'SUP-001'}
+                    title="Leave blank to auto-assign the next Supply Number"
+                    className="w-full px-2.5 py-1.5 text-xs font-mono font-bold border border-indigo-300 rounded-lg bg-white"
+                  />
+                </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 mb-1">Supply Date *</label>
                   <input
@@ -1521,7 +1803,18 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
             </div>
 
             {/* Criteria Row */}
-            <div className="p-3 bg-slate-50 border-b border-slate-200 grid grid-cols-2 sm:grid-cols-7 gap-2.5 items-end">
+            <div className="p-3 bg-slate-50 border-b border-slate-200 grid grid-cols-2 sm:grid-cols-8 gap-2.5 items-end">
+              <div>
+                <label className="block text-[11px] font-semibold text-indigo-700 mb-1">Group By</label>
+                <select
+                  value={autoGroupBy}
+                  onChange={(e) => setAutoGroupBy(e.target.value as 'town' | 'supply_ref')}
+                  className="w-full px-2 py-1.5 text-xs font-bold border border-indigo-300 rounded bg-white text-indigo-950"
+                >
+                  <option value="town">Town (Route)</option>
+                  <option value="supply_ref">Invoice Supply Ref</option>
+                </select>
+              </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700 mb-1">From Date</label>
                 <input
@@ -1651,6 +1944,11 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                                 }
                               />
                               <span>Town: {grp.town_name}</span>
+                              {grp.supply_ref && (
+                                <span className="font-mono px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[11px]">
+                                  Ref: {grp.supply_ref}
+                                </span>
+                              )}
                               <span className="font-normal text-slate-500">·</span>
                               <span className="font-mono text-slate-700 font-semibold">
                                 {grp.invoice_from === grp.invoice_to
@@ -1937,6 +2235,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                     )}
                     {(detailData.dispatch_status === 'Dispatched' || detailData.status === 'Dispatched') &&
                       detailData.status !== 'Delivered' &&
+                      detailData.status !== 'Finalized' &&
                       detailData.status !== 'Cancelled' && (
                         <button
                           type="button"
@@ -1946,7 +2245,64 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                           Mark Delivered
                         </button>
                       )}
-                    {detailData.status !== 'Delivered' && detailData.status !== 'Cancelled' && (
+
+                    {/* Returns & Collections actions */}
+                    {detailData.status !== 'Cancelled' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setReturnTarget({ supply: detailData })}
+                          className="px-3 py-1.5 rounded border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          title="Record customer returns against this supply"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
+                          Record Return
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRecoveryTarget({ supply: detailData })}
+                          className="px-3 py-1.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          title="Record payment recovery from customer"
+                        >
+                          <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+                          Collect Payment
+                        </button>
+                      </>
+                    )}
+
+                    {/* Finalize / Unfinalize actions */}
+                    {detailData.status !== 'Cancelled' && (
+                      detailData.status === 'Finalized' ? (
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-2.5 py-1 rounded bg-emerald-100 border border-emerald-300 text-emerald-800 text-xs font-bold flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            Finalized {detailData.finalized_at ? `(${formatAppDate(detailData.finalized_at)})` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleUnfinalize(detailData.id)}
+                            className="px-2.5 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
+                            title="Reopen supply for edits or corrections"
+                          >
+                            Reopen Supply
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenFinalize(detailData)}
+                          className="px-3.5 py-1.5 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold flex items-center gap-1 shadow-sm cursor-pointer"
+                          title="Reconcile invoices, verify returns, enter collections, and finalize supply"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Finalize Supply
+                        </button>
+                      )
+                    )}
+
+                    {detailData.status !== 'Delivered' &&
+                      detailData.status !== 'Finalized' &&
+                      detailData.status !== 'Cancelled' && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1961,68 +2317,91 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                   </div>
                 </div>
 
-                {/* Locked Warning after Dispatch */}
+                {/* Locked Warning after Dispatch / Finalize */}
                 {!isDetailEditable && (
                   <div className="p-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs text-slate-700 flex items-center gap-2">
                     <Lock className="w-4 h-4 shrink-0 text-slate-500" />
                     <span>
-                      Supply status is <strong>{detailData.status}</strong>. Direct draft edits and invoice additions/removals are locked to protect dispatch integrity
-                      {detailData.status !== 'Delivered' && detailData.status !== 'Cancelled'
+                      Supply status is <strong>{detailData.status}</strong>. Direct draft edits and invoice additions/removals are locked
+                      {detailData.status === 'Finalized'
+                        ? ' because this supply is officially finalized. Click Reopen Supply above to make adjustments.'
+                        : detailData.status !== 'Delivered' && detailData.status !== 'Cancelled'
                         ? ' — use Cancel Supply if a controlled reversal is required.'
                         : '.'}
                     </span>
                   </div>
                 )}
 
-                {/* Section G: 10-Metric Supply Summary Grid */}
-                <div className="border border-slate-200 rounded-xl p-3 bg-white">
-                  <h4 className="text-xs font-bold text-slate-800 mb-2.5">Supply Summary</h4>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
-                    <div className="border-b sm:border-b-0 pb-2 sm:pb-0">
-                      <div className="text-[11px] text-slate-500">Total Invoices</div>
+                {/* Section G: Supply Reconciliation & Financial Summary Grid */}
+                <div className="border border-slate-200 rounded-xl p-3 bg-white space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold text-slate-800">Supply Summary & Reconciliation</h4>
+                    <span className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                      detailData.status === 'Finalized'
+                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                        : detailData.status === 'Dispatched'
+                        ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}>
+                      Status: {detailData.status}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
+                    <div className="border-b sm:border-b-0 pb-1 sm:pb-0">
+                      <div className="text-[11px] text-slate-500">Invoices</div>
                       <div className="font-mono tabular-nums font-bold text-slate-900 text-sm">
                         {detailData.total_invoices}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500">Total Sales</div>
+                      <div className="text-[11px] text-slate-500">Gross Supply Value</div>
                       <div className="font-mono tabular-nums font-bold text-slate-900 text-sm">
-                        {formatMoney(detailData.total_sales ?? detailData.total_amount)}
+                        {formatMoney(detailData.total_supply_amount ?? detailData.total_sales ?? detailData.total_amount)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500">Total Paid Amount</div>
-                      <div className="font-mono tabular-nums font-bold text-emerald-700 text-sm">
-                        {formatMoney(detailData.total_paid)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-slate-500">Total Outstanding</div>
+                      <div className="text-[11px] text-slate-500">Customer Returns</div>
                       <div className="font-mono tabular-nums font-bold text-rose-700 text-sm">
-                        {formatMoney(detailData.total_outstanding)}
+                        {Number(detailData.total_return_amount || 0) > 0 ? `-${formatMoney(detailData.total_return_amount)}` : 'Rs. 0.00'}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500">Total Customers</div>
+                      <div className="text-[11px] text-slate-500">Net Delivered</div>
                       <div className="font-mono tabular-nums font-bold text-slate-900 text-sm">
-                        {detailData.total_customers}
+                        {formatMoney(detailData.net_final_amount ?? (Number(detailData.total_amount || 0) - Number(detailData.total_return_amount || 0)))}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500">Total Items / Quantities</div>
-                      <div className="font-mono tabular-nums font-bold text-slate-900 text-sm">
-                        {Number(detailData.total_items_qty || 0).toLocaleString()}
+                      <div className="text-[11px] text-slate-500">Paid & Recovered</div>
+                      <div className="font-mono tabular-nums font-bold text-emerald-700 text-sm">
+                        {formatMoney(detailData.total_effective_collected ?? detailData.total_recovered_amount ?? detailData.total_paid ?? 0)}
                       </div>
                     </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500">Remaining Balance</div>
+                      <div className="font-mono tabular-nums font-bold text-rose-700 text-sm">
+                        {formatMoney(
+                          detailData.remaining_balance ??
+                            Math.max(
+                              0,
+                              Number(detailData.net_final_amount ?? detailData.total_amount ?? 0) -
+                                Number(detailData.total_effective_collected ?? detailData.total_recovered_amount ?? detailData.total_paid ?? 0)
+                            )
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 text-xs">
                     <div>
                       <div className="text-[11px] text-slate-500">Town</div>
-                      <div className="font-semibold text-slate-900 mt-0.5">
+                      <div className="font-semibold text-slate-900 mt-0.5 truncate">
                         {detailData.town_name || '—'}
                       </div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-500">Van / Delivery Person</div>
-                      <div className="font-semibold text-slate-900 mt-0.5">
+                      <div className="font-semibold text-slate-900 mt-0.5 truncate">
                         {detailData.van_number || '—'} · {detailData.delivery_person_name || '—'}
                       </div>
                     </div>
@@ -2035,7 +2414,7 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                     <div>
                       <div className="text-[11px] text-slate-500">Delivery Status</div>
                       <div className="font-bold text-slate-900 mt-0.5">
-                        {detailData.delivery_status}
+                        {detailData.delivery_status || 'Pending'}
                       </div>
                     </div>
                   </div>
@@ -2150,16 +2529,16 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                       <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-[11px]">
                         <tr>
                           <th className="px-3 py-2 text-center w-10">Pick</th>
-                          <th className="px-3 py-2 text-left">Supply Seq</th>
+                          <th className="px-3 py-2 text-left">Seq</th>
                           <th className="px-3 py-2 text-left">Invoice No</th>
                           <th className="px-3 py-2 text-left">Invoice Date</th>
                           <th className="px-3 py-2 text-left">Customer</th>
                           <th className="px-3 py-2 text-left">Town</th>
-                          <th className="px-3 py-2 text-right">Qty</th>
-                          <th className="px-3 py-2 text-right">Net Total</th>
-                          <th className="px-3 py-2 text-right">Paid</th>
+                          <th className="px-3 py-2 text-right">Gross Total</th>
+                          <th className="px-3 py-2 text-right">Returns</th>
+                          <th className="px-3 py-2 text-right">Delivered Net</th>
+                          <th className="px-3 py-2 text-right">Recovered</th>
                           <th className="px-3 py-2 text-right">Balance</th>
-                          <th className="px-3 py-2 text-left">Status</th>
                           <th className="px-3 py-2 text-right">Actions</th>
                         </tr>
                       </thead>
@@ -2167,6 +2546,10 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                         {detailData.invoices.map((inv) => {
                           const invId = Number(inv.invoice_id || inv.id);
                           const isSelected = Number(selectedDetailInvoiceId) === invId;
+                          const retAmt = Number(inv.returned_amount || 0);
+                          const netDelivered = Number(inv.net_billed_amount ?? Math.max(0, Number(inv.net_total || 0) - retAmt));
+                          const recAmt = Number(inv.effective_collected ?? inv.recovered_amount ?? inv.paid_amount ?? 0);
+                          const remDue = Number(inv.remaining_due ?? Math.max(0, netDelivered - recAmt));
                           return (
                             <tr
                               key={invId}
@@ -2192,19 +2575,25 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                               </td>
                               <td className="px-3 py-2 font-medium text-slate-800">{inv.customer_name}</td>
                               <td className="px-3 py-2 text-slate-700">{inv.resolved_town_name || '—'}</td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums">
-                                {Number(inv.total_items_qty || 0)}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums font-bold">
+                              <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900">
                                 {formatMoney(inv.net_total)}
                               </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums text-emerald-700">
-                                {formatMoney(inv.paid_amount)}
+                              <td className="px-3 py-2 text-right font-mono tabular-nums">
+                                {retAmt > 0 ? (
+                                  <span className="font-bold text-rose-700">-{formatMoney(retAmt)}</span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
                               </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums text-rose-700">
-                                {formatMoney(inv.balance_amount)}
+                              <td className="px-3 py-2 text-right font-mono tabular-nums font-bold text-slate-900">
+                                {formatMoney(netDelivered)}
                               </td>
-                              <td className="px-3 py-2 font-semibold">{inv.payment_status}</td>
+                              <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-emerald-700">
+                                {recAmt > 0 ? formatMoney(recAmt) : <span className="text-slate-400">Rs. 0.00</span>}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono tabular-nums font-bold text-rose-700">
+                                {formatMoney(remDue)}
+                              </td>
                               <td className="px-3 py-2 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                                 <div className="inline-flex items-center gap-1">
                                   <button
@@ -2215,6 +2604,30 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                                   >
                                     Print
                                   </button>
+
+                                  {detailData.status !== 'Cancelled' && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => setReturnTarget({ supply: detailData, invoice: inv })}
+                                        title="Record customer return on this invoice"
+                                        className="px-2 py-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer"
+                                      >
+                                        <RotateCcw className="w-3 h-3 text-rose-600" />
+                                        Return
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setRecoveryTarget({ supply: detailData, invoice: inv })}
+                                        title="Collect cash or bank payment for this invoice"
+                                        className="px-2 py-1 rounded border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer"
+                                      >
+                                        <DollarSign className="w-3 h-3 text-emerald-600" />
+                                        Collect
+                                      </button>
+                                    </>
+                                  )}
+
                                   {isDetailEditable && detailData.invoices.length > 1 && (
                                     confirmRemoveInvoiceId === invId ? (
                                       <button
@@ -2245,6 +2658,175 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
                     </table>
                   </div>
                 </div>
+
+                {/* Section: Customer Returns Linked to this Supply */}
+                {detailData.returns && detailData.returns.length > 0 && (
+                  <div className="border border-rose-200 rounded-xl overflow-hidden bg-white shadow-xs">
+                    <div className="px-3.5 py-2 bg-rose-50 border-b border-rose-200 flex items-center justify-between">
+                      <span className="text-xs font-bold text-rose-900 flex items-center gap-1.5">
+                        <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
+                        Customer Returns Recorded on this Supply ({detailData.returns.length})
+                      </span>
+                      <span className="text-xs font-bold text-rose-700 font-mono">
+                        Total Returned: {formatMoney(detailData.total_return_amount || 0)}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto max-h-56">
+                      <table className="w-full text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-[11px]">
+                          <tr>
+                            <th className="px-3 py-1.5 text-left">Return No</th>
+                            <th className="px-3 py-1.5 text-left">Invoice No</th>
+                            <th className="px-3 py-1.5 text-left">Date</th>
+                            <th className="px-3 py-1.5 text-left">Customer</th>
+                            <th className="px-3 py-1.5 text-left">Condition / Restock</th>
+                            <th className="px-3 py-1.5 text-left">Remarks</th>
+                            <th className="px-3 py-1.5 text-right">Items</th>
+                            <th className="px-3 py-1.5 text-right">Total Amount</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {detailData.returns.map((ret) => {
+                            const hasQuarantined =
+                              ret.items?.some(
+                                (i: Record<string, any>) =>
+                                  i.restock_status === 'quarantine_damaged' ||
+                                  i.restock_status === 'quarantined' ||
+                                  i.restock_status === 'Damaged'
+                              ) || ret.action_type === 'quarantine';
+                            const itemQty =
+                              ret.items?.reduce(
+                                (s: number, it: Record<string, any>) =>
+                                  s + Number(it.return_pack_qty || it.pack_quantity || it.quantity || 0),
+                                0
+                              ) ||
+                              ret.item_count ||
+                              ret.items?.length ||
+                              0;
+                            const retTotalAmt =
+                              ret.total_refund_amount ?? ret.net_total ?? ret.total_amount ?? 0;
+                            const invNo = ret.original_invoice_number || ret.invoice_number || '—';
+
+                            return (
+                              <tr key={ret.id} className="hover:bg-rose-50/30">
+                                <td className="px-3 py-1.5 font-mono font-bold text-rose-800">{ret.return_number}</td>
+                                <td className="px-3 py-1.5 font-mono text-slate-700">{invNo}</td>
+                                <td className="px-3 py-1.5 text-slate-600 tabular-nums">{formatAppDate(ret.return_date)}</td>
+                                <td className="px-3 py-1.5 text-slate-800 font-medium">{ret.customer_name || '—'}</td>
+                                <td className="px-3 py-1.5">
+                                  <span
+                                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                      hasQuarantined
+                                        ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                        : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                    }`}
+                                  >
+                                    {hasQuarantined ? 'Quarantine / Damaged' : 'Restocked'}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-1.5 text-slate-600 max-w-xs truncate">
+                                  {ret.remarks || ret.return_reason || '—'}
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono text-slate-700">
+                                  {itemQty}
+                                </td>
+                                <td className="px-3 py-1.5 text-right font-mono font-bold text-rose-700">
+                                  {formatMoney(retTotalAmt)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* Section: Recoveries & Cash Collected on this Supply */}
+                {detailData.recoveries && detailData.recoveries.length > 0 && (
+                  <div className="border border-emerald-200 rounded-xl overflow-hidden bg-white shadow-xs">
+                    <div className="px-3.5 py-2 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between">
+                      <span className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
+                        <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+                        Cash & Bank Recoveries Collected on this Supply ({detailData.recoveries.length})
+                      </span>
+                      <span className="text-xs font-bold text-emerald-700 font-mono">
+                        Total Collected: {formatMoney(detailData.total_recovered_amount || 0)}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto max-h-56">
+                      <table className="w-full text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-[11px]">
+                          <tr>
+                            <th className="px-3 py-1.5 text-left">Voucher No</th>
+                            <th className="px-3 py-1.5 text-left">Invoice No</th>
+                            <th className="px-3 py-1.5 text-left">Date</th>
+                            <th className="px-3 py-1.5 text-left">Customer</th>
+                            <th className="px-3 py-1.5 text-left">Payment Mode</th>
+                            <th className="px-3 py-1.5 text-left">Remarks</th>
+                            <th className="px-3 py-1.5 text-right">Amount Collected</th>
+                            <th className="px-3 py-1.5 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {detailData.recoveries.map((rec) => {
+                            const voucherNo =
+                              rec.recovery_receipt_number || rec.receipt_number || rec.voucher_no || `REC-${rec.id}`;
+                            const partyName = rec.party_name || rec.customer_name || '—';
+                            const payMode = rec.payment_method || rec.payment_mode || 'Cash';
+                            const recAmount = rec.recovery_amount ?? rec.amount ?? 0;
+                            const isSettled = Number(rec.is_settled || 0) === 1;
+
+                            return (
+                              <tr key={rec.id} className="hover:bg-emerald-50/30">
+                                <td className="px-3 py-1.5 font-mono font-bold text-emerald-800">{voucherNo}</td>
+                                <td className="px-3 py-1.5 font-mono text-slate-700">{rec.invoice_number || '—'}</td>
+                                <td className="px-3 py-1.5 text-slate-600 tabular-nums">{formatAppDate(rec.recovery_date)}</td>
+                                <td className="px-3 py-1.5 text-slate-800 font-medium">{partyName}</td>
+                                <td className="px-3 py-1.5 font-semibold text-slate-700 capitalize">{payMode}</td>
+                                <td className="px-3 py-1.5 text-slate-600 max-w-xs truncate">{rec.remarks || '—'}</td>
+                                <td className="px-3 py-1.5 text-right font-mono font-bold text-emerald-700">
+                                  {formatMoney(recAmount)}
+                                </td>
+                                <td className="px-3 py-1.5 text-right">
+                                  {isSettled ? (
+                                    <span className="text-[10px] font-semibold text-slate-400">Settled</span>
+                                  ) : confirmCancelRecId === rec.id ? (
+                                    <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={actionBusy}
+                                        onClick={() => handleCancelRecovery(detailData.id, rec.id)}
+                                        className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                                      >
+                                        Confirm Void
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmCancelRecId(null)}
+                                        className="px-1.5 py-0.5 rounded border border-slate-300 text-[10px] cursor-pointer"
+                                      >
+                                        No
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmCancelRecId(rec.id)}
+                                      className="px-2 py-0.5 rounded border border-rose-200 text-rose-700 hover:bg-rose-50 text-[10px] font-semibold cursor-pointer"
+                                    >
+                                      Void
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
 
                 {/* Audit History */}
                 <div className="border border-slate-200 rounded-xl overflow-hidden">
@@ -2629,6 +3211,62 @@ export const SupplyInvoiceRegisterPanel: React.FC<SupplyInvoiceRegisterPanelProp
             </div>
           </div>
         </div>
+      )}
+
+      {/* Finalize Supply Modal */}
+      {finalizeTarget && (
+        <InvoiceSupplyFinalizeModal
+          supply={finalizeTarget}
+          onClose={() => setFinalizeTarget(null)}
+          onSuccess={(upd) => {
+            setFinalizeTarget(null);
+            setDetailData(upd);
+            loadRegisterAndSettings();
+            onRefreshCore?.();
+            setBanner({
+              type: 'success',
+              msg: `Supply ${upd.supply_no} finalized successfully.`,
+            });
+          }}
+        />
+      )}
+
+      {/* Record Return Modal */}
+      {returnTarget && (
+        <InvoiceSupplyReturnModal
+          supply={returnTarget.supply}
+          targetInvoice={returnTarget.invoice}
+          onClose={() => setReturnTarget(null)}
+          onSuccess={(upd) => {
+            setReturnTarget(null);
+            setDetailData(upd);
+            loadRegisterAndSettings();
+            onRefreshCore?.();
+            setBanner({
+              type: 'success',
+              msg: `Customer return recorded against Supply ${upd.supply_no}.`,
+            });
+          }}
+        />
+      )}
+
+      {/* Record Recovery / Payment Modal */}
+      {recoveryTarget && (
+        <InvoiceSupplyRecoveryModal
+          supply={recoveryTarget.supply}
+          targetInvoice={recoveryTarget.invoice}
+          onClose={() => setRecoveryTarget(null)}
+          onSuccess={(upd) => {
+            setRecoveryTarget(null);
+            setDetailData(upd);
+            loadRegisterAndSettings();
+            onRefreshCore?.();
+            setBanner({
+              type: 'success',
+              msg: `Payment collection saved for Supply ${upd.supply_no}.`,
+            });
+          }}
+        />
       )}
 
       {/* Batch & Summary Print Modal */}

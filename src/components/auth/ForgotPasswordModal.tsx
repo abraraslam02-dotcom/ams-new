@@ -11,7 +11,6 @@ import {
   CheckCircle2,
   AlertCircle,
   RefreshCw,
-  HelpCircle,
 } from 'lucide-react';
 import { api } from '../../services/api';
 
@@ -146,30 +145,63 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden flex flex-col">
+    <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-200">
+      <div
+        className="rounded-2xl shadow-2xl border w-full max-w-md overflow-hidden flex flex-col"
+        style={{
+          background: 'var(--app-surface)',
+          borderColor: 'var(--app-border)',
+        }}
+      >
         {/* Header */}
-        <div className="bg-slate-900 px-6 py-4 flex items-center justify-between text-white border-b border-slate-800">
+        <div
+          className="px-6 py-4 flex items-center justify-between border-b"
+          style={{
+            background: 'var(--app-surface-alt)',
+            borderColor: 'var(--app-divider)',
+            color: 'var(--app-text)',
+          }}
+        >
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-400">
+            <div
+              className="w-9 h-9 rounded-xl border flex items-center justify-center"
+              style={{
+                background: 'var(--app-primary-soft)',
+                borderColor: 'var(--app-primary-border)',
+                color: 'var(--app-primary)',
+              }}
+            >
               <KeyRound className="w-5 h-5" />
             </div>
             <div>
               <h3 className="font-bold text-sm tracking-tight">Password Recovery</h3>
-              <p className="text-[11px] text-slate-400">Super Admin Email Verification System</p>
+              <p className="text-[11px]" style={{ color: 'var(--app-text-subtle)' }}>
+                Super Admin Email Verification System
+              </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-black/5 transition-colors cursor-pointer"
+            style={{ color: 'var(--app-text-muted)' }}
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Notice Bar */}
-        <div className="bg-emerald-50 border-b border-emerald-100 px-5 py-2.5 flex items-start gap-2.5 text-xs text-emerald-900">
-          <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+        <div
+          className="border-b px-5 py-2.5 flex items-start gap-2.5 text-xs"
+          style={{
+            background: 'var(--app-primary-soft)',
+            borderColor: 'var(--app-primary-border)',
+            color: 'var(--app-text)',
+          }}
+        >
+          <ShieldCheck
+            className="w-4 h-4 shrink-0 mt-0.5"
+            style={{ color: 'var(--app-primary)' }}
+          />
           <div className="leading-relaxed text-[11.5px]">
             For medical store security, verification codes are dispatched automatically to the registered Super Admin.
           </div>
@@ -194,7 +226,10 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
           {step === 'request' ? (
             <form onSubmit={handleRequestCode} className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                <label
+                  className="block text-xs font-bold mb-1.5"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Enter Username or Registered Email <span className="text-rose-500">*</span>
                 </label>
                 <div className="relative">
@@ -204,12 +239,20 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="Enter username or email"
                     required
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 font-medium"
+                    className="w-full px-3.5 py-2.5 rounded-xl border text-xs font-medium focus:outline-none focus:ring-2"
+                    style={{
+                      background: 'var(--app-surface-alt)',
+                      borderColor: 'var(--app-border-strong)',
+                      color: 'var(--app-text)',
+                    }}
                     autoFocus
                   />
-                  <Mail className="w-4 h-4 text-slate-400 absolute right-3.5 top-3" />
+                  <Mail
+                    className="w-4 h-4 absolute right-3.5 top-3"
+                    style={{ color: 'var(--app-text-subtle)' }}
+                  />
                 </div>
-                <p className="text-[11px] text-slate-400 mt-1.5">
+                <p className="text-[11px] mt-1.5" style={{ color: 'var(--app-text-subtle)' }}>
                   A 6-digit one-time code will be dispatched to the Super Admin's email address.
                 </p>
               </div>
@@ -218,14 +261,23 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-xl border text-xs font-semibold hover:bg-[var(--app-surface-hover)] transition-colors cursor-pointer"
+                  style={{
+                    borderColor: 'var(--app-border)',
+                    color: 'var(--app-text-muted)',
+                  }}
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={loading}
-                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer shadow-sm shadow-emerald-600/20 disabled:opacity-50"
+                  style={{
+                    background:
+                      'linear-gradient(135deg, var(--app-primary) 0%, var(--app-primary-2) 100%)',
+                    color: 'var(--app-primary-text)',
+                  }}
+                  className="px-5 py-2 rounded-xl hover:opacity-95 text-xs font-bold transition-opacity flex items-center gap-2 cursor-pointer shadow-sm disabled:opacity-50"
                 >
                   {loading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
                   <span>Generate Verification Code</span>
@@ -235,16 +287,29 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
             </form>
           ) : (
             <form onSubmit={handleResetPassword} className="space-y-4">
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs text-slate-700 space-y-1">
-                <div className="flex items-center justify-between font-semibold text-[11px] text-slate-500">
+              <div
+                className="p-3 rounded-xl border text-xs space-y-1"
+                style={{
+                  background: 'var(--app-surface-alt)',
+                  borderColor: 'var(--app-border)',
+                  color: 'var(--app-text)',
+                }}
+              >
+                <div
+                  className="flex items-center justify-between font-semibold text-[11px]"
+                  style={{ color: 'var(--app-text-muted)' }}
+                >
                   <span>DISPATCHED TO SUPER ADMIN</span>
-                  <div className="flex items-center gap-1 text-emerald-700 font-mono font-bold">
-                    <Clock className="w-3 h-3 text-emerald-600" />
+                  <div
+                    className="flex items-center gap-1 font-mono font-bold"
+                    style={{ color: 'var(--app-primary)' }}
+                  >
+                    <Clock className="w-3 h-3" />
                     <span>{formatTime(secondsRemaining)}</span>
                   </div>
                 </div>
-                <div className="font-bold text-slate-900">{maskedAdminEmail}</div>
-                <p className="text-[11px] text-slate-500">
+                <div className="font-bold">{maskedAdminEmail}</div>
+                <p className="text-[11px]" style={{ color: 'var(--app-text-subtle)' }}>
                   Please contact your Super Admin to obtain the 6-digit code.
                 </p>
               </div>
@@ -259,7 +324,10 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
               )}
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label
+                  className="block text-xs font-bold mb-1"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   6-Digit Verification Code <span className="text-rose-500">*</span>
                 </label>
                 <input
@@ -269,13 +337,21 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                   onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
                   placeholder="e.g. 123456"
                   required
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-center tracking-[0.3em] font-mono text-base font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
+                  className="w-full px-3.5 py-2.5 rounded-xl border text-center tracking-[0.3em] font-mono text-base font-bold focus:outline-none focus:ring-2"
+                  style={{
+                    background: 'var(--app-surface-alt)',
+                    borderColor: 'var(--app-border-strong)',
+                    color: 'var(--app-text)',
+                  }}
                   autoFocus
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label
+                  className="block text-xs font-bold mb-1"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   New Password <span className="text-rose-500">*</span>
                 </label>
                 <div className="relative">
@@ -285,12 +361,18 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="Minimum 6 characters"
                     required
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 pr-10 font-medium"
+                    className="w-full px-3.5 py-2.5 rounded-xl border text-xs pr-10 font-medium focus:outline-none focus:ring-2"
+                    style={{
+                      background: 'var(--app-surface-alt)',
+                      borderColor: 'var(--app-border-strong)',
+                      color: 'var(--app-text)',
+                    }}
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    className="absolute right-3 top-2.5 cursor-pointer"
+                    style={{ color: 'var(--app-text-subtle)' }}
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -298,7 +380,10 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label
+                  className="block text-xs font-bold mb-1"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Confirm New Password <span className="text-rose-500">*</span>
                 </label>
                 <input
@@ -307,7 +392,12 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Re-enter new password"
                   required
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 font-medium"
+                  className="w-full px-3.5 py-2.5 rounded-xl border text-xs font-medium focus:outline-none focus:ring-2"
+                  style={{
+                    background: 'var(--app-surface-alt)',
+                    borderColor: 'var(--app-border-strong)',
+                    color: 'var(--app-text)',
+                  }}
                 />
               </div>
 
@@ -315,14 +405,20 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setStep('request')}
-                  className="text-xs text-slate-500 hover:text-slate-800 font-medium cursor-pointer"
+                  className="text-xs font-medium hover:underline cursor-pointer"
+                  style={{ color: 'var(--app-text-muted)' }}
                 >
                   ← Resend or change username
                 </button>
                 <button
                   type="submit"
                   disabled={loading || secondsRemaining === 0}
-                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer shadow-sm shadow-emerald-600/20 disabled:opacity-50"
+                  style={{
+                    background:
+                      'linear-gradient(135deg, var(--app-primary) 0%, var(--app-primary-2) 100%)',
+                    color: 'var(--app-primary-text)',
+                  }}
+                  className="px-5 py-2 rounded-xl hover:opacity-95 text-xs font-bold transition-opacity flex items-center gap-2 cursor-pointer shadow-sm disabled:opacity-50"
                 >
                   {loading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
                   <span>Save New Password</span>

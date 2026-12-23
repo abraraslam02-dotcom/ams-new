@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { api } from '../../services/api';
+import { offlineStorage } from '../../services/offlineStorage';
 import {
   findExactBarcodeOrCodeMatch,
   prepareItemIndex,
@@ -40,7 +41,6 @@ import { UrduSalesInvoicePrintModal } from './UrduSalesInvoicePrintModal';
 import { SalesDsrReportModal } from './SalesDsrReportModal';
 import { NumericInput } from '../common/NumericInput';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
-import { SimpleSyncStatusBar } from '../common/SimpleSyncStatusBar';
 import { ItemListSelectionModal } from '../common/ItemListSelectionModal';
 import { DuplicateItemConfirmModal } from '../common/DuplicateItemConfirmModal';
 import { VariantPickerModal } from '../common/VariantPickerModal';
@@ -101,12 +101,49 @@ import {
   Eye,
   ArrowLeft,
   MessageSquare,
+  ShoppingBag,
+  FileClock,
 } from 'lucide-react';
 import { exportSalesInvoicesToExcel } from '../../utils/invoiceExcelExport';
 import { InvoiceSmsModal } from '../common/InvoiceSmsModal';
 import { generateSalesInvoiceSmsText } from '../../utils/invoiceSms';
 
 const ACTIVE_DRAFT_STORAGE_KEY = 'ams_active_sales_invoice_draft_v2';
+const SALES_LOCAL_DRAFTS_KEY = 'ams_sales_multi_drafts_v1';
+
+interface LocalSalesDraftSnapshot {
+  localId: string;
+  savedAt: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  customerAccountId: number;
+  customerName: string;
+  buyerName: string;
+  supplyNumber: string;
+  salesmanId: number | null;
+  salesman: string;
+  deliverymanId: number | null;
+  deliverymanName: string;
+  deliveryStatus: string;
+  deliveryCharges: number;
+  deliveryNotes: string;
+  invoiceType: SalesInvoiceType;
+  paymentMode: SalesPaymentMode;
+  invoiceDiscountPercent: number;
+  invoiceDiscountAmount: number;
+  customerFilerStatus: 'Filer' | 'Non-Filer' | 'Exempt';
+  advanceTaxApplicable: boolean;
+  advanceTaxRate: number;
+  isTaxOverridden: boolean;
+  taxOverrideReason: string;
+  paidAmountInput: string;
+  paidAmountManuallyEdited: boolean;
+  allowNegativeStock: boolean;
+  remarks: string;
+  rows: DatasheetRow[];
+  netTotal: number;
+  itemCount: number;
+}
 
 function round2(val: unknown): number {
   const n = Number(val);
@@ -340,21 +377,32 @@ function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRo
     gross > 0 ? round2(Math.min(gross, seq.discount_amount + offerFixedDisc)) : seq.discount_amount;
   const taxableAmt = round2(gross - totalDiscAmt);
   const resolvedTax = resolveItemTaxConfig({
+    tax_mode: row.tax_mode,
     tax_type: row.tax_type,
     tax_value: row.tax_value,
     tax_percent: row.tax_percent,
+    further_tax_percent: row.further_tax_percent,
   });
-  // CRITICAL TAX RULE: If Customer.TaxExempted = TRUE, SalesTax = 0; otherwise Tax is calculated on ORIGINAL gross BEFORE discounts
+  // CRITICAL TAX RULE: If Customer.TaxExempted = TRUE, SalesTax = 0
   const taxAmt = isTaxExempt
     ? 0
     : calculateLineTax({
         grossAmount: gross,
         quantity,
+        bonusQuantity,
         looseQuantity: isSyrup ? 0 : looseQty,
         unitsPerPack,
+        discountAmount: totalDiscAmt,
+        retailPrice: Number(row.retail_price_ref || 0),
+        tradePrice: Number(row.wholesale_price_ref || row.unit_price || 0),
+        purchasePrice:
+          Number(row.weighted_avg_pack_cost ?? row.lastPurchaseCostRate ?? 0) ||
+          Number(row.saved_cost_price_per_unit || 0) * Math.max(1, unitsPerPack),
+        taxMode: resolvedTax.tax_mode,
         taxType: resolvedTax.tax_type,
         taxValue: resolvedTax.tax_value,
         taxPercent: resolvedTax.tax_percent,
+        furtherTaxPercent: resolvedTax.further_tax_percent,
       });
   const lineTotal = round2(gross + taxAmt - totalDiscAmt);
 
@@ -378,9 +426,11 @@ function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRo
     discount_amount: totalDiscAmt,
     offer_fixed_discount_amount: offerFixedDisc,
     taxable_amount: taxableAmt,
+    tax_mode: resolvedTax.tax_mode,
     tax_type: resolvedTax.tax_type,
     tax_value: resolvedTax.tax_value,
     tax_percent: resolvedTax.tax_percent,
+    further_tax_percent: resolvedTax.further_tax_percent,
     tax_amount: taxAmt,
     line_total: lineTotal,
   };
@@ -392,7 +442,9 @@ interface SalesInvoiceDatasheetProps {
   onDraftItemsStateChange?: (hasItems: boolean) => void;
   onNavigateToSalesReturn?: () => void;
   onNavigateToSalesHistory?: () => void;
+  onOpenPurchase?: () => void;
   onBackToDashboard?: () => void;
+  enableHandCarry?: boolean;
 }
 
 export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
@@ -400,7 +452,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   onClearResume,
   onDraftItemsStateChange,
   onNavigateToSalesHistory,
+  onOpenPurchase,
   onBackToDashboard,
+  enableHandCarry = false,
 }) => {
   const { user } = useAuth();
   // Header State
@@ -415,12 +469,49 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const [customerAccountId, setCustomerAccountId] = useState<number>(0);
   const [customerSearchText, setCustomerSearchText] = useState<string>('');
   const [buyerName, setBuyerName] = useState<string>('');
+  const STICKY_SUPPLY_NO_KEY = 'ams_sticky_sales_supply_no';
+  const [supplyNumber, setSupplyNumber] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STICKY_SUPPLY_NO_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const handleSupplyNumberChange = (val: string) => {
+    setSupplyNumber(val);
+    try {
+      if (val.trim()) {
+        localStorage.setItem(STICKY_SUPPLY_NO_KEY, val);
+      } else {
+        localStorage.removeItem(STICKY_SUPPLY_NO_KEY);
+      }
+    } catch {}
+  };
+  const [supplyRefOptions, setSupplyRefOptions] = useState<{
+    nextSupplyNo: string;
+    references: Array<{
+      supply_number: string;
+      invoice_count: number;
+      unassigned_count: number;
+      total_amount: number;
+      town_name: string;
+      latest_date: string;
+      supply_master_id?: number | null;
+      dispatch_status?: string | null;
+    }>;
+  }>({ nextSupplyNo: 'SUP-001', references: [] });
 
   // Salesman & Deliveryman State (Strictly Separate)
   const [salesmenList, setSalesmenList] = useState<SalesmanRecord[]>([]);
   const [salesmanId, setSalesmanId] = useState<number | null>(null);
   const [salesman, setSalesman] = useState<string>('Counter Pharmacist');
   const [salesmanFilterText, setSalesmanFilterText] = useState<string>('');
+
+  const [isHandCarry, setIsHandCarry] = useState<boolean>(false);
+  const [handCarryPersonType, setHandCarryPersonType] = useState<'Salesman' | 'Medical Representative' | 'Supplier'>('Salesman');
+  const [handCarryPersonId, setHandCarryPersonId] = useState<number | null>(null);
+  const [mrList, setMrList] = useState<Array<any>>([]);
+  const [suppliersList, setSuppliersList] = useState<Array<any>>([]);
 
   const [deliverymenList, setDeliverymenList] = useState<DeliverymanRecord[]>([]);
   const [deliverymanId, setDeliverymanId] = useState<number | null>(null);
@@ -571,6 +662,24 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const [selectedCompanyFilter, setSelectedCompanyFilter] = useState<string>('');
   const [heldInvoices, setHeldInvoices] = useState<SalesInvoiceRecord[]>([]);
   const [pendingInvoices, setPendingInvoices] = useState<SalesInvoiceRecord[]>([]);
+  const [localSalesDrafts, setLocalSalesDrafts] = useState<LocalSalesDraftSnapshot[]>(() => {
+    try {
+      const raw = localStorage.getItem(SALES_LOCAL_DRAFTS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const persistLocalSalesDrafts = useCallback((next: LocalSalesDraftSnapshot[]) => {
+    setLocalSalesDrafts(next);
+    try {
+      localStorage.setItem(SALES_LOCAL_DRAFTS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -631,6 +740,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const salesSearchListRef = useRef<HTMLDivElement | null>(null);
   const salesAccessGridScrollRef = useRef<HTMLDivElement | null>(null);
   const salesSearchPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const salesSearchNavOriginRef = useRef<'keyboard' | 'mouse'>('keyboard');
+  const isInteractingWithSearchDropdownRef = useRef<boolean>(false);
+  const [rowDropdownPos, setRowDropdownPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
   const searchHighlightIdxRef = useRef<number>(0);
   const searchResultsRef = useRef<FastSearchItem[]>([]);
   const searchRequestIdRef = useRef(0);
@@ -704,6 +821,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const customerLedgerReqIdRef = useRef<number>(0);
   const [showHeldDrawer, setShowHeldDrawer] = useState<boolean>(false);
   const [showPendingDrawer, setShowPendingDrawer] = useState<boolean>(false);
+  const [showDraftsDrawer, setShowDraftsDrawer] = useState<boolean>(false);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState<boolean>(false);
 
   // Find & Edit Existing Invoice Modal State
@@ -749,6 +867,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const isResumingRef = useRef<boolean>(false);
   const submittingRef = useRef<boolean>(false);
   const barcodeLookupInFlightRef = useRef<boolean>(false);
+  const archiveCurrentToDraftRef = useRef<
+    () => Promise<{ archived: boolean; invoiceNo?: string; target?: 'draft' | 'pending' | 'held' }>
+  >(async () => ({ archived: false }));
 
   useEffect(() => {
     editingSaleIdRef.current = editingSaleId;
@@ -827,6 +948,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     await refreshHeldInvoices();
   }, [refreshHeldInvoices]);
 
+  const openDraftsDrawer = useCallback(() => {
+    setShowDraftsDrawer(true);
+  }, []);
+
   useEffect(() => {
     const onSyncDone = () => {
       refreshHeldInvoices();
@@ -838,7 +963,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   // Load initial reference data + restore draft from localStorage
   const loadReferenceData = useCallback(async () => {
     try {
-      const [accountsRes, taxRes, nextNumRes, fastItemsRes, heldRes, smRes, dmRes, settingsRes] =
+      const [accountsRes, taxRes, nextNumRes, fastItemsRes, heldRes, smRes, dmRes, settingsRes, supplyRefsRes, mrRes] =
         await Promise.all([
           api.getAccounts({ status: 'Active', includeCounts: false }).catch(() => ({ accounts: [], data: [] })),
           api.getAdvanceTaxSettings().catch(() => ({ settings: null })),
@@ -851,7 +976,20 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           api.getSalesmen({ status: 'Active' }).catch(() => ({ data: [] })),
           api.getDeliverymen({ status: 'Active' }).catch(() => ({ data: [] })),
           api.getCompanySettings().catch(() => null),
+          api.getSalesSupplyReferences().catch(() => ({ nextSupplyNo: 'SUP-001', references: [] })),
+          api.getMedicalRepresentatives().catch(() => ({ data: [] })),
         ]);
+
+      const supList = (accountsRes?.accounts || accountsRes?.data || []).filter((a: any) =>
+        ['Supplier', 'Customer & Supplier'].includes(a.account_group)
+      );
+      setSuppliersList(supList);
+      setMrList(mrRes?.data || mrRes?.representatives || mrRes || []);
+
+      setSupplyRefOptions({
+        nextSupplyNo: String(supplyRefsRes?.nextSupplyNo || 'SUP-001'),
+        references: Array.isArray(supplyRefsRes?.references) ? supplyRefsRes.references : [],
+      });
 
       if (settingsRes?.data) {
         if (settingsRes.data.store_name) {
@@ -914,18 +1052,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         return;
       }
 
-      // Restore unsaved same-day draft from localStorage if present with at least one active item and not resuming a specific DB invoice
+      // Restore unsaved active draft from localStorage even across reloads or calendar day changes
       const todayIso = getPakistanDateISO();
       const savedDraftRaw = localStorage.getItem(ACTIVE_DRAFT_STORAGE_KEY);
       if (savedDraftRaw) {
         try {
           const parsed = JSON.parse(savedDraftRaw);
-          const draftDate = String(parsed?.savedDate || parsed?.invoiceDate || '').trim();
-          const isStaleOrDbBacked =
-            !parsed ||
-            Boolean(parsed.editingSaleId) ||
-            draftDate !== todayIso ||
-            String(parsed.invoiceDate || '').trim() !== todayIso;
+          const isStaleOrDbBacked = !parsed || Boolean(parsed.editingSaleId);
           if (isStaleOrDbBacked) {
             localStorage.removeItem(ACTIVE_DRAFT_STORAGE_KEY);
           } else if (
@@ -935,9 +1068,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             setEditingSaleId(null);
             setEditingSaleStatus(null);
             setInvoiceNumber(nextNumRes.nextInvoiceNumber);
-            setInvoiceDate(todayIso);
+            setInvoiceDate(String(parsed.invoiceDate || todayIso));
             setCustomerAccountId(Number(parsed.customerAccountId || 0));
             setBuyerName(String(parsed.buyerName || ''));
+            setSupplyNumber(String(parsed.supplyNumber || ''));
             setSalesmanId(parsed.salesmanId || (activeSalesmen[0]?.id ?? null));
             setSalesman(parsed.salesman || activeSalesmen[0]?.name || 'Counter Pharmacist');
             setDeliverymanId(parsed.deliverymanId || null);
@@ -1562,6 +1696,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       invoiceDate,
       customerAccountId,
       buyerName,
+      supplyNumber,
       salesmanId,
       salesman,
       deliverymanId,
@@ -1592,6 +1727,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     invoiceDate,
     customerAccountId,
     buyerName,
+    supplyNumber,
     salesmanId,
     salesman,
     deliverymanId,
@@ -1623,6 +1759,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       try {
         isResumingRef.current = true;
         setErrorMsg(null);
+        // Auto-save currently active unposted invoice to Draft before switching to another invoice
+        if (editingSaleIdRef.current !== idToResume) {
+          await archiveCurrentToDraftRef.current().catch(() => ({ archived: false }));
+        }
         setShowSearchDropdown(false);
         setActiveSearchRowIdx(null);
         setPendingDuplicatePrompt(null);
@@ -1649,6 +1789,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         setCustomerAccountId(Number(inv.customer_account_id || 0));
         setCustomerSearchText('');
         setBuyerName(String(inv.buyer_name || ''));
+        setSupplyNumber(String(inv.supply_no || inv.supply_number || ''));
         setSalesmanId(inv.salesman_id ? Number(inv.salesman_id) : null);
         setSalesman(String(inv.salesman || 'Counter Pharmacist'));
         setDeliverymanId(inv.deliveryman_id ? Number(inv.deliveryman_id) : null);
@@ -1715,6 +1856,45 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               catMatch?.thumbnail_url ||
               catMatch?.image_url ||
               null;
+            const resolvedUnitsPerPack = Math.max(
+              1,
+              Number(line.units_per_pack || catVariant?.units_per_pack || catMatch?.units_per_pack || 1)
+            );
+            const resolvedWac =
+              catVariant?.weighted_avg_pack_cost ??
+              catMatch?.weighted_avg_pack_cost ??
+              (line.weighted_avg_pack_cost !== undefined &&
+              line.weighted_avg_pack_cost !== null &&
+              Number(line.weighted_avg_pack_cost) > 0
+                ? Number(line.weighted_avg_pack_cost)
+                : null);
+            const resolvedPprice =
+              catVariant?.effective_purchase_price ??
+              catMatch?.purchase_price ??
+              (line.effective_purchase_price !== undefined &&
+              line.effective_purchase_price !== null &&
+              Number(line.effective_purchase_price) > 0
+                ? Number(line.effective_purchase_price)
+                : line.purchase_price !== undefined &&
+                  line.purchase_price !== null &&
+                  Number(line.purchase_price) > 0
+                ? Number(line.purchase_price)
+                : null);
+            const resolvedSavedUnitCost =
+              line.cost_price_per_unit !== undefined &&
+              line.cost_price_per_unit !== null &&
+              Number(line.cost_price_per_unit) > 0
+                ? Number(line.cost_price_per_unit)
+                : null;
+            const resolvedLastPurchaseRaw =
+              (Number(line.last_purchase_price || 0) > 0 ? Number(line.last_purchase_price) : null) ??
+              (Number(line.applicable_pack_cost || 0) > 0 ? Number(line.applicable_pack_cost) : null) ??
+              (Number(resolvedWac || 0) > 0 ? Number(resolvedWac) : null) ??
+              (Number(resolvedPprice || 0) > 0 ? Number(resolvedPprice) : null) ??
+              (resolvedSavedUnitCost !== null ? resolvedSavedUnitCost * resolvedUnitsPerPack : null);
+            const resolvedBatches =
+              Array.isArray(line.batches) && line.batches.length > 0 ? line.batches : variantBatches;
+
             return recalcRow({
               row_id: `row_${line.id || Math.random().toString(36).slice(2, 6)}`,
               item_id: Number(line.item_id || line.itemId || 0),
@@ -1729,11 +1909,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               item_name: String(line.item_name || catMatch?.item_name || 'Medicine Item'),
               item_name_urdu: String(line.item_name_urdu || catMatch?.item_name_urdu || ''),
               packing: String(line.packing || catVariant?.effective_packing || catMatch?.packing || '1x1'),
-              strips_per_box: catMatch?.strips_per_box || 1,
+              strips_per_box: Number(line.strips_per_box || catMatch?.strips_per_box || 1),
               units_per_strip:
-                Number(catMatch?.tablets_per_strip || catMatch?.units_per_strip) ||
-                Number(line.units_per_pack || 1),
-              units_per_pack: Number(line.units_per_pack || catVariant?.units_per_pack || catMatch?.units_per_pack || 1),
+                Number(line.units_per_strip || catMatch?.tablets_per_strip || catMatch?.units_per_strip) ||
+                resolvedUnitsPerPack,
+              units_per_pack: resolvedUnitsPerPack,
               batch_number: String(
                 line.batch_number ||
                   catVariant?.default_batch?.batch_number ||
@@ -1785,44 +1965,40 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               gross_amount: Number(line.gross_amount || 0),
               taxable_amount: Number(line.taxable_amount || 0),
               ...resolveItemTaxConfig({
+                tax_mode: line.tax_mode ?? catVariant?.effective_tax_mode ?? catMatch?.tax_mode,
                 tax_type: line.tax_type ?? catVariant?.effective_tax_type ?? catMatch?.tax_type,
                 tax_value: line.tax_value ?? line.tax_percent ?? catVariant?.effective_tax_value ?? catMatch?.tax_value ?? 0,
                 tax_percent: line.tax_percent ?? catVariant?.effective_tax_percent ?? catMatch?.tax_percent ?? 0,
+                further_tax_percent: line.further_tax_percent ?? catVariant?.effective_further_tax_percent ?? catMatch?.further_tax_percent ?? 0,
               }),
               tax_amount: Number(line.tax_amount || 0),
               line_total: Number(line.line_total || 0),
               remarks: String(line.remarks || ''),
-              retail_price_ref: Number(catVariant?.effective_retail_price ?? catMatch?.retail_price ?? line.unit_price ?? 0),
+              retail_price_ref: Number(
+                catVariant?.effective_retail_price ??
+                  catMatch?.retail_price ??
+                  line.retail_price_ref ??
+                  line.unit_price ??
+                  0
+              ),
               wholesale_price_ref: Number(
-                catVariant?.effective_wholesale_price ?? catMatch?.wholesale_price ?? line.unit_price ?? 0
+                catVariant?.effective_wholesale_price ??
+                  catMatch?.wholesale_price ??
+                  line.wholesale_price_ref ??
+                  line.unit_price ??
+                  0
               ),
               lastPurchaseCostRate:
-                (catVariant?.weighted_avg_pack_cost ??
-                  catMatch?.weighted_avg_pack_cost ??
-                  catVariant?.effective_purchase_price ??
-                  catMatch?.purchase_price)
-                  ? round2(
-                      catVariant?.weighted_avg_pack_cost ??
-                        catMatch?.weighted_avg_pack_cost ??
-                        catVariant?.effective_purchase_price ??
-                        catMatch?.purchase_price
-                    )
+                resolvedLastPurchaseRaw && resolvedLastPurchaseRaw > 0
+                  ? round2(resolvedLastPurchaseRaw)
                   : null,
               weighted_avg_pack_cost:
-                (catVariant?.weighted_avg_pack_cost ?? catMatch?.weighted_avg_pack_cost ?? null) !== null &&
-                Number(catVariant?.weighted_avg_pack_cost ?? catMatch?.weighted_avg_pack_cost ?? 0) > 0
-                  ? Number(catVariant?.weighted_avg_pack_cost ?? catMatch?.weighted_avg_pack_cost)
-                  : null,
+                resolvedWac !== null && Number(resolvedWac) > 0 ? Number(resolvedWac) : null,
               item_pprice:
-                Number(catVariant?.effective_purchase_price ?? catMatch?.purchase_price ?? 0) > 0
-                  ? Number(catVariant?.effective_purchase_price ?? catMatch?.purchase_price)
+                resolvedPprice !== null && Number(resolvedPprice) > 0
+                  ? Number(resolvedPprice)
                   : null,
-              saved_cost_price_per_unit:
-                line.cost_price_per_unit !== undefined &&
-                line.cost_price_per_unit !== null &&
-                Number(line.cost_price_per_unit) > 0
-                  ? Number(line.cost_price_per_unit)
-                  : null,
+              saved_cost_price_per_unit: resolvedSavedUnitCost,
               saved_fifo_batches_json: line.fifo_batches_json
                 ? String(line.fifo_batches_json)
                 : null,
@@ -1847,13 +2023,49 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   Number(line.bonus_quantity || 0) > 0 &&
                   Number(line.unit_price || 0) === 0
               ),
-              batches: variantBatches,
+              batches: resolvedBatches,
               isRateManuallyEdited: true,
               isLooseRateManuallyEdited: true,
               rateSuggestionSource: 'manual',
             }, resumedIsExempt);
           });
           setRows(ensureMinimumRows(loadedRows));
+
+          // Hydrate any remaining rows missing Last Purchase Price (e.g., offline cached invoices)
+          const missingRows = loadedRows.filter(
+            (r) => r.item_id && (!r.lastPurchaseCostRate || Number(r.lastPurchaseCostRate) <= 0)
+          );
+          if (missingRows.length > 0) {
+            offlineStorage
+              .getAll<any>('items')
+              .then((cachedItems: any[]) => {
+                if (!Array.isArray(cachedItems) || cachedItems.length === 0) return;
+                const byId = new Map<number, any>();
+                for (const ci of cachedItems) {
+                  if (ci?.id) byId.set(Number(ci.id), ci);
+                }
+                setRows((prev) => {
+                  let changed = false;
+                  const next = prev.map((r) => {
+                    if (!r.item_id || (r.lastPurchaseCostRate && Number(r.lastPurchaseCostRate) > 0)) {
+                      return r;
+                    }
+                    const m = byId.get(Number(r.item_id));
+                    if (!m) return r;
+                    const pRate = Number(m.weighted_avg_pack_cost ?? m.purchase_price ?? 0);
+                    if (pRate <= 0) return r;
+                    changed = true;
+                    return {
+                      ...r,
+                      lastPurchaseCostRate: round2(pRate),
+                      item_pprice: Number(m.purchase_price || 0) > 0 ? Number(m.purchase_price) : r.item_pprice,
+                    };
+                  });
+                  return changed ? next : prev;
+                });
+              })
+              .catch(() => {});
+          }
         } else {
           setRows(ensureMinimumRows([]));
         }
@@ -1882,14 +2094,20 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     setRows((prev) => {
       let changed = false;
       const next = prev.map((r) => {
-        if (!r.item_id || (r.batches && r.batches.length > 0)) return r;
+        const missingCost = r.lastPurchaseCostRate === null || r.lastPurchaseCostRate === undefined || Number(r.lastPurchaseCostRate) <= 0;
+        const missingBatches = !r.batches || r.batches.length === 0;
+        if (!r.item_id || (!missingCost && !missingBatches)) return r;
         const catMatch = catalogItems.find((c) => Number(c.id) === Number(r.item_id));
         if (!catMatch) return r;
         const catVariant =
           r.variant_id && catMatch.variants
             ? catMatch.variants.find((v) => Number(v.id) === Number(r.variant_id))
             : null;
-        const variantBatches = r.variant_id ? catVariant?.batches || [] : catMatch.batches || [];
+        const variantBatches = missingBatches
+          ? r.variant_id
+            ? catVariant?.batches || []
+            : catMatch.batches || []
+          : r.batches;
         changed = true;
         return {
           ...r,
@@ -2077,19 +2295,108 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         `[data-sales-search-idx="${nextIdx}"]`
       ) as HTMLElement | null;
       if (!rowEl) return;
+
+      const containerRect = container.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
       const theadEl = container.querySelector('thead') as HTMLElement | null;
-      const stickyHeaderHeight = theadEl ? theadEl.offsetHeight : 0;
-      const rowTop = rowEl.offsetTop;
-      const rowBottom = rowTop + rowEl.offsetHeight;
-      const viewTop = container.scrollTop;
-      const viewBottom = viewTop + container.clientHeight;
-      if (rowTop - stickyHeaderHeight < viewTop) {
-        container.scrollTop = Math.max(0, rowTop - stickyHeaderHeight);
-      } else if (rowBottom > viewBottom) {
-        container.scrollTop = rowBottom - container.clientHeight;
+      const stickyHeaderHeight = theadEl ? theadEl.getBoundingClientRect().height : 0;
+      const visibleTop = containerRect.top + stickyHeaderHeight;
+      const visibleBottom = containerRect.bottom;
+
+      if (rowRect.top < visibleTop) {
+        container.scrollTop += rowRect.top - visibleTop;
+      } else if (rowRect.bottom > visibleBottom) {
+        container.scrollTop += rowRect.bottom - visibleBottom;
       }
     });
   }, []);
+
+  // Automatically scroll the active dropdown list whenever keyboard/search moves the highlight
+  useEffect(() => {
+    if (!showSearchDropdown || searchResults.length === 0) return;
+    if (salesSearchNavOriginRef.current !== 'keyboard') return;
+    scrollSalesSearchRowIntoView(searchHighlightIdx);
+  }, [searchHighlightIdx, showSearchDropdown, activeSearchRowIdx, searchResults.length, scrollSalesSearchRowIntoView]);
+
+  // Compute viewport-safe fixed coordinates for inline row Item Name/Code dropdowns
+  // so they are never clipped by the MS Access or POS grid's overflow-auto / overflow-hidden containers.
+  const updateRowDropdownPosition = useCallback(() => {
+    if (!showSearchDropdown || activeSearchRowIdx === null) {
+      setRowDropdownPos(null);
+      return;
+    }
+    const prefix = invoiceViewMode === 'pos' ? 'pos_row' : 'cell';
+    const preferredField =
+      editingItemCode?.rowIdx === activeSearchRowIdx ? 'item_code' : 'item_name';
+    const anchorEl =
+      document.getElementById(`${prefix}_${activeSearchRowIdx}_${preferredField}`) ||
+      document.getElementById(`${prefix}_${activeSearchRowIdx}_item_name`) ||
+      document.getElementById(`${prefix}_${activeSearchRowIdx}_item_code`);
+
+    if (!anchorEl) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const dropdownWidth = Math.min(960, Math.floor(viewportW * 0.94));
+    const headerChrome = 28;
+    const spaceBelow = viewportH - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow;
+    const availableHeight = Math.max(150, (openAbove ? spaceAbove : spaceBelow) - headerChrome);
+    const maxHeight = Math.min(340, availableHeight);
+
+    let left = rect.left;
+    if (left + dropdownWidth > viewportW - 10) {
+      left = Math.max(10, viewportW - dropdownWidth - 10);
+    }
+
+    setRowDropdownPos({
+      top: openAbove ? undefined : rect.bottom + 2,
+      bottom: openAbove ? Math.max(10, viewportH - rect.top + 2) : undefined,
+      left: Math.max(10, left),
+      maxHeight,
+    });
+  }, [showSearchDropdown, activeSearchRowIdx, invoiceViewMode, editingItemCode]);
+
+  useEffect(() => {
+    if (!showSearchDropdown || activeSearchRowIdx === null) {
+      setRowDropdownPos(null);
+      return;
+    }
+    updateRowDropdownPosition();
+    const scrollContainer = salesAccessGridScrollRef.current;
+    const onScrollOrResize = () => updateRowDropdownPosition();
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    scrollContainer?.addEventListener('scroll', onScrollOrResize);
+    return () => {
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      scrollContainer?.removeEventListener('scroll', onScrollOrResize);
+    };
+  }, [showSearchDropdown, activeSearchRowIdx, searchResults.length, updateRowDropdownPosition]);
+
+  // Clear scrollbar interaction lock on global mouseup so dropdown scrollbar dragging never closes the menu
+  useEffect(() => {
+    const handleGlobalMouseUp = () => {
+      if (!isInteractingWithSearchDropdownRef.current) return;
+      isInteractingWithSearchDropdownRef.current = false;
+      if (showSearchDropdown && activeSearchRowIdx !== null) {
+        const prefix = invoiceViewMode === 'pos' ? 'pos_row' : 'cell';
+        const field = editingItemCode?.rowIdx === activeSearchRowIdx ? 'item_code' : 'item_name';
+        const inputEl = document.getElementById(
+          `${prefix}_${activeSearchRowIdx}_${field}`
+        ) as HTMLInputElement | null;
+        inputEl?.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener('mouseup', handleGlobalMouseUp);
+    window.addEventListener('blur', handleGlobalMouseUp);
+    return () => {
+      window.removeEventListener('mouseup', handleGlobalMouseUp);
+      window.removeEventListener('blur', handleGlobalMouseUp);
+    };
+  }, [showSearchDropdown, activeSearchRowIdx, invoiceViewMode, editingItemCode]);
 
   // Fast Item Search Handler - Instant in-memory search + race-guarded live DB query (company-filtered when active)
   const runFastSearch = useCallback(
@@ -2100,8 +2407,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         : selectedCompanyFilter
         ? companyFilteredCatalogItems.slice(0, 50)
         : [];
+      salesSearchNavOriginRef.current = 'keyboard';
       setSearchResults(results);
       setSearchHighlightIdx(0);
+      scrollSalesSearchRowIntoView(0);
 
       if (searchDebounceRef.current) {
         clearTimeout(searchDebounceRef.current);
@@ -2323,6 +2632,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       : Number(item.purchase_price || 0);
     const effTaxCfg = chosenVariant
       ? resolveItemTaxConfig({
+          tax_mode: chosenVariant.effective_tax_mode ?? chosenVariant.tax_mode ?? item.tax_mode,
           tax_type: chosenVariant.effective_tax_type ?? chosenVariant.tax_type ?? item.tax_type,
           tax_value:
             chosenVariant.effective_tax_value ??
@@ -2331,11 +2641,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             item.tax_percent ??
             0,
           tax_percent: chosenVariant.effective_tax_percent ?? item.tax_percent ?? 0,
+          further_tax_percent: chosenVariant.effective_further_tax_percent ?? chosenVariant.further_tax_percent ?? item.further_tax_percent ?? 0,
         })
       : resolveItemTaxConfig({
+          tax_mode: item.tax_mode,
           tax_type: item.tax_type,
           tax_value: item.tax_value ?? item.tax_percent ?? 0,
           tax_percent: item.tax_percent ?? 0,
+          further_tax_percent: item.further_tax_percent ?? 0,
         });
     const effDefaultDisc = chosenVariant
       ? Number(chosenVariant.effective_discount_percent ?? item.discount_percent ?? 0)
@@ -2409,9 +2722,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         discount_2_percent: preservedDiscount2,
         loose_quantity: isSameItem ? targetRow.loose_quantity || 0 : 0,
         loose_rate: effectiveLoose,
+        tax_mode: effTaxCfg.tax_mode,
         tax_type: effTaxCfg.tax_type,
         tax_value: effTaxCfg.tax_value,
         tax_percent: effTaxCfg.tax_percent,
+        further_tax_percent: effTaxCfg.further_tax_percent,
         remarks: String(targetRow.remarks || ''),
         retail_price_ref: effRetail,
         wholesale_price_ref: wholesaleRate,
@@ -3349,12 +3664,33 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     if (context === 'top' && activeSearchRowIdx !== null) return null;
     if (context === 'row' && activeSearchRowIdx !== rowIdx) return null;
 
+    const isFixedRowOverlay = context === 'row' && rowDropdownPos !== null;
+
     return (
       <div
+        onMouseDown={() => {
+          isInteractingWithSearchDropdownRef.current = true;
+        }}
+        style={
+          isFixedRowOverlay
+            ? {
+                position: 'fixed',
+                top: rowDropdownPos?.top !== undefined ? `${rowDropdownPos.top}px` : undefined,
+                bottom:
+                  rowDropdownPos?.bottom !== undefined ? `${rowDropdownPos.bottom}px` : undefined,
+                left: `${rowDropdownPos?.left ?? 16}px`,
+                width: '960px',
+                maxWidth: '94vw',
+                zIndex: 150,
+              }
+            : undefined
+        }
         className={
           context === 'top'
-            ? 'absolute right-0 top-full mt-1 z-[100] bg-white text-slate-900 rounded-lg border border-slate-400 shadow-2xl w-[980px] max-w-[95vw] overflow-hidden'
-            : 'absolute left-0 top-full mt-0.5 z-[100] bg-white text-slate-900 rounded-lg border border-slate-400 shadow-2xl w-[960px] max-w-[94vw] overflow-hidden'
+            ? 'absolute right-0 top-full mt-1 z-[150] bg-white text-slate-900 rounded-lg border border-slate-400 shadow-2xl w-[980px] max-w-[95vw] overflow-hidden'
+            : `${
+                isFixedRowOverlay ? '' : 'absolute left-0 top-full mt-0.5 z-[150]'
+              } bg-white text-slate-900 rounded-lg border-2 border-slate-500 shadow-2xl w-[960px] max-w-[94vw] overflow-hidden`
         }
       >
         <div
@@ -3365,9 +3701,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             Matching Items ({searchResults.length})
             {selectedCompanyFilter ? ` • Company: ${selectedCompanyFilter}` : ' • Search by Name, Company, Code, Variant or Barcode'}
           </span>
-          <span className="font-mono text-emerald-700 shrink-0">↑/↓ Navigate • Enter Select • Esc Close</span>
+          <span className="font-mono text-emerald-700 shrink-0">↑/↓ Navigate • PgUp/PgDn • Enter Select • Esc Close</span>
         </div>
-        <div ref={salesSearchListRef} className="max-h-[340px] overflow-auto">
+        <div
+          ref={salesSearchListRef}
+          style={isFixedRowOverlay ? { maxHeight: `${rowDropdownPos?.maxHeight ?? 340}px` } : undefined}
+          className="relative max-h-[340px] overflow-auto"
+        >
           {searchResults.length === 0 ? (
             <div className="p-4 text-center text-base font-bold text-slate-600">
               No Item Found
@@ -3419,12 +3759,23 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                         if (last && last.x === e.clientX && last.y === e.clientY) return;
                         salesSearchPointerRef.current = { x: e.clientX, y: e.clientY };
                         if (searchHighlightIdx !== idx) {
+                          salesSearchNavOriginRef.current = 'mouse';
                           setSearchHighlightIdx(idx);
                         }
                       }}
                       onMouseDown={(e) => {
                         e.preventDefault();
-                        const exact = findExactBarcodeOrCodeMatch([it], quickSearchQuery);
+                        e.stopPropagation();
+                        isInteractingWithSearchDropdownRef.current = false;
+                        const activeDraft =
+                          context === 'row'
+                            ? editingItemName && editingItemName.rowIdx === rowIdx
+                              ? editingItemName.value
+                              : editingItemCode && editingItemCode.rowIdx === rowIdx
+                              ? editingItemCode.value
+                              : ''
+                            : quickSearchQuery;
+                        const exact = findExactBarcodeOrCodeMatch([it], activeDraft);
                         handleSelectFromTopSearch(it, rowIdx, exact?.variant || null);
                       }}
                       className={`cursor-pointer transition-colors h-[26px] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-400 ${
@@ -4313,6 +4664,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     setCustomerAccountId(0);
     setCustomerSearchText('');
     setBuyerName('');
+    setSupplyNumber(() => {
+      try {
+        return localStorage.getItem(STICKY_SUPPLY_NO_KEY) || '';
+      } catch {
+        return '';
+      }
+    });
     setLiveBalanceSummary(null);
     setRows(ensureMinimumRows([]));
     setSelectedRowIndex(0);
@@ -4383,70 +4741,37 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     };
   }, []);
 
-  // Save / Complete / Hold Invoice
-  const handleSaveInvoice = async (
-    targetStatus: 'completed' | 'held' | 'draft',
-    autoPrintFormat?: 'a4' | '80mm' | '58mm'
-  ) => {
-    if (submitting || submittingRef.current) return;
-    submittingRef.current = true;
-    try {
-      setErrorMsg(null);
-      setSuccessMsg(null);
-
-      const activeLines = rows.filter((r) => r.item_id !== null);
-      if (activeLines.length === 0) {
-        setErrorMsg('Please add at least one medicine item to the datasheet before saving.');
-        return;
-      }
-
-      if (targetStatus === 'completed') {
-        for (let i = 0; i < activeLines.length; i++) {
-          const r = activeLines[i];
-          if (
-            Number(r.quantity || 0) === 0 &&
-            Number(r.loose_quantity || 0) === 0 &&
-            Number(r.bonus_quantity || 0) === 0
-          ) {
-            const rowIndexInGrid = rows.findIndex((row) => row.row_id === r.row_id);
-            const focusIdx = rowIndexInGrid >= 0 ? rowIndexInGrid : i;
-            setSelectedRowIndex(focusIdx);
-            setErrorMsg(
-              `Please enter a Quantity (or Loose Qty) for Row #${focusIdx + 1} (${r.item_name}).`
-            );
-            setTimeout(() => {
-              const targetId =
-                invoiceViewMode === 'pos' ? `pos_row_${focusIdx}_quantity` : `cell_${focusIdx}_quantity`;
-              const qtyEl = document.getElementById(targetId) as HTMLInputElement | null;
-              qtyEl?.focus();
-            }, 25);
-            return;
-          }
-        }
-      }
-
-      if (targetStatus === 'completed' && !allowNegativeStock && !editingSaleId) {
-        for (let i = 0; i < activeLines.length; i++) {
-          const r = activeLines[i];
-          if (r.total_units > 0 && r.total_units > r.available_stock_units) {
-            setErrorMsg(
-              `Stock Shortage on Row #${i + 1} (${r.item_name} - Batch ${r.batch_number}): Available ${r.available_stock_packs} Packs (${r.available_stock_units} Units), Requested ${r.total_units} Units.`
-            );
-            return;
-          }
-        }
-      }
-
-      setSubmitting(true);
-
-      const clientRequestId = `SAL-${invoiceNumber}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const payload = {
+  const buildSalePayload = (targetStatus: 'completed' | 'held' | 'draft') => {
+    const activeLines = rows.filter((r) => r.item_id !== null);
+    const clientRequestId = `SAL-${invoiceNumber}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    return {
+      activeLines,
+      payload: {
         client_request_id: clientRequestId,
         invoice_number: invoiceNumber,
         invoice_date: invoiceDate,
         customer_account_id: customerAccountId,
         customer_name: selectedCustomer?.account_name || 'Walk-in Cash Customer',
         buyer_name: buyerName.trim(),
+        supply_number: supplyNumber.trim(),
+        supply_no: supplyNumber.trim(),
+        town_name: selectedCustomer?.town_name || selectedCustomer?.city || '',
+        area_name: selectedCustomer?.area_name || '',
+        ...(enableHandCarry || !editingSaleId
+          ? {
+              is_hand_carry: enableHandCarry && isHandCarry ? 1 : 0,
+              hand_carry_person_type: enableHandCarry && isHandCarry ? handCarryPersonType : null,
+              hand_carry_person_id: enableHandCarry && isHandCarry ? handCarryPersonId : null,
+              hand_carry_person_name:
+                enableHandCarry && isHandCarry
+                  ? handCarryPersonType === 'Salesman'
+                    ? salesmenList.find((s: any) => Number(s.id) === Number(handCarryPersonId))?.name || ''
+                    : handCarryPersonType === 'Medical Representative'
+                    ? mrList.find((m: any) => Number(m.id) === Number(handCarryPersonId))?.full_name || mrList.find((m: any) => Number(m.id) === Number(handCarryPersonId))?.name || ''
+                    : suppliersList.find((su: any) => Number(su.id) === Number(handCarryPersonId))?.account_name || ''
+                  : '',
+            }
+          : {}),
         customer_filer_status: isCustomerTaxExempt ? 'Exempt' : customerFilerStatus,
         salesman_id: salesmanId,
         salesman,
@@ -4502,9 +4827,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           discount_amount: r.discount_amount,
           loose_quantity: r.loose_quantity,
           loose_rate: r.loose_rate,
+          tax_mode: r.tax_mode || 'qty',
           tax_type: r.tax_type || 'percentage',
           tax_value: isCustomerTaxExempt ? 0 : Number(r.tax_value ?? r.tax_percent ?? 0),
           tax_percent: isCustomerTaxExempt ? 0 : r.tax_percent,
+          further_tax_percent: isCustomerTaxExempt ? 0 : Number(r.further_tax_percent ?? 0),
           tax_amount: isCustomerTaxExempt ? 0 : r.tax_amount,
           offer_id: r.offer_removed ? null : r.offer_id ?? null,
           offer_name: r.offer_removed ? '' : r.offer_name || '',
@@ -4524,7 +4851,253 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           saved_cost_price_per_unit: r.saved_cost_price_per_unit ?? null,
           remarks: String(r.remarks || '').trim(),
         })),
-      };
+      },
+    };
+  };
+
+  const buildLocalSalesDraftSnapshot = (activeLines: DatasheetRow[]): LocalSalesDraftSnapshot => ({
+    localId: `ld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    savedAt: new Date().toISOString(),
+    invoiceNumber,
+    invoiceDate,
+    customerAccountId,
+    customerName: selectedCustomer?.account_name || 'Walk-in Cash Customer',
+    buyerName,
+    supplyNumber,
+    salesmanId,
+    salesman,
+    deliverymanId,
+    deliverymanName,
+    deliveryStatus,
+    deliveryCharges,
+    deliveryNotes,
+    invoiceType,
+    paymentMode,
+    invoiceDiscountPercent,
+    invoiceDiscountAmount,
+    customerFilerStatus: isCustomerTaxExempt ? 'Exempt' : customerFilerStatus,
+    advanceTaxApplicable,
+    advanceTaxRate,
+    isTaxOverridden,
+    taxOverrideReason,
+    paidAmountInput,
+    paidAmountManuallyEdited,
+    allowNegativeStock,
+    remarks,
+    rows: activeLines,
+    netTotal: netInvoiceAmount,
+    itemCount: activeLines.length,
+  });
+
+  // Save unsaved active invoice directly into the separate Drafts list (never into Pending or Held)
+  const saveCurrentToDraftsAndNew = async () => {
+    if (submitting || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      setErrorMsg(null);
+      const activeLines = rows.filter((r) => r.item_id !== null);
+      if (activeLines.length === 0) {
+        setShowDraftsDrawer(true);
+        return;
+      }
+      const snapshot = buildLocalSalesDraftSnapshot(activeLines);
+      persistLocalSalesDrafts([snapshot, ...localSalesDrafts]);
+      await resetToNewInvoice();
+      setSuccessMsg(`Invoice ${snapshot.invoiceNumber} saved to Drafts — ready for new invoice.`);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      submittingRef.current = false;
+    }
+  };
+
+  // Auto-save currently active unposted invoice before starting a new invoice or switching records:
+  // - Editing an existing Pending/Held invoice updates it in its own status (keeps Pending in Pending, Held in Held).
+  // - An unsaved new invoice ALWAYS goes to Drafts (strictly separate from Pending and Held).
+  const archiveCurrentToDraft = async (): Promise<{
+    archived: boolean;
+    invoiceNo?: string;
+    target?: 'draft' | 'pending' | 'held';
+  }> => {
+    const activeLines = rows.filter((r) => r.item_id !== null);
+    if (activeLines.length === 0) return { archived: false };
+    const normEditingStatus = String(editingSaleStatus || '').trim().toLowerCase();
+    // Never downgrade an already-completed invoice when starting a new invoice
+    if (editingSaleId && normEditingStatus === 'completed') {
+      return { archived: false };
+    }
+    if (editingSaleId && (isOnlyHeldStatus(normEditingStatus) || isPendingStatus(normEditingStatus))) {
+      const keepStatus: 'held' | 'draft' = isOnlyHeldStatus(normEditingStatus) ? 'held' : 'draft';
+      const { payload } = buildSalePayload(keepStatus);
+      try {
+        const res: any = await api.updateSale(editingSaleId, payload);
+        const savedInvoice = (res?.data || res?.invoice || res?.sale || res) as SalesInvoiceRecord;
+        void refreshHeldInvoices();
+        return {
+          archived: true,
+          invoiceNo: savedInvoice?.invoice_number || invoiceNumber,
+          target: keepStatus === 'held' ? 'held' : 'pending',
+        };
+      } catch {
+        // Fallback into Drafts if DB update fails so nothing is lost
+        const snapshot = buildLocalSalesDraftSnapshot(activeLines);
+        persistLocalSalesDrafts([snapshot, ...localSalesDrafts]);
+        return { archived: true, invoiceNo: invoiceNumber, target: 'draft' };
+      }
+    }
+    // New unsaved invoice → strictly save into Drafts (separate from Pending & Held)
+    const snapshot = buildLocalSalesDraftSnapshot(activeLines);
+    persistLocalSalesDrafts([snapshot, ...localSalesDrafts]);
+    return { archived: true, invoiceNo: invoiceNumber, target: 'draft' };
+  };
+  archiveCurrentToDraftRef.current = archiveCurrentToDraft;
+
+  // Non-destructive "New Invoice": auto-saves Invoice A to Drafts (or updates open Pending/Held) before opening blank Invoice B
+  const handleStartNewInvoice = async () => {
+    if (submitting || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      setErrorMsg(null);
+      const hasItems = rows.some((r) => r.item_id !== null);
+      const isEditingCompleted =
+        Boolean(editingSaleId) &&
+        String(editingSaleStatus || '').trim().toLowerCase() === 'completed';
+      let archiveResult: {
+        archived: boolean;
+        invoiceNo?: string;
+        target?: 'draft' | 'pending' | 'held';
+      } = { archived: false };
+      if (hasItems && !isEditingCompleted) {
+        setSubmitting(true);
+        archiveResult = await archiveCurrentToDraft();
+      }
+      await resetToNewInvoice();
+      if (archiveResult.archived) {
+        const label =
+          archiveResult.target === 'held'
+            ? `Held invoice ${archiveResult.invoiceNo || ''} updated`
+            : archiveResult.target === 'pending'
+            ? `Pending invoice ${archiveResult.invoiceNo || ''} updated`
+            : `Invoice ${archiveResult.invoiceNo || ''} auto-saved to Drafts`;
+        setSuccessMsg(`${label} — started new invoice.`);
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
+  const handleResumeLocalDraft = async (draft: LocalSalesDraftSnapshot) => {
+    if (submittingRef.current) return;
+    try {
+      // Auto-save currently active unposted invoice before replacing it with the chosen draft
+      await archiveCurrentToDraftRef.current().catch(() => ({ archived: false }));
+      editingSaleIdRef.current = null;
+      setEditingSaleId(null);
+      setEditingSaleStatus(null);
+      setInvoiceDate(draft.invoiceDate || getPakistanDateISO());
+      setInvoiceNumber(draft.invoiceNumber || invoiceNumber);
+      setCustomerAccountId(Number(draft.customerAccountId || 0));
+      setBuyerName(draft.buyerName || '');
+      setSupplyNumber(draft.supplyNumber || '');
+      setSalesmanId(draft.salesmanId ?? null);
+      setSalesman(draft.salesman || 'Counter Pharmacist');
+      setDeliverymanId(draft.deliverymanId ?? null);
+      setDeliverymanName(draft.deliverymanName || '');
+      setDeliveryStatus((draft.deliveryStatus as any) || 'Pending');
+      setDeliveryCharges(Number(draft.deliveryCharges || 0));
+      setDeliveryNotes(draft.deliveryNotes || '');
+      setInvoiceType(draft.invoiceType || 'Retail');
+      setPaymentMode(draft.paymentMode || 'Cash');
+      setInvoiceDiscountPercent(Number(draft.invoiceDiscountPercent || 0));
+      setInvoiceDiscountAmount(Number(draft.invoiceDiscountAmount || 0));
+      const isExempt = draft.customerFilerStatus === 'Exempt';
+      setCustomerFilerStatus(draft.customerFilerStatus || 'Filer');
+      setAdvanceTaxApplicable(!isExempt && Boolean(draft.advanceTaxApplicable));
+      setAdvanceTaxRate(isExempt ? 0 : Number(draft.advanceTaxRate || 0));
+      setIsTaxOverridden(!isExempt && Boolean(draft.isTaxOverridden));
+      setTaxOverrideReason(isExempt ? '' : draft.taxOverrideReason || '');
+      setPaidAmountInput(draft.paidAmountInput || '');
+      setPaidAmountManuallyEdited(Boolean(draft.paidAmountManuallyEdited));
+      setAllowNegativeStock(Boolean(draft.allowNegativeStock));
+      setRemarks(draft.remarks || '');
+      setRows(ensureMinimumRows(draft.rows.map((r) => recalcRow(r, isExempt))));
+      persistLocalSalesDrafts(localSalesDrafts.filter((d) => d.localId !== draft.localId));
+      setShowDraftsDrawer(false);
+      setSuccessMsg(`Resumed draft ${draft.invoiceNumber} into datasheet.`);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteLocalDraft = (localId: string) => {
+    persistLocalSalesDrafts(localSalesDrafts.filter((d) => d.localId !== localId));
+  };
+
+  // Save / Complete / Hold Invoice
+  const handleSaveInvoice = async (
+    targetStatus: 'completed' | 'held' | 'draft',
+    autoPrintFormat?: 'a4' | '80mm' | '58mm'
+  ) => {
+    if (submitting || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      setErrorMsg(null);
+      setSuccessMsg(null);
+
+      const { activeLines, payload } = buildSalePayload(targetStatus);
+      if (activeLines.length === 0) {
+        setErrorMsg('Please add at least one medicine item to the datasheet before saving.');
+        return;
+      }
+
+      if (targetStatus === 'completed') {
+        for (let i = 0; i < activeLines.length; i++) {
+          const r = activeLines[i];
+          if (
+            Number(r.quantity || 0) === 0 &&
+            Number(r.loose_quantity || 0) === 0 &&
+            Number(r.bonus_quantity || 0) === 0
+          ) {
+            const rowIndexInGrid = rows.findIndex((row) => row.row_id === r.row_id);
+            const focusIdx = rowIndexInGrid >= 0 ? rowIndexInGrid : i;
+            setSelectedRowIndex(focusIdx);
+            setErrorMsg(
+              `Please enter a Quantity (or Loose Qty) for Row #${focusIdx + 1} (${r.item_name}).`
+            );
+            setTimeout(() => {
+              const targetId =
+                invoiceViewMode === 'pos' ? `pos_row_${focusIdx}_quantity` : `cell_${focusIdx}_quantity`;
+              const qtyEl = document.getElementById(targetId) as HTMLInputElement | null;
+              qtyEl?.focus();
+            }, 25);
+            return;
+          }
+        }
+      }
+
+      if (targetStatus === 'completed' && !allowNegativeStock && !editingSaleId) {
+        for (let i = 0; i < activeLines.length; i++) {
+          const r = activeLines[i];
+          if (r.total_units > 0 && r.total_units > r.available_stock_units) {
+            setErrorMsg(
+              `Stock Shortage on Row #${i + 1} (${r.item_name} - Batch ${r.batch_number}): Available ${r.available_stock_packs} Packs (${r.available_stock_units} Units), Requested ${r.total_units} Units.`
+            );
+            return;
+          }
+        }
+      }
+
+      if (enableHandCarry && isHandCarry && targetStatus === 'completed') {
+        if (!handCarryPersonId) {
+          setErrorMsg(`Please select a valid Hand Carry ${handCarryPersonType}.`);
+          return;
+        }
+      }
+
+      setSubmitting(true);
 
       const prevEditingId = editingSaleId;
       const res: any = prevEditingId
@@ -4587,6 +5160,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
       await resetToNewInvoice();
       void refreshHeldInvoices();
+      api.getSalesSupplyReferences().then((supRefRes: any) => {
+        if (supRefRes?.nextSupplyNo) {
+          setSupplyRefOptions({
+            nextSupplyNo: String(supRefRes.nextSupplyNo || 'SUP-001'),
+            references: Array.isArray(supRefRes.references) ? supRefRes.references : [],
+          });
+        }
+      }).catch(() => {});
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -4696,6 +5277,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           ? selectedCustomer?.account_name || 'Walk-in Cash Customer'
           : 'Walk-in Cash Customer',
       buyer_name: buyerName.trim(),
+      supply_number: supplyNumber.trim() || null,
+      supply_no: supplyNumber.trim() || null,
+      supply_town_name: selectedCustomer?.town_name || selectedCustomer?.city || null,
+      town_name: selectedCustomer?.town_name || selectedCustomer?.city || null,
       customer_code: selectedCustomer?.account_code || '',
       customer_phone: selectedCustomer?.phone || '',
       customer_address: selectedCustomer?.address || '',
@@ -4824,6 +5409,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           ? selectedCustomer?.account_name || 'Walk-in Cash Customer'
           : 'Walk-in Cash Customer',
       buyer_name: buyerName.trim(),
+      supply_number: supplyNumber.trim() || null,
+      supply_no: supplyNumber.trim() || null,
+      supply_town_name: selectedCustomer?.town_name || selectedCustomer?.city || null,
+      town_name: selectedCustomer?.town_name || selectedCustomer?.city || null,
       customer_code: selectedCustomer?.account_code || '',
       customer_phone: selectedCustomer?.phone || '',
       customer_address: selectedCustomer?.address || '',
@@ -4925,6 +5514,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       customer_code: selectedCustomer?.account_code || 'CUS-1001',
       customer_name: selectedCustomer?.account_name || 'Walk-in Cash Customer',
       buyer_name: buyerName.trim(),
+      supply_number: supplyNumber.trim() || '',
+      supply_no: supplyNumber.trim() || '',
+      town_name: selectedCustomer?.town_name || selectedCustomer?.city || '',
       customer_filer_status: isCustomerTaxExempt ? 'Exempt' : customerFilerStatus,
       salesman: salesman || 'Counter Pharmacist',
       deliveryman_name: deliverymanName || '',
@@ -5753,7 +6345,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     const row = rows[rowIndex];
     const rowEditableCols = getEditableColsForRow(row, 'access');
 
-    // Clear entire Item Name field using '0' (keeps Item Code intact, never triggers search)
+    // Clear entire Item Name field using Del / Delete key (keeps Item Code intact, never triggers search)
     // Backspace uses normal/default text-input behavior.
     if (
       colName === 'item_name' &&
@@ -5761,7 +6353,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       !e.altKey &&
       !e.metaKey &&
       !e.shiftKey &&
-      (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
+      (e.key === 'Delete' || e.code === 'Delete')
     ) {
       e.preventDefault();
       e.stopPropagation();
@@ -5787,6 +6379,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
       if (e.key === 'ArrowDown' && isDropdownActive && searchResults.length > 0) {
         e.preventDefault();
+        salesSearchNavOriginRef.current = 'keyboard';
         setSearchHighlightIdx((prev) => {
           const next = Math.min(searchResults.length - 1, prev + 1);
           scrollSalesSearchRowIntoView(next);
@@ -5797,8 +6390,31 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
       if (e.key === 'ArrowUp' && isDropdownActive && searchResults.length > 0) {
         e.preventDefault();
+        salesSearchNavOriginRef.current = 'keyboard';
         setSearchHighlightIdx((prev) => {
           const next = Math.max(0, prev - 1);
+          scrollSalesSearchRowIntoView(next);
+          return next;
+        });
+        return;
+      }
+
+      if (e.key === 'PageDown' && isDropdownActive && searchResults.length > 0) {
+        e.preventDefault();
+        salesSearchNavOriginRef.current = 'keyboard';
+        setSearchHighlightIdx((prev) => {
+          const next = Math.min(searchResults.length - 1, prev + 8);
+          scrollSalesSearchRowIntoView(next);
+          return next;
+        });
+        return;
+      }
+
+      if (e.key === 'PageUp' && isDropdownActive && searchResults.length > 0) {
+        e.preventDefault();
+        salesSearchNavOriginRef.current = 'keyboard';
+        setSearchHighlightIdx((prev) => {
+          const next = Math.max(0, prev - 8);
           scrollSalesSearchRowIntoView(next);
           return next;
         });
@@ -6187,7 +6803,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         setShowCompactHistoryPopup(false);
-        resetToNewInvoice();
+        void handleStartNewInvoice();
       } else if (e.key === 'F3') {
         e.preventDefault();
         const targetSearch = posSearchInputRef.current || searchInputRef.current;
@@ -6236,7 +6852,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     };
   }, [
     handleSaveInvoice,
-    resetToNewInvoice,
+    handleStartNewInvoice,
     selectedRowIndex,
     showCompactHistoryPopup,
     showItemListModal,
@@ -6455,6 +7071,17 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <span>History</span>
             </button>
           )}
+          {onOpenPurchase && (
+            <button
+              type="button"
+              onClick={onOpenPurchase}
+              className="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-600 text-white border border-teal-500/60 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              title="Open Purchase Invoice (current sales draft stays safely saved)"
+            >
+              <ShoppingBag className="w-3.5 h-3.5 text-teal-100" />
+              <span>Purchase</span>
+            </button>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
           {/* Compact Excel Group (Excel Export, Custom Excel Export, Excel Import, All Excel) */}
@@ -6506,30 +7133,34 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             />
             <span>Neg Stock</span>
           </label>
-          <button
-            type="button"
-            onClick={() => handleOpenCurrentInvoicePreview('a4')}
-            className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-            title="Print English Invoice Preview (A4 & Thermal)"
-          >
-            <Eye className="w-3.5 h-3.5" />
-            <span>Preview</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleOpenCurrentUrduInvoicePreview('a4')}
-            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-            title="اردو بل پرنٹ کریں (Print Urdu Invoice - A4 & 80mm)"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span
-              style={{
-                fontFamily: "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
-              }}
-            >
-              اردو بل پرنٹ کریں
-            </span>
-          </button>
+          {invoiceViewMode === 'pos' && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleOpenCurrentInvoicePreview('a4')}
+                className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                title="Print English Invoice Preview (A4 & Thermal)"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Preview</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleOpenCurrentUrduInvoicePreview('a4')}
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                title="اردو بل پرنٹ کریں (Print Urdu Invoice - A4 & 80mm)"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span
+                  style={{
+                    fontFamily: "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
+                  }}
+                >
+                  اردو بل پرنٹ کریں
+                </span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={handleOpenDsrReport}
@@ -6548,15 +7179,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             <MessageSquare className="w-3.5 h-3.5" />
             <span>SMS</span>
           </button>
-          <SimpleSyncStatusBar
-            compact
-            dark
-            onSyncCompleted={refreshHeldInvoices}
-            onManualSyncCompleted={loadReferenceData}
-          />
-          <span className="bg-slate-800 px-2 py-1 rounded-lg text-emerald-400 font-mono font-bold tabular-nums">
-            {validRows.length} Items
-          </span>
+          {invoiceViewMode === 'pos' && (
+            <span className="bg-slate-800 px-2 py-1 rounded-lg text-emerald-400 font-mono font-bold tabular-nums">
+              {validRows.length} Items
+            </span>
+          )}
         </div>
       </div>
 
@@ -6608,9 +7235,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   {editingSaleId ? (
                     <button
                       type="button"
-                      onClick={resetToNewInvoice}
+                      onClick={() => void handleStartNewInvoice()}
                       className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold cursor-pointer"
-                      title="Editing Saved Invoice — Click to Cancel / New Bill"
+                      title="Editing Saved Invoice — Click to Save Draft & Start New Bill"
                     >
                       Edit #{editingSaleId} ✕
                     </button>
@@ -6675,9 +7302,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   </select>
                   <button
                     type="button"
-                    onClick={resetToNewInvoice}
+                    onClick={() => void handleStartNewInvoice()}
                     className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold flex items-center gap-1 cursor-pointer"
-                    title="New Invoice (Ctrl+N)"
+                    title="Auto-save current invoice to Draft and open New Invoice (Ctrl+N)"
                   >
                     <Plus className="w-3.5 h-3.5 text-emerald-600" />
                     <span>New</span>
@@ -6699,12 +7326,30 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   >
                     Held ({heldInvoices.length})
                   </button>
+                  <button
+                    type="button"
+                    onClick={openPendingDrawer}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 font-bold flex items-center gap-1 cursor-pointer"
+                    title="Open Pending Sales Invoices (user-marked pending)"
+                  >
+                    <PauseCircle className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Pending ({pendingInvoices.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openDraftsDrawer}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold flex items-center gap-1 cursor-pointer"
+                    title="Open Unsaved / Auto-Saved Draft Invoices"
+                  >
+                    <FileClock className="w-3.5 h-3.5 text-slate-600" />
+                    <span>Drafts ({localSalesDrafts.length})</span>
+                  </button>
                 </div>
               </div>
 
-              {/* Customer, Salesman, Delivery, Buyer Row */}
+              {/* Customer, Salesman, Delivery, Buyer, Supply No Row */}
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-12 gap-2 pt-2 border-t border-slate-100 items-end">
-                <div className="xl:col-span-5 flex items-center gap-1.5 min-w-0">
+                <div className="xl:col-span-4 flex items-center gap-1.5 min-w-0">
                   <div className="flex-1 min-w-0">
                     <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-0.5">
                       Customer Account
@@ -6749,7 +7394,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   )}
                 </div>
 
-                <div className="xl:col-span-3">
+                <div className="xl:col-span-2">
                   <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-0.5">
                     Salesman
                   </label>
@@ -6811,7 +7456,63 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 font-semibold focus:outline-none focus:border-emerald-500"
                   />
                 </div>
+
+                <div className="xl:col-span-2">
+                  <label
+                    htmlFor="pos_supply_no_input"
+                    className="block text-[10px] font-bold uppercase tracking-wider text-indigo-700 mb-0.5"
+                  >
+                    Supply No (Town Ref)
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      id="pos_supply_no_input"
+                      type="text"
+                      list="sales-supply-ref-datalist"
+                      value={supplyNumber}
+                      onChange={(e) => handleSupplyNumberChange(e.target.value)}
+                      placeholder={supplyRefOptions.nextSupplyNo || 'SUP-001'}
+                      title="Sticky Supply No: stays default for next invoices until you change or clear it"
+                      className={`w-full min-w-0 px-2.5 py-1.5 text-xs font-mono font-bold rounded-lg border focus:outline-none ${
+                        supplyNumber.trim()
+                          ? 'border-indigo-400 bg-indigo-50/70 text-indigo-950 focus:border-indigo-600'
+                          : 'border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:border-indigo-500'
+                      }`}
+                    />
+                    {supplyNumber.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => handleSupplyNumberChange('')}
+                        title="Clear default Supply No"
+                        className="px-1.5 py-1.5 rounded-lg bg-slate-200 hover:bg-rose-100 hover:text-rose-700 text-slate-600 text-[10px] font-bold shrink-0 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleSupplyNumberChange(supplyRefOptions.nextSupplyNo || 'SUP-001')}
+                      title={`Use Next Supply Reference (${supplyRefOptions.nextSupplyNo || 'SUP-001'})`}
+                      className="px-2 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Auto
+                    </button>
+                  </div>
+                </div>
               </div>
+              <datalist id="sales-supply-ref-datalist">
+                {supplyRefOptions.nextSupplyNo && (
+                  <option value={supplyRefOptions.nextSupplyNo}>
+                    Next Suggested ({supplyRefOptions.nextSupplyNo})
+                  </option>
+                )}
+                {supplyRefOptions.references.map((ref) => (
+                  <option key={ref.supply_number} value={ref.supply_number}>
+                    {ref.town_name ? `${ref.town_name} • ` : ''}
+                    {ref.invoice_count} inv
+                  </option>
+                ))}
+              </datalist>
             </div>
 
             {/* SECTION B: ITEM SEARCH & QUICK ENTRY STRIP */}
@@ -6861,6 +7562,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           runFastSearch(quickSearchQuery);
                           return;
                         }
+                        salesSearchNavOriginRef.current = 'keyboard';
                         setSearchHighlightIdx((prev) => {
                           const next = Math.min(Math.max(0, searchResults.length - 1), prev + 1);
                           scrollSalesSearchRowIntoView(next);
@@ -6869,6 +7571,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       } else if (e.key === 'ArrowUp') {
                         if (quickSearchQuery.trim().length === 0 && !selectedCompanyFilter) return;
                         e.preventDefault();
+                        salesSearchNavOriginRef.current = 'keyboard';
                         setSearchHighlightIdx((prev) => {
                           const next = Math.max(0, prev - 1);
                           scrollSalesSearchRowIntoView(next);
@@ -7337,6 +8040,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                         Number(row.quantity || 0) === 0 &&
                         Number(row.loose_quantity || 0) === 0;
                       const isZeroNet = hasItem && round2(Number(row.line_total || 0)) === 0;
+                      const isZeroRow = isZeroQty || isZeroNet;
                       const isNegativeLine =
                         hasItem &&
                         (Number(row.quantity || 0) < 0 || Number(row.loose_quantity || 0) < 0);
@@ -7372,10 +8076,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                               ? 'bg-amber-100 ring-2 ring-inset ring-amber-400'
                               : isSearchMatch
                               ? 'bg-sky-50/70'
+                              : isZeroRow
+                              ? 'bg-red-100 hover:bg-red-200/80 text-red-950'
                               : isNegativeLine
                               ? 'bg-rose-50/70 hover:bg-rose-100/60'
-                              : isZeroQty && hasItem
-                              ? 'bg-amber-50/60 hover:bg-amber-100/50'
                               : isSelected
                               ? 'bg-emerald-50/80'
                               : 'bg-white hover:bg-slate-50/80'
@@ -7455,6 +8159,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 }
                                 if (e.key === 'ArrowDown' && isDropdownActive && searchResults.length > 0) {
                                   e.preventDefault();
+                                  salesSearchNavOriginRef.current = 'keyboard';
                                   setSearchHighlightIdx((prev) => {
                                     const next = Math.min(searchResults.length - 1, prev + 1);
                                     scrollSalesSearchRowIntoView(next);
@@ -7464,6 +8169,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 }
                                 if (e.key === 'ArrowUp' && isDropdownActive && searchResults.length > 0) {
                                   e.preventDefault();
+                                  salesSearchNavOriginRef.current = 'keyboard';
                                   setSearchHighlightIdx((prev) => {
                                     const next = Math.max(0, prev - 1);
                                     scrollSalesSearchRowIntoView(next);
@@ -7607,6 +8313,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 }}
                                 onBlur={() => {
                                   setTimeout(() => {
+                                    if (isInteractingWithSearchDropdownRef.current) return;
                                     setEditingItemName((prev) => (prev?.rowIdx === rIdx ? null : prev));
                                     setShowSearchDropdown(false);
                                     setActiveSearchRowIdx((prev) => (prev === rIdx ? null : prev));
@@ -7618,7 +8325,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                     !e.altKey &&
                                     !e.metaKey &&
                                     !e.shiftKey &&
-                                    (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
+                                    (e.key === 'Delete' || e.code === 'Delete')
                                   ) {
                                     e.preventDefault();
                                     e.stopPropagation();
@@ -7638,6 +8345,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                   if (e.key === 'ArrowDown' && isDropdownActive) {
                                     e.preventDefault();
                                     if (searchResults.length > 0) {
+                                      salesSearchNavOriginRef.current = 'keyboard';
                                       setSearchHighlightIdx((prev) => {
                                         const next = Math.min(searchResults.length - 1, prev + 1);
                                         scrollSalesSearchRowIntoView(next);
@@ -7649,6 +8357,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                   if (e.key === 'ArrowUp' && isDropdownActive) {
                                     e.preventDefault();
                                     if (searchResults.length > 0) {
+                                      salesSearchNavOriginRef.current = 'keyboard';
                                       setSearchHighlightIdx((prev) => {
                                         const next = Math.max(0, prev - 1);
                                         scrollSalesSearchRowIntoView(next);
@@ -7773,10 +8482,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           {/* Full Qty */}
                           <td
                             className={`p-1 border-r border-slate-100 align-middle ${
-                              Number(row.quantity || 0) < 0
+                              isZeroQty
+                                ? 'bg-red-200/80'
+                                : Number(row.quantity || 0) < 0
                                 ? 'bg-rose-100/70'
-                                : isZeroQty
-                                ? 'bg-amber-50'
+                                : isZeroRow
+                                ? ''
                                 : 'bg-emerald-50/30'
                             } ${colHighlight('quantity')}`}
                           >
@@ -7792,7 +8503,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 Number(row.quantity || 0) < 0
                                   ? 'text-rose-800'
                                   : isZeroQty
-                                  ? 'text-amber-900'
+                                  ? 'text-red-950'
                                   : 'text-slate-900'
                               }`}
                             />
@@ -7801,8 +8512,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           {/* Loose Qty */}
                           <td
                             className={`p-1 border-r border-slate-100 align-middle ${
-                              Number(row.loose_quantity || 0) < 0
+                              isZeroQty
+                                ? 'bg-red-200/80'
+                                : Number(row.loose_quantity || 0) < 0
                                 ? 'bg-rose-100/70'
+                                : isZeroRow
+                                ? ''
                                 : 'bg-teal-50/30'
                             } ${colHighlight('loose_quantity')}`}
                           >
@@ -7823,6 +8538,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                   className={`w-full px-1 py-1 text-right font-mono font-bold text-xs rounded border border-transparent focus:border-teal-500 bg-transparent focus:bg-white outline-none tabular-nums ${
                                     Number(row.loose_quantity || 0) < 0
                                       ? 'text-rose-800'
+                                      : isZeroQty
+                                      ? 'text-red-950'
                                       : 'text-teal-950'
                                   }`}
                                 />
@@ -7969,7 +8686,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           {/* Amount */}
                           <td
                             className={`p-1 border-r border-slate-100 align-middle whitespace-nowrap ${
-                              Number(row.line_total || 0) < 0 ? 'bg-rose-50/60' : 'bg-slate-50/70'
+                              isZeroNet
+                                ? 'bg-red-200/80'
+                                : Number(row.line_total || 0) < 0
+                                ? 'bg-rose-50/60'
+                                : isZeroRow
+                                ? ''
+                                : 'bg-slate-50/70'
                             } ${colHighlight('amount')}`}
                           >
                             <input
@@ -7988,7 +8711,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 Number(row.line_total || 0) < 0
                                   ? 'text-rose-800'
                                   : isZeroNet
-                                  ? 'text-amber-800'
+                                  ? 'text-red-950'
                                   : 'text-slate-900'
                               }`}
                             />
@@ -8403,21 +9126,48 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 <button
                   type="button"
                   disabled={submitting}
+                  onClick={() => handleSaveInvoice('held')}
+                  className="py-2 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Hold Invoice</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    const hasActiveItems = rows.some((r) => r.item_id !== null);
+                    if (hasActiveItems) {
+                      void handleSaveInvoice('draft');
+                    } else {
+                      void openPendingDrawer();
+                    }
+                  }}
+                  title="Put current invoice in Pending, or click when empty to open Pending Invoices list"
+                  className="py-2 px-2.5 rounded-lg bg-indigo-700 hover:bg-indigo-600 text-white border border-indigo-500/70 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <PauseCircle className="w-3.5 h-3.5 text-indigo-200" />
+                  <span>Pending ({pendingInvoices.length})</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void saveCurrentToDraftsAndNew()}
+                  title="Save current unsaved invoice to Drafts (separate from Pending & Hold)"
+                  className="py-2 px-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-100 border border-slate-500/70 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <FileClock className="w-3.5 h-3.5 text-slate-300" />
+                  <span>Save Draft ({localSalesDrafts.length})</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
                   onClick={() => handleSaveInvoice('completed', 'a4')}
                   className="py-2 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                   title="Save & Print A4 Invoice (Ctrl+P)"
                 >
                   <Printer className="w-3.5 h-3.5 text-emerald-400" />
                   <span>Save &amp; Print</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => handleSaveInvoice('held')}
-                  className="py-2 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Hold Invoice</span>
                 </button>
                 <button
                   type="button"
@@ -8556,18 +9306,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           {/* SECTION A (TOP): COMPACT MS ACCESS FORM HEADER */}
           <div className="bg-slate-800 text-white px-2 py-0.5 flex flex-wrap items-center justify-between gap-1 border-b border-slate-700 shrink-0">
             <div className="flex items-center gap-1.5 font-mono">
-              <FileSpreadsheet className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-              <span className="font-bold text-slate-200">frm_SalesInvoice</span>
-              <span className="bg-emerald-700 px-1.5 py-0 rounded text-white font-bold uppercase">
-                {invoiceType}
-              </span>
-              <span className="font-bold text-amber-300">{invoiceNumber}</span>
               {editingSaleId && (
                 <button
                   type="button"
-                  onClick={resetToNewInvoice}
+                  onClick={() => void handleStartNewInvoice()}
                   className="bg-amber-600 hover:bg-amber-700 text-white px-1.5 py-0 rounded font-bold cursor-pointer"
-                  title="Cancel edit and start new invoice"
+                  title="Auto-save current draft and start new invoice"
                 >
                   EDIT #{editingSaleId} ✕
                 </button>
@@ -8577,9 +9321,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
-                onClick={resetToNewInvoice}
+                onClick={() => void handleStartNewInvoice()}
                 className="px-1.5 py-0 rounded bg-slate-700 hover:bg-slate-600 text-white border border-slate-600 font-bold flex items-center gap-0.5 cursor-pointer"
-                title="New Sales Invoice (Ctrl+N)"
+                title="Auto-save current invoice to Draft and start New Invoice (Ctrl+N)"
               >
                 <Plus className="w-3 h-3 text-emerald-400" />
                 New
@@ -8613,10 +9357,28 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <button
                 type="button"
                 onClick={openHeldDrawer}
-                className="px-1.5 py-0 rounded bg-indigo-700 hover:bg-indigo-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                className="px-1.5 py-0 rounded bg-amber-700 hover:bg-amber-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
               >
                 <PlayCircle className="w-3 h-3" />
                 Held ({heldInvoices.length})
+              </button>
+              <button
+                type="button"
+                onClick={openPendingDrawer}
+                className="px-1.5 py-0 rounded bg-indigo-700 hover:bg-indigo-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                title="Open Pending Sales Invoices (user-marked pending)"
+              >
+                <PauseCircle className="w-3 h-3" />
+                Pending ({pendingInvoices.length})
+              </button>
+              <button
+                type="button"
+                onClick={openDraftsDrawer}
+                className="px-1.5 py-0 rounded bg-slate-600 hover:bg-slate-500 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                title="Open Unsaved / Auto-Saved Draft Invoices"
+              >
+                <FileClock className="w-3 h-3" />
+                Drafts ({localSalesDrafts.length})
               </button>
               <button
                 type="button"
@@ -8758,6 +9520,73 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               </div>
             </div>
 
+            {/* Hand Carry Section (Controlled by Main Store Settings) */}
+            {enableHandCarry && (
+            <div className="pt-1.5 border-t border-slate-200 flex flex-wrap items-center gap-3 bg-amber-50/50 px-2.5 py-1.5 rounded-lg border border-amber-200/60 mt-1">
+              <label className="flex items-center gap-1.5 cursor-pointer font-bold text-amber-900 text-xs">
+                <input
+                  type="checkbox"
+                  checked={isHandCarry}
+                  onChange={(e) => {
+                    setIsHandCarry(e.target.checked);
+                    if (e.target.checked && !handCarryPersonId) {
+                      const list = handCarryPersonType === 'Salesman' ? salesmenList : handCarryPersonType === 'Medical Representative' ? mrList : suppliersList;
+                      if (list.length > 0) setHandCarryPersonId(Number(list[0].id));
+                    }
+                  }}
+                  className="rounded border-amber-400 text-amber-600 focus:ring-amber-500 w-4 h-4 cursor-pointer"
+                />
+                <span>Hand Carry (Stock Carried By Representative/Supplier)</span>
+              </label>
+
+              {isHandCarry && (
+                <div className="flex items-center gap-2 flex-1 min-w-[280px]">
+                  <select
+                    value={handCarryPersonType}
+                    onChange={(e: any) => {
+                      const val = e.target.value;
+                      setHandCarryPersonType(val);
+                      const list = val === 'Salesman' ? salesmenList : val === 'Medical Representative' ? mrList : suppliersList;
+                      if (list.length > 0) setHandCarryPersonId(Number(list[0].id));
+                      else setHandCarryPersonId(null);
+                    }}
+                    className="px-2 py-0.5 rounded border border-amber-300 font-bold text-xs bg-white text-amber-900"
+                  >
+                    <option value="Salesman">Salesman</option>
+                    <option value="Medical Representative">Medical Rep (MR)</option>
+                    <option value="Supplier">Supplier</option>
+                  </select>
+
+                  <select
+                    value={handCarryPersonId || ''}
+                    onChange={(e) => setHandCarryPersonId(e.target.value ? Number(e.target.value) : null)}
+                    className="flex-1 px-2 py-0.5 rounded border border-amber-300 font-bold text-xs bg-white text-slate-900"
+                  >
+                    <option value="">-- Select {handCarryPersonType} --</option>
+                    {handCarryPersonType === 'Salesman' &&
+                      salesmenList.map((s: any) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name || s.full_name} ({s.code || s.salesman_code || `SM-${s.id}`})
+                        </option>
+                      ))}
+                    {handCarryPersonType === 'Medical Representative' &&
+                      mrList.map((m: any) => (
+                        <option key={m.id} value={m.id}>
+                          {m.full_name || m.name} ({m.mr_code || `MR-${m.id}`})
+                        </option>
+                      ))}
+                    {handCarryPersonType === 'Supplier' &&
+                      suppliersList.map((su: any) => (
+                        <option key={su.id} value={su.id}>
+                          {su.account_name} ({su.account_code})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+            </div>
+            )}
+
             {/* Row 2: FBR, Salesman, Deliveryman, Company, Quick Search (F3) & Row Actions */}
             <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 pt-1 border-t border-slate-200">
               <div className="w-[140px] shrink-0 flex items-center gap-1">
@@ -8830,6 +9659,43 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   ))}
                 </select>
               </div>
+              <div className="w-[155px] shrink-0 flex items-center gap-1">
+                <label htmlFor="access_supply_no_input" className="font-bold text-indigo-700 whitespace-nowrap">
+                  Supply#:
+                </label>
+                <input
+                  id="access_supply_no_input"
+                  type="text"
+                  list="sales-supply-ref-datalist"
+                  value={supplyNumber}
+                  onChange={(e) => handleSupplyNumberChange(e.target.value)}
+                  placeholder={supplyRefOptions.nextSupplyNo || 'SUP-001'}
+                  title="Sticky Supply No: stays default for next invoices until you change or clear it"
+                  className={`w-full min-w-0 px-1 py-0 rounded border font-mono font-bold focus:outline-none ${
+                    supplyNumber.trim()
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-950'
+                      : 'border-slate-300 bg-white text-slate-900 focus:border-indigo-500'
+                  }`}
+                />
+                {supplyNumber.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => handleSupplyNumberChange('')}
+                    title="Clear default Supply No"
+                    className="px-1 py-0 rounded bg-slate-200 hover:bg-rose-100 hover:text-rose-700 text-slate-600 font-bold text-[10px] shrink-0 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleSupplyNumberChange(supplyRefOptions.nextSupplyNo || 'SUP-001')}
+                  title={`Set Next Supply Ref (${supplyRefOptions.nextSupplyNo || 'SUP-001'})`}
+                  className="px-1 py-0 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] shrink-0 cursor-pointer"
+                >
+                  Auto
+                </button>
+              </div>
               <div className="flex-1 min-w-[130px] flex items-center gap-1">
                 <label htmlFor="access_sales_company_filter" className="font-bold text-slate-600 whitespace-nowrap">
                   Company:
@@ -8866,6 +9732,19 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   )}
                 </div>
               </div>
+              <datalist id="sales-supply-ref-datalist">
+                {supplyRefOptions.nextSupplyNo && (
+                  <option value={supplyRefOptions.nextSupplyNo}>
+                    Next Suggested ({supplyRefOptions.nextSupplyNo})
+                  </option>
+                )}
+                {supplyRefOptions.references.map((ref) => (
+                  <option key={ref.supply_number} value={ref.supply_number}>
+                    {ref.town_name ? `${ref.town_name} • ` : ''}
+                    {ref.invoice_count} inv
+                  </option>
+                ))}
+              </datalist>
               <div className="flex-[1.3] min-w-[170px] relative">
                 <div className="flex items-center bg-white border border-slate-300 rounded px-1.5 focus-within:border-emerald-600">
                   <Search className="w-3 h-3 text-emerald-600 mr-1 shrink-0" />
@@ -8908,6 +9787,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           runFastSearch(quickSearchQuery);
                           return;
                         }
+                        salesSearchNavOriginRef.current = 'keyboard';
                         setSearchHighlightIdx((prev) => {
                           const next = Math.min(Math.max(0, searchResults.length - 1), prev + 1);
                           scrollSalesSearchRowIntoView(next);
@@ -8916,6 +9796,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       } else if (e.key === 'ArrowUp') {
                         if (quickSearchQuery.trim().length === 0 && !selectedCompanyFilter) return;
                         e.preventDefault();
+                        salesSearchNavOriginRef.current = 'keyboard';
                         setSearchHighlightIdx((prev) => {
                           const next = Math.max(0, prev - 1);
                           scrollSalesSearchRowIntoView(next);
@@ -9238,10 +10119,23 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     const remainingUnits = round2(row.available_stock_units - row.total_units);
                     const isOverStock =
                       row.item_id !== null && !allowNegativeStock && remainingUnits < 0;
+                    const catMatchForCost =
+                      row.item_id && (!row.lastPurchaseCostRate || Number(row.lastPurchaseCostRate) <= 0)
+                        ? catalogByIdMap.get(Number(row.item_id))
+                        : undefined;
                     const catPurchaseFallback =
-                      row.item_id && (row.lastPurchaseCostRate === null || row.lastPurchaseCostRate === undefined)
-                        ? Number(catalogItems.find((c) => c.id === row.item_id)?.purchase_price || 0)
-                        : Number(row.lastPurchaseCostRate || 0);
+                      Number(row.lastPurchaseCostRate || 0) > 0
+                        ? Number(row.lastPurchaseCostRate)
+                        : Number(
+                            catMatchForCost?.weighted_avg_pack_cost ??
+                              catMatchForCost?.purchase_price ??
+                              row.weighted_avg_pack_cost ??
+                              row.item_pprice ??
+                              (row.saved_cost_price_per_unit
+                                ? Number(row.saved_cost_price_per_unit) *
+                                  Math.max(1, Number(row.units_per_pack || 1))
+                                : 0)
+                          );
 
                     const hasItem = row.item_id !== null && Number(row.item_id) > 0;
                     const isZeroQty =
@@ -9276,6 +10170,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 }}
                                 onBlur={() => {
                                   setTimeout(() => {
+                                    if (isInteractingWithSearchDropdownRef.current) return;
                                     setShowSearchDropdown(false);
                                     setActiveSearchRowIdx((prev) => (prev === rIdx ? null : prev));
                                     if (cancelledCodeEditRef.current || committedCodeEditRef.current) {
@@ -9366,6 +10261,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                   }}
                                   onBlur={() => {
                                     setTimeout(() => {
+                                      if (isInteractingWithSearchDropdownRef.current) return;
                                       setEditingItemName((prev) => (prev?.rowIdx === rIdx ? null : prev));
                                       setShowSearchDropdown(false);
                                       setActiveSearchRowIdx((prev) => (prev === rIdx ? null : prev));
@@ -9455,7 +10351,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                               key={colKey}
                               className={`border-r border-slate-300 p-0 h-[16px] align-middle ${
                                 isZeroQty
-                                  ? 'bg-rose-100 text-rose-950 ring-1 ring-inset ring-rose-300'
+                                  ? 'bg-red-200/90 text-red-950 ring-1 ring-inset ring-red-400'
+                                  : isZeroRow
+                                  ? ''
                                   : 'bg-emerald-50/20'
                               } ${colHighlight('quantity')}`}
                             >
@@ -9468,7 +10366,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 onChange={(e) => updateRowField(rIdx, 'quantity', e.target.value)}
                                 onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'quantity')}
                                 className={`w-full px-1 py-0 border border-transparent focus:border-emerald-600 focus:bg-white text-right font-mono font-bold bg-transparent text-[11px] h-[15px] leading-none outline-none ${
-                                  isZeroQty ? 'text-rose-950 placeholder:text-rose-700' : 'text-slate-900'
+                                  isZeroQty ? 'text-red-950 placeholder:text-red-700' : 'text-slate-900'
                                 }`}
                               />
                             </td>
@@ -9523,7 +10421,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           return (
                             <td
                               key={colKey}
-                              className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-bold text-indigo-900 bg-indigo-50/40 text-[11px] h-[16px] align-middle select-none ${colHighlight('net_rate')}`}
+                              className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-bold text-indigo-900 ${
+                                isZeroRow ? '' : 'bg-indigo-50/40'
+                              } text-[11px] h-[16px] align-middle select-none ${colHighlight('net_rate')}`}
                               title={
                                 hasItem
                                   ? `Net Rate: ${Number(row.unit_price || 0).toFixed(2)} × (1 − ${row.discount_1_percent}%) × (1 − ${row.discount_2_percent}%) = ${Number(row.net_rate || 0).toFixed(2)}`
@@ -9535,7 +10435,16 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           );
                         case 'loose_quantity':
                           return (
-                            <td key={colKey} className={`border-r border-slate-300 p-0 bg-teal-50/20 h-[16px] align-middle ${colHighlight('loose_quantity')}`}>
+                            <td
+                              key={colKey}
+                              className={`border-r border-slate-300 p-0 ${
+                                isZeroQty
+                                  ? 'bg-red-200/90 text-red-950 ring-1 ring-inset ring-red-400'
+                                  : isZeroRow
+                                  ? ''
+                                  : 'bg-teal-50/20'
+                              } h-[16px] align-middle ${colHighlight('loose_quantity')}`}
+                            >
                               {isSyrupItem(row) ? (
                                 <div className="flex items-center justify-center h-[15px] select-none">
                                   <span className="text-[8.5px] text-amber-800 bg-amber-100 border border-amber-300 px-1 py-0 rounded-lg font-bold whitespace-nowrap">
@@ -9551,7 +10460,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                     onFocus={() => setSelectedRowIndex(rIdx)}
                                     onChange={(e) => updateRowField(rIdx, 'loose_quantity', e.target.value)}
                                     onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'loose_quantity')}
-                                    className="w-full px-1 py-0 border border-transparent focus:border-teal-600 focus:bg-white text-right font-mono font-bold text-teal-950 bg-transparent text-[11px] h-[15px] leading-none outline-none"
+                                    className={`w-full px-1 py-0 border border-transparent focus:border-teal-600 focus:bg-white text-right font-mono font-bold bg-transparent text-[11px] h-[15px] leading-none outline-none ${
+                                      isZeroQty ? 'text-red-950' : 'text-teal-950'
+                                    }`}
                                   />
                                   {row.item_id && row.units_per_strip > 1 && (
                                     <button
@@ -9569,7 +10480,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           );
                         case 'loose_rate':
                           return (
-                            <td key={colKey} className={`border-r border-slate-300 p-0 bg-blue-50/20 h-[16px] align-middle ${colHighlight('loose_rate')}`}>
+                            <td key={colKey} className={`border-r border-slate-300 p-0 ${isZeroRow ? '' : 'bg-blue-50/20'} h-[16px] align-middle ${colHighlight('loose_rate')}`}>
                               <NumericInput
                                 id={`cell_${rIdx}_loose_rate`}
                                 disabled={isSyrupItem(row)}
@@ -9588,7 +10499,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           );
                         case 'bonus_quantity':
                           return (
-                            <td key={colKey} className={`border-r border-slate-300 p-0 bg-emerald-50/40 h-[16px] align-middle ${colHighlight('bonus_quantity')}`}>
+                            <td key={colKey} className={`border-r border-slate-300 p-0 ${isZeroRow ? '' : 'bg-emerald-50/40'} h-[16px] align-middle ${colHighlight('bonus_quantity')}`}>
                               <NumericInput
                                 id={`cell_${rIdx}_bonus_quantity`}
                                 value={row.bonus_quantity ?? 0}
@@ -9617,7 +10528,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                                 title="Net Amount (Press Enter to move to next row Item Code)"
                                 className={`w-full px-1 py-0 border border-transparent focus:border-blue-600 text-right font-mono font-black text-[11px] h-[15px] leading-none outline-none ${
                                   isZeroNet
-                                    ? 'bg-orange-100 text-rose-950 ring-1 ring-inset ring-orange-300 focus:bg-orange-50'
+                                    ? 'bg-red-200/90 text-red-950 ring-1 ring-inset ring-red-400 focus:bg-red-100'
+                                    : isZeroRow
+                                    ? 'bg-transparent text-red-950 focus:bg-white'
                                     : 'text-slate-900 bg-slate-50/60 focus:bg-white'
                                 }`}
                               />
@@ -9629,7 +10542,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           return (
                             <td
                               key={colKey}
-                              className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-bold bg-emerald-50/40 text-[11px] h-[16px] align-middle tabular-nums ${
+                              className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-bold ${
+                                isZeroRow ? '' : 'bg-emerald-50/40'
+                              } text-[11px] h-[16px] align-middle tabular-nums ${
                                 roiVal === null
                                   ? 'text-slate-400'
                                   : roiVal < 0
@@ -9650,7 +10565,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                         }
                         case 'last_purchase_price':
                           return (
-                            <td key={colKey} className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-semibold text-amber-900 bg-amber-50/30 text-[11px] h-[16px] align-middle ${colHighlight('last_purchase_price')}`}>
+                            <td key={colKey} className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-semibold text-amber-900 ${isZeroRow ? '' : 'bg-amber-50/30'} text-[11px] h-[16px] align-middle ${colHighlight('last_purchase_price')}`}>
                               {catPurchaseFallback > 0 ? catPurchaseFallback.toFixed(2) : ''}
                             </td>
                           );
@@ -9685,7 +10600,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           );
                         case 'gross_amount':
                           return (
-                            <td key={colKey} className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-semibold text-slate-700 bg-slate-50/30 text-[11px] h-[16px] align-middle ${colHighlight('gross_amount')}`}>
+                            <td key={colKey} className={`border-r border-slate-300 px-1 py-0 text-right font-mono font-semibold text-slate-700 ${isZeroRow ? '' : 'bg-slate-50/30'} text-[11px] h-[16px] align-middle ${colHighlight('gross_amount')}`}>
                               {hasItem && row.gross_amount !== 0 ? row.gross_amount.toFixed(2) : ''}
                             </td>
                           );
@@ -9736,10 +10651,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                             ? 'bg-amber-200/90 ring-2 ring-inset ring-amber-500 font-semibold'
                             : isSearchMatch
                             ? 'bg-sky-100/90 font-medium'
+                            : isZeroRow
+                            ? 'bg-red-100 hover:bg-red-200/80 text-red-950'
                             : isOverStock
                             ? 'bg-rose-100/90'
-                            : isZeroRow
-                            ? 'bg-orange-50/90 hover:bg-orange-100/75'
                             : isSelected
                             ? 'bg-amber-50/90 font-medium'
                             : rIdx % 2 === 0
@@ -9754,6 +10669,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           className={`border-r border-slate-300 px-0.5 py-0 text-center font-mono text-[9.5px] h-[16px] align-middle cursor-pointer select-none ${
                             isMultiRowSelected
                               ? 'bg-sky-600 text-white font-black'
+                              : isZeroRow
+                              ? 'bg-red-200 text-red-950 font-bold'
                               : 'bg-slate-100 text-slate-700'
                           }`}
                         >
@@ -10265,12 +11182,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   onClick={() => {
                     const hasActiveItems = rows.some((r) => r.item_id !== null);
                     if (hasActiveItems) {
-                      handleSaveInvoice('draft');
+                      void handleSaveInvoice('draft');
                     } else {
-                      openPendingDrawer();
+                      void openPendingDrawer();
                     }
                   }}
-                  title="Save current invoice to Pending, or click when empty (or click count) to open Pending Invoices list"
+                  title="Put current invoice in Pending, or click when empty (or click count) to open Pending Invoices list"
                   className="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold flex items-center gap-1 cursor-pointer"
                 >
                   <PauseCircle className="w-3.5 h-3.5" />
@@ -10278,12 +11195,32 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <span
                     onClick={(e) => {
                       e.stopPropagation();
-                      openPendingDrawer();
+                      void openPendingDrawer();
                     }}
                     title="Open Pending Invoices List"
                     className="ml-0.5 px-1 py-0 rounded bg-indigo-800/90 hover:bg-indigo-950 text-indigo-100 text-[10px] font-mono"
                   >
                     ({pendingInvoices.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void saveCurrentToDraftsAndNew()}
+                  title="Save current unsaved invoice to Drafts, or click when empty (or click count) to open Drafts list"
+                  className="px-2.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white border border-slate-500/70 font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <FileClock className="w-3.5 h-3.5 text-slate-200" />
+                  <span>Drafts</span>
+                  <span
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openDraftsDrawer();
+                    }}
+                    title="Open Unsaved / Auto-Saved Draft Invoices List"
+                    className="ml-0.5 px-1 py-0 rounded bg-slate-900/90 hover:bg-slate-950 text-slate-200 text-[10px] font-mono"
+                  >
+                    ({localSalesDrafts.length})
                   </span>
                 </button>
               </div>
@@ -10376,16 +11313,6 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <RotateCcw className="w-3 h-3" />
                   Discard
                 </button>
-                {onBackToDashboard && (
-                  <button
-                    type="button"
-                    onClick={onBackToDashboard}
-                    className="px-2 py-0.5 rounded bg-rose-700 hover:bg-rose-600 text-white font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    <ArrowLeft className="w-3 h-3" />
-                    Close
-                  </button>
-                )}
               </div>
             </div>
           </div>
@@ -10977,15 +11904,20 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         </div>
       )}
 
-      {/* ================= MODAL 3B: PENDING INVOICES DRAWER (SEPARATE FROM HOLD LIST) ================= */}
+      {/* ================= MODAL 3B: PENDING INVOICES DRAWER (SEPARATE FROM HOLD & DRAFTS) ================= */}
       {showPendingDrawer && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-2xl p-5 text-xs space-y-4">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-              <h3 className="text-sm font-bold text-slate-900">
-                Pending Sales Invoices ({pendingInvoices.length})
-              </h3>
-              <div className="flex items-center gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Pending Sales Invoices ({pendingInvoices.length})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Invoices you intentionally put on Pending. Separate from Held and auto-saved Drafts.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
                 {rows.some((r) => r.item_id !== null) && (
                   <button
                     type="button"
@@ -11011,7 +11943,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
             <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-lg">
               <table className="w-full text-left border-collapse text-[11px]">
-                <thead className="bg-slate-900 text-white">
+                <thead className="bg-slate-900 text-white sticky top-0">
                   <tr>
                     <th className="px-3 py-2">Invoice #</th>
                     <th className="px-3 py-2">Date</th>
@@ -11044,7 +11976,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                         <td className="px-3 py-2 uppercase font-bold text-indigo-700">
                           PENDING
                         </td>
-                        <td className="px-3 py-2 text-right font-mono font-bold text-slate-900">
+                        <td className="px-3 py-2 text-right font-mono font-bold text-slate-900 tabular-nums">
                           {formatPKR(p.net_total)}
                         </td>
                         <td className="px-3 py-2 text-right">
@@ -11057,6 +11989,117 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                             className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer"
                           >
                             Resume
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL 3C: AUTO-SAVED / UNPOSTED DRAFT INVOICES DRAWER (SEPARATE FROM PENDING & HOLD) ================= */}
+      {showDraftsDrawer && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-2xl p-5 text-xs space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Draft Sales Invoices ({localSalesDrafts.length})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Unsaved or auto-saved invoices (e.g., when clicking New or switching bills). Strictly separate from Pending and Held invoices.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {rows.some((r) => r.item_id !== null) && (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setShowDraftsDrawer(false);
+                      await saveCurrentToDraftsAndNew();
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold cursor-pointer"
+                  >
+                    + Save Current to Draft &amp; New
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowDraftsDrawer(false)}
+                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-lg">
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead className="bg-slate-900 text-white sticky top-0">
+                  <tr>
+                    <th className="px-3 py-2">Invoice #</th>
+                    <th className="px-3 py-2">Date</th>
+                    <th className="px-3 py-2">Customer</th>
+                    <th className="px-3 py-2 text-center">Items</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2 text-right">Net Amount</th>
+                    <th className="px-3 py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {localSalesDrafts.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="p-5 text-center text-slate-400">
+                        No auto-saved or unposted drafts currently stored.
+                      </td>
+                    </tr>
+                  ) : (
+                    localSalesDrafts.map((ld) => (
+                      <tr
+                        key={ld.localId}
+                        onClick={() => void handleResumeLocalDraft(ld)}
+                        title="Click to reopen this draft invoice"
+                        className="border-b border-slate-100 cursor-pointer bg-slate-50/50 hover:bg-slate-100 transition-colors"
+                      >
+                        <td className="px-3 py-2 font-mono font-bold text-slate-900">{ld.invoiceNumber}</td>
+                        <td className="px-3 py-2 font-mono text-slate-700">{formatAppDate(ld.invoiceDate)}</td>
+                        <td className="px-3 py-2 font-semibold text-slate-900">
+                          {ld.customerName || 'Walk-in Cash Customer'}
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono text-slate-700 tabular-nums">
+                          {ld.itemCount}
+                        </td>
+                        <td className="px-3 py-2 uppercase font-bold text-slate-700">
+                          DRAFT
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {formatPKR(ld.netTotal)}
+                        </td>
+                        <td className="px-3 py-2 text-right space-x-1 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleResumeLocalDraft(ld);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold cursor-pointer"
+                          >
+                            Resume
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteLocalDraft(ld.localId);
+                            }}
+                            className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold cursor-pointer"
+                          >
+                            Delete
                           </button>
                         </td>
                       </tr>
@@ -11380,6 +12423,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               : 'Walk-in Cash Customer'
           }
           initialMessage={salesSmsText}
+          rows={rows}
           onClose={() => setShowSalesSmsModal(false)}
         />
       )}

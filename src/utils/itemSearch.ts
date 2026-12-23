@@ -166,7 +166,7 @@ export function findExactBarcodeOrCodeMatch<T extends BaseSearchableItem>(
 export function searchItems<T extends BaseSearchableItem>(
   indexed: IndexedItem<T>[],
   queryStr: string,
-  limit: number = 40
+  limit: number = 100000
 ): T[] {
   if (!Array.isArray(indexed) || indexed.length === 0) return [];
   const q = String(queryStr || '').trim().toLowerCase();

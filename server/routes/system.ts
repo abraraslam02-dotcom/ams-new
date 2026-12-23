@@ -37,6 +37,14 @@ import {
   resolveSyncConflict,
   resolveAllSyncConflicts,
 } from '../services/operatingModeService.ts';
+import {
+  getHourlyBackupConfig,
+  saveHourlyBackupConfig,
+} from '../services/hourlyBackupScheduler.ts';
+import {
+  createSingleFileZipBuffer,
+  getZipFilenameForDb,
+} from '../utils/zipArchive.ts';
 import { APP_VERSION as SHARED_APP_VERSION, getBuildMetadata } from '../utils/buildInfo.ts';
 import {
   buildWindowsFullInstallerZip,
@@ -498,6 +506,12 @@ systemRouter.put('/settings', authenticateToken, (req: Request, res: Response) =
           ? 1
           : 0
         : Number(existing.batch_wise_purchase ?? 1);
+    const enableHandCarry =
+      body.enable_hand_carry !== undefined
+        ? body.enable_hand_carry
+          ? 1
+          : 0
+        : Number(existing.enable_hand_carry ?? 0);
 
     db.prepare(
       `
@@ -530,6 +544,7 @@ systemRouter.put('/settings', authenticateToken, (req: Request, res: Response) =
           allow_negative_stock = ?,
           batch_wise_sales = ?,
           batch_wise_purchase = ?,
+          enable_hand_carry = ?,
           updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `
@@ -562,6 +577,7 @@ systemRouter.put('/settings', authenticateToken, (req: Request, res: Response) =
       allowNegativeStock,
       batchWiseSales,
       batchWisePurchase,
+      enableHandCarry,
       existing.id
     );
 
@@ -574,7 +590,7 @@ systemRouter.put('/settings', authenticateToken, (req: Request, res: Response) =
       req.user?.id || null,
       req.user?.username || 'Administrator',
       req.ip || '',
-      `Updated store, printing & backup settings (Paper: ${defaultPaperSize}, Printer: ${defaultPrinter}, BatchSales: ${batchWiseSales}, BatchPurchase: ${batchWisePurchase})`
+      `Updated store, printing & backup settings (Paper: ${defaultPaperSize}, Printer: ${defaultPrinter}, BatchSales: ${batchWiseSales}, BatchPurchase: ${batchWisePurchase}, HandCarry: ${enableHandCarry})`
     );
 
     const updated = db.prepare('SELECT * FROM company_settings WHERE id = ?').get(existing.id);
@@ -1020,16 +1036,31 @@ systemRouter.patch('/batch-settings', authenticateToken, (req: AuthenticatedRequ
           : 0
         : 1;
 
+    const enableHandCarry =
+      body.enable_hand_carry !== undefined
+        ? body.enable_hand_carry === true ||
+          body.enable_hand_carry === 1 ||
+          body.enable_hand_carry === '1' ||
+          body.enable_hand_carry === 'true'
+          ? 1
+          : 0
+        : existing.enable_hand_carry !== undefined
+        ? Number(existing.enable_hand_carry) === 1
+          ? 1
+          : 0
+        : 0;
+
     db.prepare(
       `
       UPDATE company_settings
       SET batch_wise_sales = ?,
           batch_wise_purchase = ?,
           allow_negative_stock = ?,
+          enable_hand_carry = ?,
           updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `
-    ).run(batchWiseSales, batchWisePurchase, allowNegativeStock, existing.id);
+    ).run(batchWiseSales, batchWisePurchase, allowNegativeStock, enableHandCarry, existing.id);
 
     const updated = db.prepare('SELECT * FROM company_settings WHERE id = ?').get(existing.id);
 
@@ -1275,6 +1306,62 @@ systemRouter.get('/backups/download/:id', authenticateToken, async (req: Request
     return res.status(500).json({
       success: false,
       error: `Failed to download backup: ${errorMsg}`,
+    });
+  }
+});
+
+/**
+ * GET /api/system/backups/download-zip/:id
+ * Allows authorized administrators to download a WinZip-compatible (.zip) archive of the backup .db file.
+ */
+systemRouter.get('/backups/download-zip/:id', authenticateToken, async (req: Request, res: Response) => {
+  if (!canAdministerSystem(req)) {
+    return res.status(403).json({
+      success: false,
+      error: 'Access Denied: Only authorized administrators can download database backups.',
+    });
+  }
+
+  try {
+    const db = getDatabase();
+    const backupId = Number(req.params.id);
+    const row = db
+      .prepare('SELECT * FROM backup_history WHERE id = ?')
+      .get(backupId) as { filename: string; file_path: string } | undefined;
+
+    const resolvedPath = row ? resolveBackupFilePath(row.file_path, row.filename) : '';
+    if (!row || !resolvedPath || !fs.existsSync(resolvedPath)) {
+      return res.status(404).json({
+        success: false,
+        error: 'Backup file not found on disk.',
+      });
+    }
+
+    const zipFilename = getZipFilenameForDb(row.filename);
+    const dbBuffer = fs.readFileSync(resolvedPath);
+    const zipBuffer = createSingleFileZipBuffer(row.filename, dbBuffer);
+
+    db.prepare(
+      `
+      INSERT INTO auth_audit_logs (user_id, username, action, status, ip_address, details)
+      VALUES (?, ?, 'BACKUP_ZIP_DOWNLOADED', 'INFO', ?, ?)
+    `
+    ).run(
+      req.user?.id || null,
+      req.user?.username || 'Administrator',
+      req.ip || '',
+      `Downloaded WinZip backup archive ${zipFilename} (${zipBuffer.length} bytes)`
+    );
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    return res.send(zipBuffer);
+  } catch (error: unknown) {
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    return res.status(500).json({
+      success: false,
+      error: `Failed to generate WinZip backup: ${errorMsg}`,
     });
   }
 });
@@ -3484,7 +3571,70 @@ systemRouter.post(
         customDDriveFolder,
         notes,
       });
+      if (result.backup?.writtenDirectlyToDDrive) {
+        saveHourlyBackupConfig({
+          lastRunAt: new Date().toISOString(),
+          lastStatus: 'success_direct_d_drive',
+          lastFilename: result.backup.filename,
+          lastSavedPath: result.backup.dDriveExactFilePath || customDDriveFolder || null,
+          lastError: null,
+        });
+      }
       return res.status(result.backup ? 200 : 500).json(result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({ success: false, error: msg });
+    }
+  }
+);
+
+/**
+ * GET /api/system/hourly-backup/config
+ * Returns persistent Auto Hourly D: Backup configuration and scheduler status.
+ */
+systemRouter.get(
+  '/hourly-backup/config',
+  authenticateToken,
+  (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      return res.json({
+        success: true,
+        config: getHourlyBackupConfig(),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return res.status(500).json({ success: false, error: msg });
+    }
+  }
+);
+
+/**
+ * PUT /api/system/hourly-backup/config
+ * Updates Auto Hourly D: Backup toggle, interval (minutes), and target D:\ folder.
+ */
+systemRouter.put(
+  '/hourly-backup/config',
+  authenticateToken,
+  (req: AuthenticatedRequest, res: Response) => {
+    if (!canAdministerSystem(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access Denied: Only authorized administrators can update backup schedule.',
+      });
+    }
+    try {
+      const body = req.body || {};
+      const updated = saveHourlyBackupConfig({
+        enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+        intervalMinutes:
+          body.intervalMinutes !== undefined ? Number(body.intervalMinutes) : undefined,
+        targetFolder:
+          body.targetFolder !== undefined ? String(body.targetFolder) : undefined,
+      });
+      return res.json({
+        success: true,
+        config: updated,
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return res.status(500).json({ success: false, error: msg });
@@ -3524,6 +3674,12 @@ systemRouter.post(
         error,
         downloadedToBrowser,
         username: req.user?.username || 'Super Admin',
+      });
+      saveHourlyBackupConfig({
+        lastRunAt: new Date().toISOString(),
+        lastStatus: success ? 'requires_browser_save' : 'failed',
+        lastSavedPath: savedFilePath || null,
+        lastError: success ? null : error,
       });
       return res.json({
         success: true,

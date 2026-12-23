@@ -61,21 +61,23 @@ export function getBuildMetadata(serveStaticDist?: boolean): BuildMetadata {
   const assetUrls: string[] = [];
   let indexHtmlContent = '';
   let builtAt: string | null = null;
-  try {
-    const assetsDir = path.join(distPath, 'assets');
-    if (fs.existsSync(assetsDir)) {
-      for (const file of fs.readdirSync(assetsDir).sort()) {
-        if (/\.(js|css|woff2?|ttf|svg|png)$/i.test(file)) {
-          assetUrls.push(`/assets/${file}`);
+  if (isProdStatic) {
+    try {
+      const assetsDir = path.join(distPath, 'assets');
+      if (fs.existsSync(assetsDir)) {
+        for (const file of fs.readdirSync(assetsDir).sort()) {
+          if (/\.(js|css|woff2?|ttf|svg|png)$/i.test(file)) {
+            assetUrls.push(`/assets/${file}`);
+          }
         }
       }
+      if (fs.existsSync(distIndexHtml)) {
+        indexHtmlContent = fs.readFileSync(distIndexHtml, 'utf8');
+        builtAt = fs.statSync(distIndexHtml).mtime.toISOString();
+      }
+    } catch {
+      // ignore
     }
-    if (fs.existsSync(distIndexHtml)) {
-      indexHtmlContent = fs.readFileSync(distIndexHtml, 'utf8');
-      builtAt = fs.statSync(distIndexHtml).mtime.toISOString();
-    }
-  } catch {
-    // ignore
   }
 
   const buildHash =

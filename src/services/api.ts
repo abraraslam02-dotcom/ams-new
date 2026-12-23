@@ -460,6 +460,9 @@ async function parseJsonSafe(res: Response): Promise<any> {
   const contentType = String(res.headers.get('content-type') || '').toLowerCase();
   const rawText = await res.text();
   const trimmed = rawText.trim();
+  if (res.status === 429 || trimmed.toLowerCase().includes('rate exceeded')) {
+    throw new Error('Preview server request limit reached temporarily. Please wait a few seconds and try again.');
+  }
   if (!trimmed) return {};
   const looksLikeHtml = trimmed.startsWith('<!') || trimmed.toLowerCase().startsWith('<html');
   if (looksLikeHtml || (!contentType.includes('application/json') && !contentType.includes('+json') && trimmed.startsWith('<'))) {
@@ -653,10 +656,16 @@ export const api = {
     if (params?.endDate) qs.set('endDate', params.endDate);
     const queryStr = qs.toString() ? `?${qs.toString()}` : '';
     try {
-      const res = await authFetch(`/api/system/dashboard-analytics${queryStr}`);
-      const data = await res.json();
-      if (res.ok && data.success) {
-        offlineStorage.cacheApiData('dashboard_analytics', data).catch(() => {});
+      const data = await cachedRead(`dashboard_analytics:${qs.toString()}`, 15000, async () => {
+        const res = await authFetch(`/api/system/dashboard-analytics${queryStr}`);
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+          throw new Error(json?.error || `Dashboard analytics failed (HTTP ${res.status})`);
+        }
+        offlineStorage.cacheApiData('dashboard_analytics', json).catch(() => {});
+        return json;
+      });
+      if (data?.success) {
         return data;
       }
     } catch {
@@ -1090,6 +1099,7 @@ export const api = {
       batch_wise_sales: 1,
       batch_wise_purchase: 1,
       allow_negative_stock: 1,
+      enable_hand_carry: 0,
     };
     return {
       success: true,
@@ -1124,6 +1134,7 @@ export const api = {
     batch_wise_sales?: number | boolean;
     batch_wise_purchase?: number | boolean;
     allow_negative_stock?: number | boolean;
+    enable_hand_carry?: number | boolean;
   }): Promise<{
     success: boolean;
     data: any;
@@ -1519,6 +1530,24 @@ export const api = {
   },
 
   /**
+   * Silently warm frequently-used read caches (Items, Accounts, Sales & Purchases registers)
+   * so switching menus or opening lists feels instantaneous. Safe to call in background.
+   */
+  async warmFastCaches(): Promise<void> {
+    try {
+      await Promise.allSettled([
+        this.getItems({}),
+        this.getAccounts({}),
+        this.getSales({ page: 1, pageSize: 50, status: 'register' }),
+        this.getPurchases({ page: 1, pageSize: 50, status: 'register' }),
+        this.getDashboardAnalytics({}),
+      ]);
+    } catch {
+      // Ignore background warm-up errors
+    }
+  },
+
+  /**
    * Items Master - Fetch all items with search & filtering
    */
   async getItems(params?: {
@@ -1539,21 +1568,30 @@ export const api = {
     if (params?.sortBy) query.append('sortBy', params.sortBy);
     if (params?.sortOrder) query.append('sortOrder', params.sortOrder);
 
-    try {
-      const res = await authFetch(`/api/items?${query.toString()}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.items)) {
-          const enrichedItems = data.items.map((srvItem: any) => ({
-            ...srvItem,
-            sync_status: 'synced' as const,
-            sync_error: null,
-            local_modified: false,
-          }));
-          return { ...data, items: enrichedItems };
-        }
-        return data;
+    const qs = query.toString();
+    const fetchOnlineItems = async () => {
+      const res = await authFetch(`/api/items?${qs}`);
+      if (!res.ok) {
+        throw new Error(`Items fetch failed (HTTP ${res.status})`);
       }
+      const data = await res.json();
+      if (Array.isArray(data.items)) {
+        const enrichedItems = data.items.map((srvItem: any) => ({
+          ...srvItem,
+          sync_status: 'synced' as const,
+          sync_error: null,
+          local_modified: false,
+        }));
+        return { ...data, items: enrichedItems };
+      }
+      return data;
+    };
+
+    try {
+      // Cache non-search item catalogs briefly (25s) — invalidated immediately on any mutation
+      return !params?.q
+        ? await cachedRead(`items:${qs}`, 25000, fetchOnlineItems)
+        : await fetchOnlineItems();
     } catch {
       // Offline fallback: serve directly from latest synchronized IndexedDB
     }
@@ -2896,8 +2934,9 @@ export const api = {
       return st === normReq;
     };
 
-    try {
-      const { res, data } = await authFetchRetryHtml(`/api/purchases?${query.toString()}`);
+    const qs = query.toString();
+    const fetchOnlinePurchases = async () => {
+      const { res, data } = await authFetchRetryHtml(`/api/purchases?${qs}`);
       if (res.ok && data?.success) {
         const srvList: any[] = Array.isArray(data.purchases)
           ? data.purchases
@@ -2922,6 +2961,14 @@ export const api = {
       if (res.status === 401 || res.status === 403) {
         throw new Error(data?.error || `Failed to load purchase invoices (HTTP ${res.status})`);
       }
+      throw new Error(data?.error || `Failed to load purchase invoices (HTTP ${res.status})`);
+    };
+
+    try {
+      const canCache = !params?.q && !params?.exportAll;
+      return canCache
+        ? await cachedRead(`purchases:${qs}`, 15000, fetchOnlinePurchases)
+        : await fetchOnlinePurchases();
     } catch (err: any) {
       const msg = String(err?.message || '');
       if (msg.includes('HTTP 401') || msg.includes('HTTP 403') || msg.includes('Access denied')) {
@@ -3509,6 +3556,21 @@ export const api = {
   },
 
   /**
+   * Purchase Module - Move Posted Purchase Invoice to Hold (with Stock & Double-Entry Reversal)
+   */
+  async holdPurchase(id: number) {
+    const res = await authFetch(`/api/purchases/${id}/hold`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to put purchase invoice on hold');
+    }
+    return data;
+  },
+
+  /**
    * Purchase Module - Cancel Purchase Invoice (with Double-Entry Reversal)
    */
   async cancelPurchase(id: number, reason: string) {
@@ -3608,6 +3670,43 @@ export const api = {
     const data = await res.json();
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to create purchase return');
+    }
+    return data;
+  },
+
+  async updatePurchaseReturn(id: number, payload: any) {
+    const res = await authFetch(`/api/purchases/returns/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to update purchase return');
+    }
+    return data;
+  },
+
+  async postPurchaseReturn(id: number, payload?: any) {
+    const res = await authFetch(`/api/purchases/returns/${id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to post purchase return');
+    }
+    return data;
+  },
+
+  async deletePurchaseReturn(id: number) {
+    const res = await authFetch(`/api/purchases/returns/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to delete purchase return');
     }
     return data;
   },
@@ -3731,6 +3830,64 @@ export const api = {
   },
 
   /**
+   * Sales & Billing Module - Supply No References & Next Auto Supply Reference
+   */
+  async getSalesSupplyReferences(): Promise<{
+    success: boolean;
+    nextSupplyNo: string;
+    references: Array<{
+      supply_number: string;
+      invoice_count: number;
+      unassigned_count: number;
+      total_amount: number;
+      town_name: string;
+      latest_date: string;
+      supply_master_id?: number | null;
+      dispatch_status?: string | null;
+    }>;
+  }> {
+    try {
+      const res = await authFetch('/api/sales/supply-references');
+      if (res.ok) {
+        const data = await parseJsonSafe(res);
+        if (data?.success) return data;
+      }
+    } catch {
+      // Offline fallback from local IndexedDB
+    }
+    const localSales = await offlineStorage.getAll<any>('sales');
+    const grouped = new Map<string, { invoice_count: number; total_amount: number; town_name: string; latest_date: string }>();
+    for (const s of localSales) {
+      if (String(s.status || '').toLowerCase() === 'cancelled') continue;
+      const ref = String(s.supply_number || s.supply_no || '').trim();
+      if (!ref) continue;
+      const cur = grouped.get(ref) || { invoice_count: 0, total_amount: 0, town_name: '', latest_date: '' };
+      cur.invoice_count += 1;
+      cur.total_amount += Number(s.net_total || 0);
+      if (!cur.town_name && (s.supply_town_name || s.town_name)) {
+        cur.town_name = String(s.supply_town_name || s.town_name);
+      }
+      const d = String(s.invoice_date || '').slice(0, 10);
+      if (d && d > cur.latest_date) cur.latest_date = d;
+      grouped.set(ref, cur);
+    }
+    return {
+      success: true,
+      nextSupplyNo: 'SUP-001',
+      references: Array.from(grouped.entries()).map(([supply_number, info]) => ({
+        supply_number,
+        invoice_count: info.invoice_count,
+        unassigned_count: info.invoice_count,
+        total_amount: Number(info.total_amount.toFixed(2)),
+        town_name: info.town_name,
+        latest_date: info.latest_date,
+        supply_master_id: null,
+        dispatch_status: null,
+      })),
+    };
+  },
+
+  /**
    * Sales & Billing Module - Ultra-Fast Item & Batch Search
    */
   async fastSearchSalesItems(q: string = '', limit: number = 30, company?: string) {
@@ -3835,6 +3992,232 @@ export const api = {
     return { success: true, items: enriched, data: enriched, offline: true };
   },
 
+  async getHandCarrySales(params?: { personType?: string; personId?: number | string; status?: string; q?: string }) {
+    const query = new URLSearchParams();
+    if (params?.personType) query.append('personType', String(params.personType));
+    if (params?.personId) query.append('personId', String(params.personId));
+    if (params?.status) query.append('status', String(params.status));
+    if (params?.q) query.append('q', String(params.q));
+    const res = await authFetch(`/api/sales/hand-carry?${query.toString()}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load hand carry sales');
+    return data;
+  },
+
+  async settleHandCarrySale(id: number, payload: { settlement_date: string; settlement_type: string; amount_settled: number; sale_return_id?: number; remarks?: string }) {
+    const res = await authFetch(`/api/sales/hand-carry/${id}/settle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to record settlement');
+    return data;
+  },
+
+  async getHandCarryReports(params?: { personType?: string; personId?: number | string }) {
+    const query = new URLSearchParams();
+    if (params?.personType) query.append('personType', String(params.personType));
+    if (params?.personId) query.append('personId', String(params.personId));
+    const res = await authFetch(`/api/sales/hand-carry/reports?${query.toString()}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load hand carry reports');
+    return data;
+  },
+
+  async getItemAvailabilityOptions() {
+    const res = await authFetch('/api/sales/availability/options');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load availability options');
+    return data;
+  },
+
+  async getItemAvailabilityMatrix(params?: {
+    itemIds?: number[];
+    partyIds?: number[];
+    q?: string;
+    company?: string;
+    stockFilter?: string;
+    onlyWithRules?: boolean;
+  }) {
+    const query = new URLSearchParams();
+    if (params?.itemIds && params.itemIds.length > 0) query.append('itemIds', params.itemIds.join(','));
+    if (params?.partyIds && params.partyIds.length > 0) query.append('partyIds', params.partyIds.join(','));
+    if (params?.q) query.append('q', params.q);
+    if (params?.company && params.company !== 'All') query.append('company', params.company);
+    if (params?.stockFilter && params.stockFilter !== 'all') query.append('stockFilter', params.stockFilter);
+    if (params?.onlyWithRules) query.append('onlyWithRules', '1');
+    const res = await authFetch(`/api/sales/availability/matrix?${query.toString()}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load availability matrix');
+    return data;
+  },
+
+  async saveItemAvailabilityBulk(payload: {
+    action: 'available' | 'unavailable' | 'clear' | 'exclusive' | 'set_mode';
+    itemIds: number[];
+    partyIds?: number[];
+    notes?: string;
+    mode?: 'all' | 'restricted';
+    resetModeToAll?: boolean;
+  }) {
+    const res = await authFetch('/api/sales/availability/bulk-set', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save availability rules');
+    return data;
+  },
+
+  async getItemAvailabilityRules(params?: { q?: string; status?: string }) {
+    const query = new URLSearchParams();
+    if (params?.q) query.append('q', params.q);
+    if (params?.status && params.status !== 'all') query.append('status', params.status);
+    const res = await authFetch(`/api/sales/availability/rules?${query.toString()}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load saved availability rules');
+    return data;
+  },
+
+  async deleteItemAvailabilityRule(id: number) {
+    const res = await authFetch(`/api/sales/availability/rules/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete availability rule');
+    return data;
+  },
+
+  async getPartyItemRestrictions(partyId: number) {
+    const res = await authFetch(`/api/sales/availability/party-restrictions?partyId=${encodeURIComponent(String(partyId))}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) return { success: false, unavailableItemIds: [] as number[], notesByItemId: {} as Record<number, string> };
+    return data as { success: boolean; unavailableItemIds: number[]; notesByItemId: Record<number, string> };
+  },
+
+  async getAvailabilityInvoices(params?: {
+    q?: string;
+    status?: string;
+    salesmanId?: string | number;
+    customerId?: string | number;
+    company?: string;
+    startDate?: string;
+    endDate?: string;
+  }) {
+    const query = new URLSearchParams();
+    if (params?.q) query.append('q', params.q);
+    if (params?.status && params.status !== 'All') query.append('status', params.status);
+    if (params?.salesmanId && params.salesmanId !== 'All') query.append('salesmanId', String(params.salesmanId));
+    if (params?.customerId && params.customerId !== 'All') query.append('customerId', String(params.customerId));
+    if (params?.company && params.company !== 'All') query.append('company', params.company);
+    if (params?.startDate) query.append('startDate', params.startDate);
+    if (params?.endDate) query.append('endDate', params.endDate);
+    const res = await authFetch(`/api/sales/availability-invoices?${query.toString()}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load availability invoices');
+    return data;
+  },
+
+  async getAvailabilitySalesmanSummary() {
+    const res = await authFetch('/api/sales/availability-invoices/salesman-summary');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load salesman availability summary');
+    return data;
+  },
+
+  async getAvailabilityInvoiceById(id: number) {
+    const res = await authFetch(`/api/sales/availability-invoices/${id}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load availability invoice');
+    return data;
+  },
+
+  async getAvailabilityInvoiceOptions() {
+    const res = await authFetch('/api/sales/availability-invoices/options');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load availability options');
+    return data;
+  },
+
+  async getAvailabilityBatchDetails(ids: number[]) {
+    const res = await authFetch('/api/sales/availability-invoices/batch-details', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load bills for printing');
+    return data;
+  },
+
+  async bulkCreateAvailabilityInvoices(payload: any) {
+    const res = await authFetch('/api/sales/availability-invoices/bulk-create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create availability bills');
+    return data;
+  },
+
+  async createAvailabilityInvoice(payload: any) {
+    const res = await authFetch('/api/sales/availability-invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create availability invoice');
+    return data;
+  },
+
+  async returnAvailabilityItems(id: number, payload: {
+    settlement_date: string;
+    return_all?: boolean;
+    items?: Array<{ availability_item_id: number; return_packs: number; return_loose: number }>;
+    remarks?: string;
+  }) {
+    const res = await authFetch(`/api/sales/availability-invoices/${id}/return`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to process availability return');
+    return data;
+  },
+
+  async convertAvailabilityToSale(id: number, payload: {
+    settlement_date: string;
+    convert_all?: boolean;
+    payment_mode: 'Cash' | 'Credit' | 'Partial' | 'Bank';
+    payment_account_id?: number | null;
+    received_amount?: number;
+    items?: Array<{ availability_item_id: number; convert_packs: number; convert_loose: number }>;
+    remarks?: string;
+  }) {
+    const res = await authFetch(`/api/sales/availability-invoices/${id}/convert-to-sale`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to convert availability bill to sale');
+    return data;
+  },
+
+  async cancelAvailabilityInvoice(id: number) {
+    const res = await authFetch(`/api/sales/availability-invoices/${id}/cancel`, {
+      method: 'POST',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to cancel availability invoice');
+    return data;
+  },
+
   /**
    * Sales & Billing Module - Get Sales Register / Held & Draft Invoices
    */
@@ -3846,6 +4229,7 @@ export const api = {
       invoiceType?: string;
       status?: string;
       salesman?: string;
+      supplyNo?: string;
       startDate?: string;
       endDate?: string;
       page?: number;
@@ -3862,6 +4246,7 @@ export const api = {
     if (params?.invoiceType) query.append('invoiceType', params.invoiceType);
     if (params?.status) query.append('status', params.status);
     if (params?.salesman) query.append('salesman', params.salesman);
+    if (params?.supplyNo) query.append('supplyNo', params.supplyNo);
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.page) query.append('page', String(params.page));
@@ -3885,8 +4270,9 @@ export const api = {
       return st === normReq;
     };
 
-    try {
-      const { res, data } = await authFetchRetryHtml(`/api/sales?${query.toString()}`, {
+    const qs = query.toString();
+    const fetchOnlineSales = async () => {
+      const { res, data } = await authFetchRetryHtml(`/api/sales?${qs}`, {
         signal: options?.signal,
       });
       if (res.ok && data?.success) {
@@ -3918,6 +4304,14 @@ export const api = {
       if (res.status === 401 || res.status === 403) {
         throw new Error(data?.error || `Failed to load sales invoices (HTTP ${res.status})`);
       }
+      throw new Error(data?.error || `Failed to load sales invoices (HTTP ${res.status})`);
+    };
+
+    try {
+      const canCache = !params?.q && !params?.exportAll && !options?.signal;
+      return canCache
+        ? await cachedRead(`sales:${qs}`, 15000, fetchOnlineSales)
+        : await fetchOnlineSales();
     } catch (err: any) {
       if (err?.name === 'AbortError' || options?.signal?.aborted) {
         throw err;
@@ -3960,11 +4354,20 @@ export const api = {
         (s) => String(s.invoice_date || s.sale_date || '').slice(0, 10) <= params.endDate!
       );
     }
+    if (!isAllParam(params?.supplyNo)) {
+      const supLower = String(params!.supplyNo).trim().toLowerCase();
+      localSales = localSales.filter(
+        (s) =>
+          String(s.supply_no || s.supply_number || '').toLowerCase().includes(supLower)
+      );
+    }
     if (params?.q && params.q.trim()) {
       const qLower = params.q.trim().toLowerCase();
       localSales = localSales.filter(
         (s) =>
           String(s.invoice_number || '').toLowerCase().includes(qLower) ||
+          String(s.supply_no || '').toLowerCase().includes(qLower) ||
+          String(s.supply_number || '').toLowerCase().includes(qLower) ||
           String(s.customer_name || '').toLowerCase().includes(qLower) ||
           String(s.buyer_name || '').toLowerCase().includes(qLower) ||
           String(s.salesman || '').toLowerCase().includes(qLower) ||
@@ -4498,6 +4901,21 @@ export const api = {
   },
 
   /**
+   * Sales & Billing Module - Move Posted Sales Invoice to Hold (with Stock & Double-Entry Reversal)
+   */
+  async holdSale(id: number) {
+    const res = await authFetch(`/api/sales/${id}/hold`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to put sales invoice on hold');
+    }
+    return data;
+  },
+
+  /**
    * Sales & Billing Module - Delete Draft/Held or Cancel Completed Invoice
    */
   async deleteOrCancelSale(id: number) {
@@ -4517,12 +4935,14 @@ export const api = {
     customerId?: string;
     startDate?: string;
     endDate?: string;
+    status?: string;
   }) {
     const query = new URLSearchParams();
     if (params?.q) query.append('q', params.q);
     if (params?.customerId) query.append('customerId', params.customerId);
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
+    if (params?.status) query.append('status', params.status);
 
     try {
       const res = await authFetch(`/api/sales/returns/list?${query.toString()}`);
@@ -4577,7 +4997,7 @@ export const api = {
       if (res.ok && data.success) {
         return data;
       }
-      if (res.status >= 400 && res.status < 500 && data.error) {
+      if (res.status >= 400 && data.error) {
         throw new Error(data.error);
       }
     } catch (err: any) {
@@ -4595,6 +5015,43 @@ export const api = {
     };
   },
 
+  async updateSaleReturn(id: number, payload: any) {
+    const res = await authFetch(`/api/sales/returns/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to update sales return draft');
+    }
+    return data;
+  },
+
+  async postSaleReturn(id: number, payload?: any) {
+    const res = await authFetch(`/api/sales/returns/${id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to post sales return');
+    }
+    return data;
+  },
+
+  async deleteSaleReturn(id: number) {
+    const res = await authFetch(`/api/sales/returns/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to delete sales return draft');
+    }
+    return data;
+  },
+
   /**
    * Payments & Receipts Vouchers
    */
@@ -4604,6 +5061,7 @@ export const api = {
     startDate?: string;
     endDate?: string;
     q?: string;
+    status?: string;
   }) {
     const query = new URLSearchParams();
     if (params?.voucherType) query.append('voucherType', params.voucherType);
@@ -4611,6 +5069,7 @@ export const api = {
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
+    if (params?.status) query.append('status', params.status);
 
     try {
       const res = await authFetch(`/api/sales/payments?${query.toString()}`);
@@ -4635,12 +5094,18 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (res.ok && data.success) {
         return data;
       }
-    } catch {
-      // Offline fallback
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to save payment voucher');
+      }
+      return data;
+    } catch (err: any) {
+      if (!isOfflineNetworkError(err)) {
+        throw err;
+      }
     }
     const offlineVoucher = await offlineSyncManager.queueOfflineCashBookVoucher({
       voucher_date: payload.voucher_date || getPakistanDateISO(),
@@ -4658,6 +5123,43 @@ export const api = {
       voucher: offlineVoucher.voucher,
       message: 'Payment voucher saved locally (Offline Mode). Will synchronize when online.',
     };
+  },
+
+  async updatePaymentVoucher(id: number, payload: any) {
+    const res = await authFetch(`/api/sales/payments/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data?.error || 'Failed to update payment voucher draft');
+    }
+    return data;
+  },
+
+  async postPaymentVoucher(id: number, payload?: any) {
+    const res = await authFetch(`/api/sales/payments/${id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data?.error || 'Failed to post payment voucher');
+    }
+    return data;
+  },
+
+  async deletePaymentVoucher(id: number) {
+    const res = await authFetch(`/api/sales/payments/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data?.error || 'Failed to delete payment voucher draft');
+    }
+    return data;
   },
 
   /**
@@ -5599,6 +6101,7 @@ export const api = {
     description: string;
     reference_no?: string;
     idempotency_key?: string;
+    status?: 'draft' | 'completed';
     items: Array<{
       inventory_id: number;
       direction: 'INCREASE' | 'DECREASE';
@@ -5612,6 +6115,7 @@ export const api = {
     adjustment_no: string;
     adjustment_id: number;
     journal_voucher_id: number | null;
+    status?: string;
     message: string;
   }> {
     const res = await authFetch('/api/inventory/adjustments', {
@@ -5622,6 +6126,71 @@ export const api = {
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to create stock adjustment.');
+    }
+    return data;
+  },
+
+  async updateStockAdjustment(id: number, payload: {
+    adjustment_date: string;
+    reason_category: 'INCREASE' | 'DECREASE' | 'DAMAGE' | 'EXPIRED' | 'PHYSICAL_DIFFERENCE' | 'CORRECTION';
+    description: string;
+    reference_no?: string;
+    status?: 'draft' | 'completed';
+    items: Array<{
+      inventory_id: number;
+      direction: 'INCREASE' | 'DECREASE';
+      quantity_packs: number;
+      quantity_loose?: number;
+      unit_cost?: number;
+      reason_note?: string;
+    }>;
+  }): Promise<{
+    success: boolean;
+    adjustment_no: string;
+    adjustment_id: number;
+    journal_voucher_id: number | null;
+    status?: string;
+    message: string;
+  }> {
+    const res = await authFetch(`/api/inventory/adjustments/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to update stock adjustment draft.');
+    }
+    return data;
+  },
+
+  async postStockAdjustment(id: number, payload?: any): Promise<{
+    success: boolean;
+    adjustment_no: string;
+    adjustment_id: number;
+    journal_voucher_id: number | null;
+    status?: string;
+    message: string;
+  }> {
+    const res = await authFetch(`/api/inventory/adjustments/${id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to post stock adjustment.');
+    }
+    return data;
+  },
+
+  async deleteStockAdjustment(id: number): Promise<{ success: boolean; message: string }> {
+    const res = await authFetch(`/api/inventory/adjustments/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to delete stock adjustment draft.');
     }
     return data;
   },
@@ -5642,6 +6211,15 @@ export const api = {
     return data;
   },
 
+  async getStockTransferById(id: number): Promise<{ success: boolean; transfer: StockTransfer }> {
+    const res = await authFetch(`/api/inventory/transfers/${id}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to fetch stock transfer.');
+    }
+    return data;
+  },
+
   async createStockTransfer(payload: {
     transfer_date: string;
     from_location: string;
@@ -5649,6 +6227,7 @@ export const api = {
     reference_no?: string;
     remarks?: string;
     idempotency_key?: string;
+    status?: 'draft' | 'completed';
     items: Array<{
       inventory_id: number;
       quantity_packs: number;
@@ -5660,6 +6239,7 @@ export const api = {
     success: boolean;
     transfer_no: string;
     transfer_id: number;
+    status?: string;
     message: string;
   }> {
     const res = await authFetch('/api/inventory/transfers', {
@@ -5670,6 +6250,69 @@ export const api = {
     const data = await res.json();
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to create stock transfer');
+    }
+    return data;
+  },
+
+  async updateStockTransfer(id: number, payload: {
+    transfer_date: string;
+    from_location: string;
+    to_location: string;
+    reference_no?: string;
+    remarks?: string;
+    status?: 'draft' | 'completed';
+    items: Array<{
+      inventory_id: number;
+      quantity_packs: number;
+      quantity_loose?: number;
+      from_rack?: string;
+      to_rack?: string;
+    }>;
+  }): Promise<{
+    success: boolean;
+    transfer_no: string;
+    transfer_id: number;
+    status?: string;
+    message: string;
+  }> {
+    const res = await authFetch(`/api/inventory/transfers/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to update stock transfer draft');
+    }
+    return data;
+  },
+
+  async postStockTransfer(id: number, payload?: any): Promise<{
+    success: boolean;
+    transfer_no: string;
+    transfer_id: number;
+    status?: string;
+    message: string;
+  }> {
+    const res = await authFetch(`/api/inventory/transfers/${id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to post stock transfer');
+    }
+    return data;
+  },
+
+  async deleteStockTransfer(id: number): Promise<{ success: boolean; message: string }> {
+    const res = await authFetch(`/api/inventory/transfers/${id}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to delete stock transfer draft');
     }
     return data;
   },
@@ -6001,6 +6644,19 @@ export const api = {
     return data;
   },
 
+  async deleteAccountingVoucher(id: number, reason: string = 'Voucher deletion requested by user') {
+    const res = await authFetch(`/api/accounting/vouchers/${id}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to delete voucher');
+    }
+    return data;
+  },
+
   async getCustomerLedger(
     params?: {
       accountId?: number | string;
@@ -6016,14 +6672,20 @@ export const api = {
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/customer?${query.toString()}`, {
-      signal: options?.signal,
-    });
-    const data = await parseJsonSafe(res);
-    if (!res.ok || !data.success) {
-      throw new Error(data.error || 'Failed to load customer ledger.');
-    }
-    return data;
+    const qs = query.toString();
+    const loader = async () => {
+      const res = await authFetch(`/api/accounting/ledgers/customer?${qs}`, {
+        signal: options?.signal,
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to load customer ledger.');
+      }
+      return data;
+    };
+    return !params?.q && !options?.signal
+      ? cachedRead(`ledger:customer:${qs}`, 15000, loader)
+      : loader();
   },
 
   async getSupplierLedger(
@@ -6041,14 +6703,20 @@ export const api = {
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/supplier?${query.toString()}`, {
-      signal: options?.signal,
-    });
-    const data = await parseJsonSafe(res);
-    if (!res.ok || !data.success) {
-      throw new Error(data.error || 'Failed to load supplier ledger.');
-    }
-    return data;
+    const qs = query.toString();
+    const loader = async () => {
+      const res = await authFetch(`/api/accounting/ledgers/supplier?${qs}`, {
+        signal: options?.signal,
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to load supplier ledger.');
+      }
+      return data;
+    };
+    return !params?.q && !options?.signal
+      ? cachedRead(`ledger:supplier:${qs}`, 15000, loader)
+      : loader();
   },
 
   async getGeneralLedger(
@@ -6066,14 +6734,20 @@ export const api = {
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.q) query.append('q', params.q);
 
-    const res = await authFetch(`/api/accounting/ledgers/general?${query.toString()}`, {
-      signal: options?.signal,
-    });
-    const data = await parseJsonSafe(res);
-    if (!res.ok || !data.success) {
-      throw new Error(data.error || 'Failed to load general ledger.');
-    }
-    return data;
+    const qs = query.toString();
+    const loader = async () => {
+      const res = await authFetch(`/api/accounting/ledgers/general?${qs}`, {
+        signal: options?.signal,
+      });
+      const data = await parseJsonSafe(res);
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to load general ledger.');
+      }
+      return data;
+    };
+    return !params?.q && !options?.signal
+      ? cachedRead(`ledger:general:${qs}`, 15000, loader)
+      : loader();
   },
 
   async getCashBook(
@@ -6207,12 +6881,18 @@ export const api = {
       startDate?: string;
       endDate?: string;
       accountId?: string | number;
+      town?: string;
+      salesman?: string;
+      includeZero?: boolean;
     }
   ) {
     const query = new URLSearchParams();
     if (params?.startDate) query.append('startDate', params.startDate);
     if (params?.endDate) query.append('endDate', params.endDate);
     if (params?.accountId) query.append('accountId', String(params.accountId));
+    if (params?.town && params.town !== 'all') query.append('town', params.town);
+    if (params?.salesman && params.salesman !== 'all') query.append('salesman', params.salesman);
+    if (params?.includeZero) query.append('includeZero', 'true');
 
     const res = await authFetch(`/api/accounting/reports/${reportType}?${query.toString()}`);
     const data = await parseJsonSafe(res);
@@ -6328,6 +7008,13 @@ export const api = {
   /**
    * Salesman Management & 6 Salesman Reports
    */
+  async getMedicalRepresentatives() {
+    const res = await authFetch('/api/medical-representatives/representatives');
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load medical representatives.');
+    return data;
+  },
+
   async getSalesmen(params?: { status?: string; q?: string }) {
     const query = new URLSearchParams();
     if (params?.status) query.append('status', params.status);
@@ -6664,6 +7351,7 @@ export const api = {
     transactionType?: string;
     category?: string;
     accountId?: string;
+    status?: string;
     page?: number;
     pageSize?: number;
   }) {
@@ -6679,6 +7367,9 @@ export const api = {
     }
     if (params?.accountId && params.accountId !== 'all') {
       query.append('accountId', params.accountId);
+    }
+    if (params?.status && params.status !== 'all') {
+      query.append('status', params.status);
     }
     if (params?.page) query.append('page', String(params.page));
     if (params?.pageSize) query.append('pageSize', String(params.pageSize));
@@ -6730,7 +7421,15 @@ export const api = {
       });
       const data = await parseJsonSafe(res);
       if (res.ok && data.success) return data;
-    } catch {}
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to save cash book voucher');
+      }
+      return data;
+    } catch (err: any) {
+      if (!isOfflineNetworkError(err)) {
+        throw err;
+      }
+    }
     return { success: true, message: 'Cash book voucher saved offline', data: payload };
   },
 
@@ -6743,8 +7442,29 @@ export const api = {
       });
       const data = await parseJsonSafe(res);
       if (res.ok && data.success) return data;
-    } catch {}
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to update cash book voucher');
+      }
+      return data;
+    } catch (err: any) {
+      if (!isOfflineNetworkError(err)) {
+        throw err;
+      }
+    }
     return { success: true, message: 'Cash book voucher updated offline', data: payload };
+  },
+
+  async postCashBookVoucher(id: number | string, payload?: any) {
+    const res = await authFetch(`/api/cash-book/vouchers/${id}/post`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data?.error || 'Failed to post cash book voucher');
+    }
+    return data;
   },
 
   async deleteCashBookVoucher(id: number) {
@@ -6752,9 +7472,17 @@ export const api = {
       const res = await authFetch(`/api/cash-book/vouchers/${id}`, {
         method: 'DELETE',
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (res.ok && data.success) return data;
-    } catch {}
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to delete cash book voucher');
+      }
+      return data;
+    } catch (err: any) {
+      if (!isOfflineNetworkError(err)) {
+        throw err;
+      }
+    }
     return { success: true, message: 'Cash book voucher cancelled offline' };
   },
 
@@ -7153,6 +7881,7 @@ export const api = {
     town_name?: string;
     customer_id?: number | string;
     invoice_number?: string;
+    supply_ref?: string;
     supply_status?: 'ALL' | 'UNASSIGNED' | 'ASSIGNED';
   }) {
     const q = new URLSearchParams();
@@ -7167,7 +7896,19 @@ export const api = {
     return data;
   },
 
+  async getInvoiceSupplyRefGroups(params?: { from_date?: string; to_date?: string }) {
+    const q = new URLSearchParams();
+    if (params?.from_date) q.set('from_date', params.from_date);
+    if (params?.to_date) q.set('to_date', params.to_date);
+    const qs = q.toString();
+    const res = await authFetch(`/api/supply/invoice-supplies/supply-ref-groups${qs ? `?${qs}` : ''}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load Supply No reference groups');
+    return data;
+  },
+
   async createManualInvoiceSupply(payload: {
+    supply_no?: string;
     supply_date: string;
     town_id?: number | null;
     town_name?: string;
@@ -7195,6 +7936,7 @@ export const api = {
     van_number?: string;
     delivery_person_id?: number | null;
     delivery_person_name?: string;
+    group_by?: 'town' | 'supply_ref';
   }) {
     const res = await authFetch('/api/supply/invoice-supplies/auto-preview', {
       method: 'POST',
@@ -7213,6 +7955,7 @@ export const api = {
     delivery_person_name?: string;
     remarks?: string;
     groups: Array<{
+      supply_no?: string;
       town_id?: number | null;
       town_name: string;
       van_number?: string;
@@ -7347,6 +8090,61 @@ export const api = {
     });
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) throw new Error(data.error || 'Failed to cancel Supply');
+    return data;
+  },
+
+  async recordInvoiceSupplyReturn(id: number, payload: Record<string, any>) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/returns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to record return for Supply');
+    return data;
+  },
+
+  async recordInvoiceSupplyRecovery(id: number, payload: Record<string, any>) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/recoveries`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to record recovery for Supply');
+    return data;
+  },
+
+  async cancelInvoiceSupplyRecovery(id: number, recoveryId: number) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/recoveries/${recoveryId}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to cancel recovery receipt');
+    return data;
+  },
+
+  async finalizeInvoiceSupply(
+    id: number,
+    payload?: { recoveries?: any[]; returns?: any[]; remarks?: string }
+  ) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/finalize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to finalize Supply');
+    return data;
+  },
+
+  async unfinalizeInvoiceSupply(id: number) {
+    const res = await authFetch(`/api/supply/invoice-supplies/${id}/unfinalize`, {
+      method: 'POST',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to reopen finalized Supply');
     return data;
   },
 
@@ -8049,6 +8847,9 @@ export const api = {
       dDriveExactFilePath: string;
       dDriveError: string | null;
       sha256: string;
+      zipFilename?: string | null;
+      zipFileSizeBytes?: number;
+      dDriveExactZipFilePath?: string | null;
     } | null;
     message: string;
     error: string | null;
@@ -9184,12 +9985,13 @@ export const api = {
   // =========================================================================
   // MEDICAL REPRESENTATIVE (MR) MANAGEMENT SYSTEM APIS
   // =========================================================================
-  async getMRDashboard(params?: { month?: string; date?: string; mrId?: number; principalId?: number }): Promise<any> {
+  async getMRDashboard(params?: { month?: string; date?: string; mrId?: number; principalId?: number; managerId?: number }): Promise<any> {
     const sp = new URLSearchParams();
     if (params?.month) sp.append('month', params.month);
     if (params?.date) sp.append('date', params.date);
     if (params?.mrId) sp.append('mrId', String(params.mrId));
     if (params?.principalId) sp.append('principalId', String(params.principalId));
+    if (params?.managerId) sp.append('managerId', String(params.managerId));
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     const res = await authFetch(`/api/mr/dashboard${qs}`);
     const data = await parseJsonSafe(res);
@@ -9197,10 +9999,13 @@ export const api = {
     return data;
   },
 
-  async getMRList(params?: { search?: string; status?: string }): Promise<any> {
+  async getMRList(params?: { search?: string; status?: string; managerId?: string | number }): Promise<any> {
     const sp = new URLSearchParams();
     if (params?.search) sp.append('search', params.search);
     if (params?.status) sp.append('status', params.status);
+    if (params?.managerId !== undefined && params?.managerId !== null && params?.managerId !== '') {
+      sp.append('managerId', String(params.managerId));
+    }
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     const res = await authFetch(`/api/mr/representatives${qs}`);
     const data = await parseJsonSafe(res);
@@ -9372,11 +10177,12 @@ export const api = {
     return data;
   },
 
-  async getMRDailyReport(params?: { date?: string; mrId?: number; principalId?: number }): Promise<any> {
+  async getMRDailyReport(params?: { date?: string; mrId?: number; principalId?: number; managerId?: number }): Promise<any> {
     const sp = new URLSearchParams();
     if (params?.date) sp.append('date', params.date);
     if (params?.mrId) sp.append('mrId', String(params.mrId));
     if (params?.principalId) sp.append('principalId', String(params.principalId));
+    if (params?.managerId) sp.append('managerId', String(params.managerId));
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     const res = await authFetch(`/api/mr/reports/daily${qs}`);
     const data = await parseJsonSafe(res);
@@ -9384,11 +10190,12 @@ export const api = {
     return data;
   },
 
-  async getMRMonthlyReport(params?: { month?: string; mrId?: number; principalId?: number }): Promise<any> {
+  async getMRMonthlyReport(params?: { month?: string; mrId?: number; principalId?: number; managerId?: number }): Promise<any> {
     const sp = new URLSearchParams();
     if (params?.month) sp.append('month', params.month);
     if (params?.mrId) sp.append('mrId', String(params.mrId));
     if (params?.principalId) sp.append('principalId', String(params.principalId));
+    if (params?.managerId) sp.append('managerId', String(params.managerId));
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     const res = await authFetch(`/api/mr/reports/monthly${qs}`);
     const data = await parseJsonSafe(res);
@@ -9441,10 +10248,11 @@ export const api = {
     return data;
   },
 
-  async getMRRankingsReport(params?: { month?: string; sortBy?: string }): Promise<any> {
+  async getMRRankingsReport(params?: { month?: string; sortBy?: string; managerId?: number }): Promise<any> {
     const sp = new URLSearchParams();
     if (params?.month) sp.append('month', params.month);
     if (params?.sortBy) sp.append('sortBy', params.sortBy);
+    if (params?.managerId) sp.append('managerId', String(params.managerId));
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     const res = await authFetch(`/api/mr/reports/rankings${qs}`);
     const data = await parseJsonSafe(res);
@@ -9542,6 +10350,83 @@ export const api = {
     const res = await authFetch(`/api/mr/audit-logs${qs}`);
     const data = await parseJsonSafe(res);
     if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load MR audit logs');
+    return data;
+  },
+
+  async getMRManagers(params?: { search?: string; status?: string; designation?: string; principalId?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.search) sp.append('search', params.search);
+    if (params?.status) sp.append('status', params.status);
+    if (params?.designation) sp.append('designation', params.designation);
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/managers${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load managers');
+    return data;
+  },
+
+  async getMRManagerHierarchy(params?: { month?: string; date?: string }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.date) sp.append('date', params.date);
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/managers/hierarchy${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load manager hierarchy');
+    return data;
+  },
+
+  async getMRManagerPerformance(params?: { month?: string; date?: string; designation?: string; principalId?: number }): Promise<any> {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.append('month', params.month);
+    if (params?.date) sp.append('date', params.date);
+    if (params?.designation) sp.append('designation', params.designation);
+    if (params?.principalId) sp.append('principalId', String(params.principalId));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    const res = await authFetch(`/api/mr/managers/performance${qs}`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to load manager performance');
+    return data;
+  },
+
+  async createMRManager(payload: any): Promise<any> {
+    const res = await authFetch('/api/mr/managers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to create manager');
+    return data;
+  },
+
+  async updateMRManager(id: number, payload: any): Promise<any> {
+    const res = await authFetch(`/api/mr/managers/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update manager');
+    return data;
+  },
+
+  async deleteMRManager(id: number): Promise<any> {
+    const res = await authFetch(`/api/mr/managers/${id}`, { method: 'DELETE' });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete manager');
+    return data;
+  },
+
+  async assignMRsToManager(managerId: number, payload: { mr_ids?: number[]; unassign_ids?: number[] }): Promise<any> {
+    const res = await authFetch(`/api/mr/managers/${managerId}/assign-mrs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update manager team');
     return data;
   },
 

@@ -116,7 +116,7 @@ export const MRDashboardTab: React.FC<MRDashboardTabProps> = ({
             <Target className="w-4 h-4 text-blue-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="text-xl font-bold text-blue-300 font-mono">
-            {formatPKR(summary.totalMonthlyTarget)}
+            {formatPKR(summary.totalTargetValue ?? summary.totalMonthlyTarget ?? 0)}
           </div>
           <div className="text-[11px] text-slate-400 mt-1 flex items-center gap-1">
             <span>Target hierarchy</span>
@@ -302,13 +302,22 @@ export const MRDashboardTab: React.FC<MRDashboardTabProps> = ({
               Live MTD achievement ranked by target fulfillment percentage
             </p>
           </div>
-          <button
-            onClick={() => onNavigateSubmodule('mr-rankings')}
-            className="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 font-medium"
-          >
-            <span>Full Rankings Table</span>
-            <ArrowUpRight className="w-3 h-3" />
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => onNavigateSubmodule('mr-managers')}
+              className="text-xs text-purple-300 hover:text-purple-200 flex items-center gap-1 font-medium cursor-pointer"
+            >
+              <span>Managers &amp; Hierarchy</span>
+              <ArrowUpRight className="w-3 h-3" />
+            </button>
+            <button
+              onClick={() => onNavigateSubmodule('mr-rankings')}
+              className="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 font-medium cursor-pointer"
+            >
+              <span>Full Rankings Table</span>
+              <ArrowUpRight className="w-3 h-3" />
+            </button>
+          </div>
         </div>
 
         {records.length === 0 ? (
@@ -356,7 +365,12 @@ export const MRDashboardTab: React.FC<MRDashboardTabProps> = ({
                       </td>
                       <td className="py-2.5 px-3 font-semibold text-cyan-400">{r.mrCode}</td>
                       <td className="py-2.5 px-3 font-sans font-medium text-slate-200">
-                        {r.mrName}
+                        <div>{r.mrName}</div>
+                        {r.managerName && (
+                          <div className="text-[10px] text-purple-300 font-normal">
+                            {r.managerName} ({r.managerDesignation})
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 font-sans text-slate-400 truncate max-w-xs">
                         {r.principalName}

@@ -16,7 +16,12 @@ import {
   Copy,
   ExternalLink,
   Inbox,
+  QrCode,
 } from 'lucide-react';
+
+import { getStoredAuthToken } from '../../services/api';
+import { ShareSalesmanAppModal } from '../mobile/ShareSalesmanAppModal';
+import { DEFAULT_MOBILE_SYNC_SETTINGS, type MobileSyncSettings } from '../../types/mobileSync';
 
 interface ImportSalesmanBookingsPanelProps {
   onImportSuccess?: () => void;
@@ -42,7 +47,7 @@ interface SubmittedMobileBatch {
 }
 
 function getAuthHeaders(): HeadersInit {
-  const token = localStorage.getItem('ams_auth_token') || sessionStorage.getItem('ams_auth_token') || '';
+  const token = getStoredAuthToken() || '';
   return {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -64,18 +69,29 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
   const [submittedBatches, setSubmittedBatches] = useState<SubmittedMobileBatch[]>([]);
   const [pendingSupplies, setPendingSupplies] = useState<any[]>([]);
   const [copiedPwaLink, setCopiedPwaLink] = useState(false);
+  const [syncSettings, setSyncSettings] = useState<MobileSyncSettings>({ ...DEFAULT_MOBILE_SYNC_SETTINGS });
+  const [showShareModal, setShowShareModal] = useState(false);
 
   const salesmanPwaUrl = useMemo(() => {
+    const pub = (syncSettings.public_app_url || '').trim().replace(/\/+$/, '');
+    if (pub) return `${pub}/salesman`;
     if (typeof window === 'undefined') return '/salesman';
     return `${window.location.origin}/salesman`;
-  }, []);
+  }, [syncSettings.public_app_url]);
+
+  const syncModeLabel = useMemo(() => {
+    if (syncSettings.sync_mode === 'offline_only') return 'Offline Only (Manual)';
+    if (syncSettings.sync_mode === 'online_auto') return 'Online Auto-Sync';
+    return 'Hybrid (Offline + Auto-Sync)';
+  }, [syncSettings.sync_mode]);
 
   const fetchHistoryAndPendingSupplies = useCallback(async () => {
     try {
-      const [histRes, supRes, batchRes] = await Promise.all([
+      const [histRes, supRes, batchRes, syncRes] = await Promise.all([
         fetch('/api/enhancements/booking-imports/history', { headers: getAuthHeaders() }),
         fetch('/api/supply/supplies', { headers: getAuthHeaders() }),
         fetch('/api/enhancements/booking-imports/submitted-batches', { headers: getAuthHeaders() }),
+        fetch('/api/enhancements/mobile/sync-settings').catch(() => null),
       ]);
       const histData = await histRes.json();
       if (histData.success) {
@@ -92,6 +108,12 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
         setSubmittedBatches(
           batchData.batches.filter((b: SubmittedMobileBatch) => b.import_status !== 'Imported')
         );
+      }
+      if (syncRes) {
+        const syncData = await syncRes.json().catch(() => null);
+        if (syncData?.success && syncData.settings) {
+          setSyncSettings({ ...DEFAULT_MOBILE_SYNC_SETTINGS, ...syncData.settings });
+        }
       }
     } catch {
       // ignore
@@ -185,8 +207,12 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
             bookingMap.set(bNo, bk);
           }
 
+          const parsedVariantId = Number(row.Variant_ID || row.variant_id || 0);
           bk.items.push({
             item_id: Number(row.Item_ID || row.item_id || 0),
+            variant_id: parsedVariantId > 0 ? parsedVariantId : null,
+            variant_code: String(row.Variant_Code || row.variant_code || ''),
+            variant_name: String(row.Variant_Name || row.variant_name || ''),
             item_code: String(row.Item_Code || row.item_code || ''),
             item_name: String(row.Item_Name || row.item_name || ''),
             company_name: String(row.Company_Name || row.company_name || ''),
@@ -194,6 +220,7 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
             trade_price: Number(row.Trade_Price || row.trade_price || 0),
             quantity: Number(row.Quantity || row.quantity || 0),
             bonus_qty: Number(row.Bonus_Qty || row.bonus_qty || 0),
+            tax_amount: Number(row.Tax_Amount || row.tax_amount || 0),
             remarks: String(row.Remarks || row.remarks || ''),
           });
         }
@@ -300,6 +327,7 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
       });
       await fetchHistoryAndPendingSupplies();
       if (onImportSuccess) onImportSuccess();
+      if (onImportCompleted) await onImportCompleted();
     } catch (err: unknown) {
       setBanner({
         type: 'error',
@@ -322,13 +350,18 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
       {/* Dedicated Salesman Booking PWA Live URL & Installation Banner */}
       <div className="bg-gradient-to-r from-emerald-950 via-teal-900 to-slate-900 text-white rounded-2xl p-4 shadow-md flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-extrabold uppercase tracking-wider">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-emerald-300">
+            <span className="uppercase tracking-wider font-extrabold">
               Separate Installable Android PWA
             </span>
-            <span className="text-xs text-emerald-200 font-semibold">
-              Super Admin Recipient: abrar.aslam02@gmail.com
-            </span>
+            <span className="text-slate-400">•</span>
+            <span>Sync Policy: {syncModeLabel}</span>
+            {syncSettings.auto_import_to_supply_bookings && (
+              <>
+                <span className="text-slate-400">•</span>
+                <span>Auto-Import Enabled</span>
+              </>
+            )}
           </div>
           <h3 className="text-sm font-extrabold">
             Salesman Field Booking PWA URL:{' '}
@@ -337,18 +370,27 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
             </code>
           </h3>
           <p className="text-xs text-slate-300">
-            Share this link with salesmen to open in Google Chrome on Android and tap <strong>"Install App"</strong>. Bookings sync here automatically and via JSON/Excel email.
+            Share this link or QR code with salesmen to install on Android Chrome. Configure Offline/Online sync rules in System Settings.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowShareModal(true)}
+            className="px-3.5 py-2 rounded-xl bg-white text-slate-900 hover:bg-emerald-50 font-extrabold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
+          >
+            <QrCode className="w-4 h-4 text-emerald-700" />
+            Share App / QR &amp; WhatsApp
+          </button>
+
           <button
             type="button"
             onClick={handleCopyLink}
             className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs flex items-center gap-1.5 border border-white/15 cursor-pointer"
           >
             {copiedPwaLink ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-            {copiedPwaLink ? 'Copied PWA URL!' : 'Copy Salesman PWA URL'}
+            {copiedPwaLink ? 'Copied PWA URL!' : 'Copy Link'}
           </button>
 
           <a
@@ -362,6 +404,12 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
           </a>
         </div>
       </div>
+
+      <ShareSalesmanAppModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        defaultPublicUrl={syncSettings.public_app_url}
+      />
 
       {/* Main Import Card */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-4">
@@ -453,7 +501,7 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
                         {batch.salesman_name} ({batch.salesman_code})
                       </span>
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
                           batch.import_status === 'Imported'
                             ? 'bg-emerald-100 text-emerald-800'
                             : 'bg-amber-100 text-amber-800'
@@ -585,7 +633,7 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
                       </span>
                     </div>
                     <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
                         bk.is_valid
                           ? 'bg-emerald-100 text-emerald-800'
                           : 'bg-rose-100 text-rose-800'
@@ -606,39 +654,54 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
                       <table className="w-full text-left border-collapse text-[11px]">
                         <thead>
                           <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                            <th className="py-1 px-2">Item</th>
+                            <th className="py-1 px-2">Item & Variant</th>
                             <th className="py-1 px-2 text-center">Qty</th>
                             <th className="py-1 px-2 text-center">Bonus</th>
                             <th className="py-1 px-2 text-center">Offer %</th>
                             <th className="py-1 px-2 text-center">Party %</th>
                             <th className="py-1 px-2">FIFO Batch Allocation</th>
+                            <th className="py-1 px-2 text-right">Est. Tax</th>
                             <th className="py-1 px-2 text-right">Net Amt</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {bk.lines.map((ln: any, lIdx: number) => (
-                            <tr key={lIdx} className="border-b border-slate-100">
-                              <td className="py-1 px-2 font-semibold">
-                                {ln.item_name} ({ln.item_code})
-                              </td>
-                              <td className="py-1 px-2 text-center font-mono">{ln.quantity}</td>
-                              <td className="py-1 px-2 text-center font-mono text-amber-700">
-                                {ln.bonus_quantity}
-                              </td>
-                              <td className="py-1 px-2 text-center font-mono">
-                                {ln.offer_discount_percent}%
-                              </td>
-                              <td className="py-1 px-2 text-center font-mono">
-                                {ln.party_discount_percent}%
-                              </td>
-                              <td className="py-1 px-2 font-mono text-indigo-700">
-                                {ln.fifo_batches_summary || 'Auto FIFO'}
-                              </td>
-                              <td className="py-1 px-2 text-right font-mono font-bold text-emerald-700">
-                                Rs. {Number(ln.net_amount || 0).toFixed(2)}
-                              </td>
-                            </tr>
-                          ))}
+                          {bk.lines.map((ln: any, lIdx: number) => {
+                            const lineTax = Number(
+                              ln.estimated_tax_amount ??
+                                (Number(ln.tax_amount || 0) + Number(ln.further_tax_amount || 0))
+                            );
+                            return (
+                              <tr key={lIdx} className="border-b border-slate-100">
+                                <td className="py-1 px-2 font-semibold">
+                                  {ln.item_name} ({ln.item_code})
+                                  {ln.variant_name && (
+                                    <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-[10px]">
+                                      {ln.variant_name}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-1 px-2 text-center font-mono tabular-nums">{ln.quantity}</td>
+                                <td className="py-1 px-2 text-center font-mono text-amber-700 tabular-nums">
+                                  {ln.bonus_quantity}
+                                </td>
+                                <td className="py-1 px-2 text-center font-mono tabular-nums">
+                                  {ln.offer_discount_percent}%
+                                </td>
+                                <td className="py-1 px-2 text-center font-mono tabular-nums">
+                                  {ln.party_discount_percent}%
+                                </td>
+                                <td className="py-1 px-2 font-mono text-indigo-700">
+                                  {ln.fifo_batches_summary || 'Auto FIFO'}
+                                </td>
+                                <td className="py-1 px-2 text-right font-mono text-amber-700 tabular-nums">
+                                  Rs. {lineTax.toFixed(2)}
+                                </td>
+                                <td className="py-1 px-2 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                                  Rs. {Number(ln.net_amount || 0).toFixed(2)}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -711,7 +774,7 @@ export const ImportSalesmanBookingsPanel: React.FC<ImportSalesmanBookingsPanelPr
                       {imp.total_bookings_in_file ?? imp.total_bookings ?? 0}
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800">
                     {imp.status}
                   </span>
                 </div>

@@ -30,6 +30,8 @@ interface VoucherManagementViewProps {
   initialVoucherType?: VoucherTypeCode;
 }
 
+const ACTIVE_ACCOUNTING_VOUCHER_DRAFT_KEY = 'ams_active_accounting_voucher_draft_v1';
+
 const VOUCHER_TYPES: Array<{
   code: VoucherTypeCode;
   label: string;
@@ -112,12 +114,82 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
   // Reverse Modal State
   const [reversingVoucher, setReversingVoucher] = useState<AccountingVoucher | null>(null);
   const [reverseReason, setReverseReason] = useState('Authorized Accounting Correction');
+  // Delete Modal State
+  const [deletingVoucher, setDeletingVoucher] = useState<AccountingVoucher | null>(null);
+  const [deleteReason, setDeleteReason] = useState('Correction / Removal of fake or test entry');
+  const [isDeleting, setIsDeleting] = useState(false);
+  const draftRestoredRef = useRef(false);
 
+  const hasUnsavedVoucherWork =
+    Boolean(editingVoucherId) ||
+    referenceNumber.trim().length > 0 ||
+    narration.trim().length > 0 ||
+    lines.some((l) => Number(l.debit_amount || 0) > 0 || Number(l.credit_amount || 0) > 0);
+
+  // Restore ongoing unposted voucher draft once on mount
   useEffect(() => {
-    if (initialVoucherType) {
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(ACTIVE_ACCOUNTING_VOUCHER_DRAFT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.editingVoucherId) setEditingVoucherId(Number(parsed.editingVoucherId));
+      if (parsed.voucherType) setVoucherType(parsed.voucherType);
+      if (parsed.voucherNumber) setVoucherNumber(String(parsed.voucherNumber));
+      if (parsed.voucherDate) setVoucherDate(String(parsed.voucherDate));
+      if (parsed.referenceNumber !== undefined) setReferenceNumber(String(parsed.referenceNumber));
+      if (parsed.narration !== undefined) setNarration(String(parsed.narration));
+      if (parsed.createdBy) setCreatedBy(String(parsed.createdBy));
+      if (Array.isArray(parsed.lines) && parsed.lines.length > 0) setLines(parsed.lines);
+    } catch {
+      // ignore corrupted draft
+    }
+  }, []);
+
+  // Persist unposted voucher work across navigation and reloads
+  useEffect(() => {
+    if (!draftRestoredRef.current) return;
+    try {
+      if (hasUnsavedVoucherWork) {
+        localStorage.setItem(
+          ACTIVE_ACCOUNTING_VOUCHER_DRAFT_KEY,
+          JSON.stringify({
+            editingVoucherId,
+            voucherType,
+            voucherNumber,
+            voucherDate,
+            referenceNumber,
+            narration,
+            createdBy,
+            lines,
+          })
+        );
+      } else {
+        localStorage.removeItem(ACTIVE_ACCOUNTING_VOUCHER_DRAFT_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [
+    hasUnsavedVoucherWork,
+    editingVoucherId,
+    voucherType,
+    voucherNumber,
+    voucherDate,
+    referenceNumber,
+    narration,
+    createdBy,
+    lines,
+  ]);
+
+  // Only sync initialVoucherType prop when there is no ongoing unposted draft/edit
+  useEffect(() => {
+    if (initialVoucherType && !hasUnsavedVoucherWork) {
       setVoucherType(initialVoucherType);
     }
-  }, [initialVoucherType]);
+  }, [initialVoucherType, hasUnsavedVoucherWork]);
 
   useEffect(() => {
     if (!feedback || feedback.type !== 'success') return;
@@ -234,7 +306,7 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
       setAccounts(accList);
       setVouchers(vRes.vouchers || []);
       setStats(vRes.stats || null);
-      if (!voucherNumber) {
+      if (!voucherNumber && !hasUnsavedVoucherWork) {
         fetchNextNumber(voucherType);
         applyDefaultAccountsForType(voucherType, accList);
       }
@@ -251,6 +323,7 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
     filterSearch,
     voucherNumber,
     voucherType,
+    hasUnsavedVoucherWork,
     fetchNextNumber,
     applyDefaultAccountsForType,
   ]);
@@ -357,6 +430,11 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
     setEditingVoucherId(null);
     setReferenceNumber('');
     setNarration('');
+    try {
+      localStorage.removeItem(ACTIVE_ACCOUNTING_VOUCHER_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
     fetchNextNumber(type);
     applyDefaultAccountsForType(type, accounts);
   };
@@ -451,6 +529,24 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
       loadData();
     } catch (err: any) {
       setFeedback({ type: 'error', message: err.message });
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingVoucher) return;
+    try {
+      setIsDeleting(true);
+      const res = await api.deleteAccountingVoucher(deletingVoucher.id, deleteReason);
+      setFeedback({
+        type: 'success',
+        message: res.message || `Voucher ${deletingVoucher.voucher_number} deleted successfully.`,
+      });
+      setDeletingVoucher(null);
+      loadData();
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err.message || 'Failed to delete voucher' });
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -1031,6 +1127,18 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
                             <RotateCcw className="w-3.5 h-3.5" />
                           </button>
                         )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeletingVoucher(v);
+                            setDeleteReason('Correction / Removal of fake or test entry');
+                          }}
+                          className="p-1 text-red-600 hover:text-red-900 bg-red-50 hover:bg-red-100 rounded"
+                          title="Permanently Delete Voucher & Reverse GL Balances"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </td>
                   </tr>
@@ -1238,6 +1346,91 @@ export const VoucherManagementView: React.FC<VoucherManagementViewProps> = ({
                 className="px-3 py-1.5 font-bold text-white bg-rose-600 hover:bg-rose-700 rounded"
               >
                 Confirm Formal Reversal
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Voucher Modal */}
+      {deletingVoucher && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg border border-red-200 shadow-2xl w-full max-w-lg p-5 space-y-4 text-xs">
+            <div className="flex items-center gap-2.5 text-red-700 border-b border-red-100 pb-3">
+              <div className="p-2 bg-red-100 rounded-full text-red-700">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Delete Voucher: {deletingVoucher.voucher_number} ({deletingVoucher.voucher_type})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Date: {formatAppDate(deletingVoucher.voucher_date)} · Amount: PKR{' '}
+                  {Number(deletingVoucher.total_debit || 0).toLocaleString()}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-md text-amber-900 space-y-1.5 leading-relaxed">
+              <div className="flex items-center gap-1.5 font-bold text-amber-950">
+                <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>Full Double-Entry Reversal & Ledger Cleanup</span>
+              </div>
+              <p>
+                Deleting this voucher will permanently remove all associated General Ledger lines,
+                immediately restoring accounts like <strong>Individual Investor Investment Payable</strong>,{' '}
+                <strong>Bank Accounts Control</strong>, Cash, and Customers back to their original true balances.
+              </p>
+              <p className="text-[11px] text-amber-800">
+                Any fake or test entries (such as 2 lac / PKR 200,000) will be completely wiped from the register and reports.
+              </p>
+            </div>
+
+            {deletingVoucher.narration && (
+              <div className="p-2 bg-slate-50 border border-slate-200 rounded text-slate-700">
+                <span className="font-semibold text-slate-600">Narration:</span> {deletingVoucher.narration}
+              </div>
+            )}
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Reason for Deletion <span className="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="e.g. Fake entry / Test transaction cleanup"
+                className="w-full px-2.5 py-2 border border-slate-300 rounded focus:ring-1 focus:ring-red-500 focus:border-red-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={() => setDeletingVoucher(null)}
+                className="px-3.5 py-1.5 text-slate-700 hover:bg-slate-100 rounded font-medium disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeleting}
+                onClick={handleConfirmDelete}
+                className="px-4 py-1.5 font-bold text-white bg-red-600 hover:bg-red-700 rounded shadow-sm flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {isDeleting ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Deleting & Recalculating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Confirm Permanent Delete</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

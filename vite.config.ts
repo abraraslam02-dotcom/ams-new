@@ -18,6 +18,7 @@ function buildOfflineFirstSwScript(assetUrls: string[], buildHash: string): stri
     '/',
     '/index.html',
     '/salesman',
+    '/salesman/',
     '/manifest.json',
     '/salesman-manifest.json',
     '/pwa-192x192.png',
@@ -34,6 +35,13 @@ const SW_VERSION = 'ams-sw-v17-${buildHash}';
 const RUNTIME_CACHE = 'ams-runtime-v17-${buildHash}';
 const FONT_CACHE = 'ams-fonts-v17';
 const PRECACHE_URLS = ${JSON.stringify(uniqueUrls, null, 2)};
+
+async function fetchUrlsInBatches(urls, worker, batchSize = 4) {
+  for (let i = 0; i < urls.length; i += batchSize) {
+    const chunk = urls.slice(i, i + batchSize);
+    await Promise.allSettled(chunk.map((url) => worker(url)));
+  }
+}
 
 async function migrateExistingRuntimeCache(targetCache) {
   try {
@@ -85,21 +93,21 @@ self.addEventListener('install', (event) => {
     try {
       const cache = await caches.open(RUNTIME_CACHE);
       await migrateExistingRuntimeCache(cache);
-      await Promise.allSettled(
-        PRECACHE_URLS.map(async (url) => {
-          try {
-            const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
-            if (
-              res &&
-              res.status === 200 &&
-              !res.redirected &&
-              !String(res.url || '').includes('__cookie_check')
-            ) {
-              await cache.put(url, res.clone());
-            }
-          } catch (e) {}
-        })
-      );
+      await fetchUrlsInBatches(PRECACHE_URLS, async (url) => {
+        try {
+          const existing = await cache.match(url);
+          if (existing) return;
+          const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+          if (
+            res &&
+            res.status === 200 &&
+            !res.redirected &&
+            !String(res.url || '').includes('__cookie_check')
+          ) {
+            await cache.put(url, res.clone());
+          }
+        } catch (e) {}
+      }, 4);
     } catch (e) {}
     await self.skipWaiting();
   })());
@@ -140,19 +148,17 @@ self.addEventListener('message', (event) => {
     event.waitUntil((async () => {
       try {
         const cache = await caches.open(RUNTIME_CACHE);
-        await Promise.allSettled(
-          event.data.urls.map(async (u) => {
-            try {
-              const existing = await cache.match(u);
-              if (!existing) {
-                const res = await fetch(u, { credentials: 'same-origin' });
-                if (res && res.status === 200 && !res.redirected) {
-                  await cache.put(u, res.clone());
-                }
+        await fetchUrlsInBatches(event.data.urls, async (u) => {
+          try {
+            const existing = await cache.match(u);
+            if (!existing) {
+              const res = await fetch(u, { credentials: 'same-origin' });
+              if (res && res.status === 200 && !res.redirected) {
+                await cache.put(u, res.clone());
               }
-            } catch (e) {}
-          })
-        );
+            }
+          } catch (e) {}
+        }, 4);
       } catch (e) {}
     })());
   }
@@ -164,7 +170,7 @@ self.addEventListener('fetch', (event) => {
   if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') return;
   const url = new URL(req.url);
 
-  // Cache cross-origin Google Fonts with safe offline fallback so offline startup never stalls on font requests
+  // Cache cross-origin Google Fonts and CDN-hosted Tesseract OCR assets for offline reuse
   if (url.origin !== self.location.origin) {
     if (url.hostname.includes('fonts.googleapis.com') || url.hostname.includes('fonts.gstatic.com')) {
       event.respondWith((async () => {
@@ -183,6 +189,17 @@ self.addEventListener('fetch', (event) => {
             headers: { 'Content-Type': 'text/css; charset=utf-8' },
           });
         }
+      })());
+    } else if (url.hostname === 'cdn.jsdelivr.net' && url.pathname.includes('tesseract')) {
+      event.respondWith((async () => {
+        const ocrCache = await caches.open(FONT_CACHE);
+        const cached = await ocrCache.match(req);
+        if (cached) return cached;
+        const res = await fetch(req);
+        if (res && res.ok) {
+          await ocrCache.put(req, res.clone());
+        }
+        return res;
       })());
     }
     return;
@@ -295,8 +312,11 @@ self.addEventListener('fetch', (event) => {
 `;
 }
 
-export default defineConfig(() => {
-  const BUILD_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+export default defineConfig(({ command }) => {
+  const BUILD_ID =
+    command === 'build'
+      ? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+      : 'dev';
   return {
     define: {
       __AMS_BUILD_ID__: JSON.stringify(BUILD_ID),
@@ -348,6 +368,10 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      sourcemap: false,
+      emptyOutDir: true,
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

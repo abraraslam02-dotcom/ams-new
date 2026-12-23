@@ -429,6 +429,22 @@ export const ERP_MODULE_CATALOG: ErpModuleCatalogEntry[] = [
     defaultColor: 'emerald',
   },
   {
+    key: 'sales-hand-carry',
+    defaultLabel: 'Hand Carry Register',
+    category: 'Sales Management',
+    target: { kind: 'tab', tabId: 'sales-hand-carry' },
+    defaultIcon: 'briefcase',
+    defaultColor: 'amber',
+  },
+  {
+    key: 'sales-availability',
+    defaultLabel: 'Availability Bills',
+    category: 'Sales Management',
+    target: { kind: 'tab', tabId: 'sales-availability' },
+    defaultIcon: 'file-text',
+    defaultColor: 'amber',
+  },
+  {
     key: 'sales-lookup',
     defaultLabel: 'Sales Lookup',
     category: 'Sales Management',

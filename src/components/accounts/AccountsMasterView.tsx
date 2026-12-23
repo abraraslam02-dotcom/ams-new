@@ -851,8 +851,16 @@ export const AccountsMasterView: React.FC<AccountsMasterViewProps> = ({
                             <CornerDownRight className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                           )}
                           <div>
-                            <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                            <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
                               <span>{acc.account_name}</span>
+                              {Number(acc.is_local_udhar || 0) === 1 && (
+                                <span
+                                  className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-200"
+                                  title="Shown automatically in Local Udhar Register"
+                                >
+                                  Local Udhar
+                                </span>
+                              )}
                               {(acc.sub_accounts_count || 0) > 0 && (
                                 <span
                                   className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-200 text-slate-700"

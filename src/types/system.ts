@@ -130,6 +130,7 @@ export interface CompanySettings {
   allow_negative_stock?: number;
   batch_wise_sales?: number;
   batch_wise_purchase?: number;
+  enable_hand_carry?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -721,6 +722,8 @@ export interface BoostTaskResult {
 export interface BoostQueryBenchmark {
   name: string;
   durationMs: number;
+  durationBeforeMs?: number;
+  speedupPct?: number;
   planUsesIndex: boolean;
   planDetail: string;
 }
@@ -733,6 +736,9 @@ export interface DatabaseBoostResult {
   durationMs: number;
   databasePath: string;
   journalMode: string;
+  cacheSizeMb?: number;
+  mmapSizeMb?: number;
+  compressionEnabled?: boolean;
   sizeBeforeBytes: number;
   sizeAfterBytes: number;
   mainDbBeforeBytes: number;

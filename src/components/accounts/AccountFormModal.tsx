@@ -93,6 +93,7 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
     assigned_salesman_id: null,
     assigned_salesman_name: '',
     credit_limit: 0,
+    is_local_udhar: 0,
     status: 'Active',
     notes: '',
   };
@@ -226,6 +227,7 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
         assigned_salesman_id: editingAccount.assigned_salesman_id ?? null,
         assigned_salesman_name: editingAccount.assigned_salesman_name || '',
         credit_limit: editingAccount.credit_limit || 0,
+        is_local_udhar: Number(editingAccount.is_local_udhar || 0) === 1 ? 1 : 0,
         status: editingAccount.status,
         notes: editingAccount.notes || '',
       });
@@ -462,6 +464,7 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
         const res = await api.createAccount(payload);
         onSaved(res.account);
       }
+      window.dispatchEvent(new CustomEvent('ams-local-udhar-updated'));
       onClose();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -687,6 +690,36 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
                   ))}
                 </select>
               </div>
+
+              {/* Use as Local Udhar Option (Registered Customers -> Local Udhar Register) */}
+              {formData.main_group === 'PARTY ACCOUNTS' &&
+                ['customer', 'customers', 'customer & supplier'].includes(
+                  (isCustomGroup ? customGroupName : formData.account_group).trim().toLowerCase()
+                ) && (
+                  <div className="sm:col-span-2">
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-amber-300 bg-amber-50/70 hover:bg-amber-50 transition-colors cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(formData.is_local_udhar)}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            is_local_udhar: e.target.checked ? 1 : 0,
+                          })
+                        }
+                        className="mt-0.5 h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500 cursor-pointer"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-amber-950">
+                          Use as Local Udhar
+                        </div>
+                        <div className="text-[11px] text-amber-800 leading-snug">
+                          Automatically show this registered customer in the Local Udhar module (keeps name &amp; mobile number synced).
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                )}
             </div>
           </div>
 

@@ -12,60 +12,18 @@ import {
   resolveDuplicateLedgerEntries,
 } from '../services/ledgerIntegrityService.ts';
 import { flagAffectedSnapshotsForBackdatedDate } from '../services/financialPositionService.ts';
+import {
+  resolveFinancialPillar,
+  resolveMainGroupFromPillar,
+  FINANCIAL_PILLARS,
+  type FinancialPillar,
+} from '../utils/accountPillar.ts';
+import { recomputeRfAccountBalances, recomputeInvestmentBalances } from './loansInvestments.ts';
+import { getTaxModeMeta } from '../utils/taxCalculation.ts';
+
+export { resolveFinancialPillar, resolveMainGroupFromPillar, FINANCIAL_PILLARS, type FinancialPillar };
 
 export const accountingRouter = Router();
-
-export type FinancialPillar =
-  | 'Assets'
-  | 'Liabilities'
-  | 'Capital / Equity'
-  | 'Income'
-  | 'Expenses';
-
-export const FINANCIAL_PILLARS: FinancialPillar[] = [
-  'Assets',
-  'Liabilities',
-  'Capital / Equity',
-  'Income',
-  'Expenses',
-];
-
-export function resolveFinancialPillar(accountGroup: string, balanceType: string = 'Debit'): FinancialPillar {
-  if (['Customer', 'Cash in Hand', 'Bank', 'Assets'].includes(accountGroup)) return 'Assets';
-  if (['Supplier', 'Liabilities', 'Loans'].includes(accountGroup)) return 'Liabilities';
-  if (['Capital', 'Drawings'].includes(accountGroup)) return 'Capital / Equity';
-  if (['Sales Income', 'Purchase Discount', 'Other Income'].includes(accountGroup)) return 'Income';
-  if (
-    [
-      'Purchases',
-      'Purchase Returns',
-      'Rent',
-      'Electricity',
-      'Salaries',
-      'Shop Expenses',
-      'Other Expenses',
-    ].includes(accountGroup)
-  ) {
-    return 'Expenses';
-  }
-  if (accountGroup === 'Customer & Supplier') {
-    return balanceType === 'Credit' ? 'Liabilities' : 'Assets';
-  }
-  return 'Assets';
-}
-
-export function resolveMainGroupFromPillar(
-  pillar: FinancialPillar,
-  accountGroup: string
-): 'PARTY ACCOUNTS' | 'FINANCIAL ACCOUNTS' | 'INCOME & EXPENSE ACCOUNTS' {
-  if (['Customer', 'Supplier', 'Customer & Supplier'].includes(accountGroup)) {
-    return 'PARTY ACCOUNTS';
-  }
-  if (pillar === 'Income' || pillar === 'Expenses') {
-    return 'INCOME & EXPENSE ACCOUNTS';
-  }
-  return 'FINANCIAL ACCOUNTS';
-}
 
 function getNextAccountingVoucherNumber(voucherType: string): string {
   const db = getDatabase();
@@ -227,9 +185,11 @@ accountingRouter.get('/coa', (req: Request, res: Response) => {
       .all(...params) as Array<Record<string, any>>;
 
     const enriched: Array<Record<string, any>> = rows.map((r) => {
-      const resolvedPillar =
-        (r.financial_category as FinancialPillar) ||
-        resolveFinancialPillar(String(r.account_group), String(r.current_balance_type));
+      const resolvedPillar = resolveFinancialPillar(
+        String(r.account_group),
+        String(r.current_balance_type),
+        String(r.account_code)
+      );
       return {
         ...r,
         financial_category: resolvedPillar,
@@ -363,9 +323,12 @@ accountingRouter.post('/coa', (req: Request, res: Response) => {
       });
     }
 
-    const pillar = FINANCIAL_PILLARS.includes(financial_category)
-      ? (financial_category as FinancialPillar)
-      : resolveFinancialPillar(account_group);
+    const derivedPillar = resolveFinancialPillar(account_group, 'Debit', cleanCode);
+    const pillar =
+      FINANCIAL_PILLARS.includes(financial_category) &&
+      (financial_category !== 'Assets' || derivedPillar === 'Assets')
+        ? (financial_category as FinancialPillar)
+        : derivedPillar;
     const mainGroup = resolveMainGroupFromPillar(pillar, account_group);
     const defaultBalType: 'Debit' | 'Credit' =
       opening_balance_type === 'Credit' || opening_balance_type === 'Debit'
@@ -1164,6 +1127,189 @@ accountingRouter.post('/vouchers/:id/reverse', (req: Request, res: Response) => 
       success: true,
       message: `Voucher ${orig.voucher_number} safely reversed via Reversal Voucher ${(revVoucher as any)?.voucher_number}.`,
       reversalVoucher: revVoucher,
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return res.status(400).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * DELETE /api/accounting/vouchers/:id
+ * Permanently delete any accounting voucher (BRV, BPV, CRV, CPV, JV, CV).
+ * Reverses and removes all linked journal entry lines, recalculates touched account balances
+ * (including Individual Investor Investment Payable 2180, Bank Accounts Control FIN-1020, etc.),
+ * cascades deletion to any linked investment/RF transactions, unlinks cheques/cash-book vouchers,
+ * and flags backdated snapshots.
+ */
+accountingRouter.delete('/vouchers/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const voucherId = Number(req.params.id);
+    const { reason = 'Voucher deletion requested by user' } = req.body || {};
+
+    const voucher = db
+      .prepare('SELECT * FROM accounting_vouchers WHERE id = ?')
+      .get(voucherId) as Record<string, any> | undefined;
+
+    if (!voucher) {
+      return res.status(404).json({ success: false, error: 'Voucher not found.' });
+    }
+
+    if (voucher.voucher_date) {
+      checkPeriodOpen(String(voucher.voucher_date));
+    }
+
+    const touchedAccounts = new Set<number>();
+    const touchedRfAccounts = new Set<number>();
+    const touchedInvestments = new Set<number>();
+
+    // 1. Collect accounts from voucher lines
+    const vLines = db
+      .prepare('SELECT account_id FROM accounting_voucher_lines WHERE voucher_id = ?')
+      .all(voucherId) as Array<{ account_id: number }>;
+    for (const l of vLines) {
+      if (l.account_id) touchedAccounts.add(Number(l.account_id));
+    }
+
+    // 2. Collect journal entries to delete
+    const linkedJeIds = new Set<number>();
+    if (voucher.journal_entry_id) {
+      linkedJeIds.add(Number(voucher.journal_entry_id));
+    }
+
+    const refJes = db
+      .prepare("SELECT id FROM journal_entries WHERE reference_type = 'VOUCHER' AND reference_id = ?")
+      .all(voucherId) as Array<{ id: number }>;
+    for (const r of refJes) {
+      linkedJeIds.add(Number(r.id));
+    }
+
+    for (const jeId of linkedJeIds) {
+      const jeLines = db
+        .prepare('SELECT account_id FROM journal_entry_lines WHERE journal_entry_id = ?')
+        .all(jeId) as Array<{ account_id: number }>;
+      for (const jl of jeLines) {
+        if (jl.account_id) touchedAccounts.add(Number(jl.account_id));
+      }
+    }
+
+    const hasTable = (tableName: string) => {
+      return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName);
+    };
+
+    // 3. Find any running finance transactions linked to this voucher (if table exists)
+    const rfTxs: Array<{ id: number; rf_account_id: number }> = hasTable('running_finance_transactions')
+      ? (db
+          .prepare('SELECT id, rf_account_id FROM running_finance_transactions WHERE voucher_id = ?')
+          .all(voucherId) as Array<{ id: number; rf_account_id: number }>)
+      : [];
+    for (const rfTx of rfTxs) {
+      if (rfTx.rf_account_id) touchedRfAccounts.add(Number(rfTx.rf_account_id));
+    }
+
+    // 4. Find any investment transactions linked to this voucher (if table exists)
+    const invTxs: Array<{ id: number; investment_id: number }> = hasTable('investment_transactions')
+      ? (db
+          .prepare('SELECT id, investment_id FROM investment_transactions WHERE voucher_id = ?')
+          .all(voucherId) as Array<{ id: number; investment_id: number }>)
+      : [];
+    for (const invTx of invTxs) {
+      if (invTx.investment_id) touchedInvestments.add(Number(invTx.investment_id));
+    }
+
+    const tx = db.transaction(() => {
+      // Unlink any vouchers referencing this voucher
+      db.prepare('UPDATE accounting_vouchers SET reversal_voucher_id = NULL WHERE reversal_voucher_id = ?').run(
+        voucherId
+      );
+      db.prepare('UPDATE accounting_vouchers SET reversed_from_voucher_id = NULL WHERE reversed_from_voucher_id = ?').run(
+        voucherId
+      );
+
+      // Unlink cheques and cash_book_vouchers if tables exist
+      // Unlink cheques if table and column exist
+      if (hasTable('cheques')) {
+        try {
+          const chCols = db.prepare('PRAGMA table_info(cheques)').all() as Array<{ name: string }>;
+          if (chCols.some((c) => c.name === 'accounting_voucher_id')) {
+            db.prepare('UPDATE cheques SET accounting_voucher_id = NULL WHERE accounting_voucher_id = ?').run(voucherId);
+          }
+        } catch (e) {}
+      }
+      // Unlink cash_book_vouchers if column exists
+      if (hasTable('cash_book_vouchers')) {
+        const cbCols = db.prepare('PRAGMA table_info(cash_book_vouchers)').all() as Array<{ name: string }>;
+        if (cbCols.some((c) => c.name === 'accounting_voucher_id')) {
+          db.prepare('UPDATE cash_book_vouchers SET accounting_voucher_id = NULL WHERE accounting_voucher_id = ?').run(
+            voucherId
+          );
+        }
+      }
+
+      // Delete running finance transactions linked to this voucher
+      if (hasTable('running_finance_transactions')) {
+        for (const rfTx of rfTxs) {
+          db.prepare('DELETE FROM running_finance_transactions WHERE id = ?').run(rfTx.id);
+        }
+      }
+
+      // Delete investment transactions linked to this voucher
+      if (hasTable('investment_transactions')) {
+        for (const invTx of invTxs) {
+          db.prepare('DELETE FROM investment_transactions WHERE id = ?').run(invTx.id);
+        }
+      }
+
+      // Delete journal entry lines and entries
+      for (const jeId of linkedJeIds) {
+        db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
+        db.prepare('DELETE FROM journal_entries WHERE id = ?').run(jeId);
+      }
+
+      // Delete voucher lines
+      db.prepare('DELETE FROM accounting_voucher_lines WHERE voucher_id = ?').run(voucherId);
+
+      // Delete voucher itself
+      db.prepare('DELETE FROM accounting_vouchers WHERE id = ?').run(voucherId);
+
+      // Recalculate balances for all affected accounts
+      for (const accId of touchedAccounts) {
+        recalculateAccountBalance(accId);
+      }
+
+      // Recompute running finance accounts
+      for (const rfId of touchedRfAccounts) {
+        recomputeRfAccountBalances(db, rfId);
+      }
+
+      // Recompute investments
+      for (const invId of touchedInvestments) {
+        recomputeInvestmentBalances(db, invId);
+      }
+    });
+
+    tx();
+
+    // Flag affected snapshots for backdated date
+    flagAffectedSnapshotsForBackdatedDate(
+      String(voucher.voucher_date || getPakistanDateISO()),
+      `Deleted Voucher (${voucher.voucher_type})`,
+      `Deleted Voucher ${voucher.voucher_number} (Rs. ${voucher.total_debit || 0})`,
+      'accounting_vouchers',
+      voucherId,
+      Number(voucher.total_debit || 0),
+      (req as any).user?.username || 'Super Admin'
+    );
+
+    return res.json({
+      success: true,
+      message: `Voucher ${voucher.voucher_number} (${voucher.voucher_type}, Rs. ${Number(
+        voucher.total_debit || 0
+      ).toLocaleString()}) and all linked General Ledger entries permanently deleted. Balances updated.`,
+      deletedVoucherId: voucherId,
+      voucherNumber: voucher.voucher_number,
+      recalculatedAccountsCount: touchedAccounts.size,
     });
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -1981,6 +2127,7 @@ function computeAllAccountPeriodBalances(startDate?: string, endDate?: string) {
          FROM journal_entry_lines jl
          INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
          WHERE je.status = 'posted'
+           AND COALESCE(je.reference_type, '') != 'OPENING_BALANCE'
            AND ${POSTED_INVOICE_JE_FILTER_SQL}
            AND je.entry_date < ?
          GROUP BY jl.account_id`
@@ -1991,7 +2138,11 @@ function computeAllAccountPeriodBalances(startDate?: string, endDate?: string) {
     }
   }
 
-  const periodConds: string[] = ["je.status = 'posted'", POSTED_INVOICE_JE_FILTER_SQL];
+  const periodConds: string[] = [
+    "je.status = 'posted'",
+    "COALESCE(je.reference_type, '') != 'OPENING_BALANCE'",
+    POSTED_INVOICE_JE_FILTER_SQL,
+  ];
   const periodParams: unknown[] = [];
   if (startDate && startDate.trim()) {
     periodConds.push('je.entry_date >= ?');
@@ -2037,9 +2188,12 @@ function computeAllAccountPeriodBalances(startDate?: string, endDate?: string) {
     const periodCredit = round2(period.cr);
     const signedClosing = round2(signedOpen + periodDebit - periodCredit);
 
-    const pillar =
-      (acc.financial_category as FinancialPillar) ||
-      resolveFinancialPillar(String(acc.account_group), String(acc.current_balance_type));
+    const closingType = signedClosing < 0 ? 'Credit' : 'Debit';
+    const pillar = resolveFinancialPillar(
+      String(acc.account_group),
+      closingType,
+      String(acc.account_code)
+    );
 
     return {
       id,
@@ -2048,6 +2202,7 @@ function computeAllAccountPeriodBalances(startDate?: string, endDate?: string) {
       main_group: String(acc.main_group),
       account_group: String(acc.account_group),
       financial_category: pillar,
+      status: String(acc.status || 'Active'),
       parent_account_id: acc.parent_account_id,
       is_system_account: Number(acc.is_system_account || 0),
       opening_debit: signedOpen > 0 ? round2(signedOpen) : 0,
@@ -2192,6 +2347,21 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
       case 'balance-sheet': {
         // Compute cumulative Net Profit up to endDate for Retained Earnings / Equity
         const cumulativeBalances = computeAllAccountPeriodBalances(undefined, endDate);
+        const asOfDate = (endDate && endDate.trim() ? endDate.trim().slice(0, 10) : getPakistanDateISO());
+
+        let includeLocalUdhar = true;
+        let includeCommittees = true;
+        try {
+          const fsRow = db
+            .prepare('SELECT include_local_udhar_in_assets, include_committees_in_position FROM financial_settings WHERE id = 1')
+            .get() as { include_local_udhar_in_assets?: number; include_committees_in_position?: number } | undefined;
+          if (fsRow) {
+            includeLocalUdhar = Number(fsRow.include_local_udhar_in_assets ?? 1) === 1;
+            includeCommittees = Number(fsRow.include_committees_in_position ?? 1) === 1;
+          }
+        } catch {
+          // Table may not exist on minimal setups
+        }
 
         const incomeNet = round2(
           cumulativeBalances
@@ -2205,32 +2375,366 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
         );
         const retainedNetProfit = round2(incomeNet - expenseNet);
 
-        const assetRows = cumulativeBalances
-          .filter((b) => b.financial_category === 'Assets' && b.signed_closing !== 0)
-          .map((b) => ({
-            ...b,
-            amount: round2(b.signed_closing),
-          }));
+        const assetRows: Array<Record<string, any>> = [];
+        const liabilityRows: Array<Record<string, any>> = [];
+        const equityRows: Array<Record<string, any>> = [];
 
-        const liabilityRows = cumulativeBalances
-          .filter((b) => b.financial_category === 'Liabilities' && b.signed_closing !== 0)
-          .map((b) => ({
-            ...b,
-            amount: round2(-b.signed_closing),
-          }));
+        let committeeCoaNet = 0;
+        let rfCoaPayable = 0;
+        let investorCoaPayable = 0;
 
-        const equityRows = cumulativeBalances
-          .filter((b) => b.financial_category === 'Capital / Equity' && b.signed_closing !== 0)
-          .map((b) => ({
-            ...b,
-            amount: round2(-b.signed_closing), // Capital is Credit (+), Drawings is Debit (-)
-          }));
+        for (const b of cumulativeBalances) {
+          const codeUpper = b.account_code.toUpperCase();
+          const grp = b.account_group;
+          const signed = round2(b.signed_closing);
+
+          if (b.financial_category === 'Income' || b.financial_category === 'Expenses') {
+            continue;
+          }
+          if (b.financial_category === 'Capital / Equity') {
+            if (signed !== 0) {
+              equityRows.push({
+                ...b,
+                amount: round2(-signed), // Capital is Credit (+), Drawings is Debit (-)
+              });
+            }
+            continue;
+          }
+
+          // Control 1155 is superseded by live Local Udhar Register receivables when enabled
+          if (codeUpper === '1155' && includeLocalUdhar) {
+            continue;
+          }
+          // Committees COA control accounts (reconciled below without double counting)
+          if ((codeUpper === '1160' || codeUpper === '2150') && includeCommittees) {
+            committeeCoaNet = round2(committeeCoaNet + signed);
+            continue;
+          }
+
+          if (codeUpper === '2160' || codeUpper === '2170') {
+            rfCoaPayable = round2(rfCoaPayable + -signed);
+          }
+          if (codeUpper === '2180' || codeUpper === '2190') {
+            investorCoaPayable = round2(investorCoaPayable + -signed);
+          }
+
+          if (signed === 0) continue;
+
+          // Customer accounts: Debit = Receivable (Asset), Credit = Customer Advance (Liability)
+          if (['Customer', 'Customers'].includes(grp)) {
+            if (signed > 0.005) {
+              assetRows.push({ ...b, amount: round2(signed) });
+            } else if (signed < -0.005) {
+              liabilityRows.push({
+                ...b,
+                account_group: 'Customer Advance',
+                account_name: `${b.account_name} (Customer Advance)`,
+                financial_category: 'Liabilities',
+                amount: round2(Math.abs(signed)),
+              });
+            }
+            continue;
+          }
+
+          // Supplier accounts: Credit = Payable (Liability), Debit = Supplier Advance (Asset)
+          if (['Supplier', 'Suppliers'].includes(grp)) {
+            if (signed < -0.005) {
+              liabilityRows.push({ ...b, amount: round2(Math.abs(signed)) });
+            } else if (signed > 0.005) {
+              assetRows.push({
+                ...b,
+                account_group: 'Supplier Advance',
+                account_name: `${b.account_name} (Supplier Advance)`,
+                financial_category: 'Assets',
+                amount: round2(signed),
+              });
+            }
+            continue;
+          }
+
+          // Dual Customer & Supplier accounts
+          if (grp === 'Customer & Supplier') {
+            if (signed > 0.005) {
+              assetRows.push({ ...b, amount: round2(signed) });
+            } else if (signed < -0.005) {
+              liabilityRows.push({ ...b, amount: round2(Math.abs(signed)) });
+            }
+            continue;
+          }
+
+          // Cash & Bank keep signed amount under Assets so negative overdrawn cash is transparent
+          if (['Cash in Hand', 'Bank', 'Bank Accounts'].includes(grp) || ['FIN-1010', '1010', '1020'].includes(codeUpper)) {
+            assetRows.push({ ...b, amount: round2(signed) });
+            continue;
+          }
+
+          if (b.financial_category === 'Assets') {
+            if (signed > 0) {
+              assetRows.push({ ...b, amount: round2(signed) });
+            } else {
+              liabilityRows.push({
+                ...b,
+                financial_category: 'Liabilities',
+                amount: round2(Math.abs(signed)),
+              });
+            }
+          } else if (b.financial_category === 'Liabilities') {
+            if (signed < 0) {
+              liabilityRows.push({ ...b, amount: round2(Math.abs(signed)) });
+            } else {
+              assetRows.push({
+                ...b,
+                financial_category: 'Assets',
+                amount: round2(signed),
+              });
+            }
+          }
+        }
+
+        // Local Udhar Register (operational receivables)
+        let localUdharTotal = 0;
+        let localUdharCount = 0;
+        if (includeLocalUdhar) {
+          try {
+            const luRows = db
+              .prepare(
+                `SELECT
+                   p.id, p.person_name, p.current_balance,
+                   COUNT(t.id) AS tx_count,
+                   COALESCE(SUM(t.udhar_amount), 0) - COALESCE(SUM(t.received_amount), 0) AS bal
+                 FROM local_udhar_persons p
+                 LEFT JOIN local_udhar_transactions t
+                   ON t.person_id = p.id
+                   AND DATE(t.entry_date) <= DATE(?)
+                 WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
+                 GROUP BY p.id`
+              )
+              .all(asOfDate) as Array<{ id: number; person_name: string; current_balance: number; tx_count: number; bal: number }>;
+
+            for (const lu of luRows) {
+              const effBal = Number(lu.tx_count || 0) > 0
+                ? Number(lu.bal || 0)
+                : !endDate
+                ? Number(lu.current_balance || 0)
+                : 0;
+              if (effBal > 0.005) {
+                localUdharTotal = round2(localUdharTotal + effBal);
+                localUdharCount++;
+              }
+            }
+
+            if (localUdharTotal > 0.005) {
+              assetRows.push({
+                id: -1155,
+                account_code: '1155',
+                account_name: `Local Udhar Register (${localUdharCount} active customers)`,
+                main_group: 'FINANCIAL ACCOUNTS',
+                account_group: 'Local Udhar Register',
+                financial_category: 'Assets',
+                amount: localUdharTotal,
+                is_module_row: true,
+              });
+            }
+          } catch {
+            // Table may not exist on fresh DB
+          }
+        }
+
+        // Committees (BC) non-duplicating reconciliation
+        let committeeAssetAmount = 0;
+        let committeeLiabilityAmount = 0;
+        if (includeCommittees) {
+          try {
+            const comms = db
+              .prepare("SELECT id, committee_name, total_deposited, total_received FROM committees WHERE LOWER(COALESCE(status,'active')) IN ('active', 'completed')")
+              .all() as Array<{ id: number; committee_name: string; total_deposited: number; total_received: number }>;
+            let netCommAsset = 0;
+            let netCommLiab = 0;
+            for (const c of comms) {
+              const net = round2(Number(c.total_deposited || 0) - Number(c.total_received || 0));
+              if (net > 0.005) netCommAsset = round2(netCommAsset + net);
+              else if (net < -0.005) netCommLiab = round2(netCommLiab + Math.abs(net));
+            }
+            if (Math.abs(committeeCoaNet) < 1) {
+              committeeAssetAmount = netCommAsset;
+              committeeLiabilityAmount = netCommLiab;
+            } else if (committeeCoaNet >= 0) {
+              committeeAssetAmount = round2(Math.max(committeeCoaNet, netCommAsset));
+              committeeLiabilityAmount = netCommLiab;
+            } else {
+              committeeAssetAmount = netCommAsset;
+              committeeLiabilityAmount = round2(Math.max(Math.abs(committeeCoaNet), netCommLiab));
+            }
+            if (committeeAssetAmount > 0.005) {
+              assetRows.push({
+                id: -1160,
+                account_code: '1160',
+                account_name: 'Committees (BC) Receivable Net',
+                main_group: 'FINANCIAL ACCOUNTS',
+                account_group: 'Committees Receivable',
+                financial_category: 'Assets',
+                amount: committeeAssetAmount,
+                is_module_row: true,
+              });
+            }
+            if (committeeLiabilityAmount > 0.005) {
+              liabilityRows.push({
+                id: -2150,
+                account_code: '2150',
+                account_name: 'Committees (BC) Payable Net',
+                main_group: 'FINANCIAL ACCOUNTS',
+                account_group: 'Committees Payable',
+                financial_category: 'Liabilities',
+                amount: committeeLiabilityAmount,
+                is_module_row: true,
+              });
+            }
+          } catch {
+            // Optional table
+          }
+        }
+
+        // Running Finance (RF) module differential vs COA 2160/2170
+        let rfExtra = 0;
+        try {
+          const rfRows = db
+            .prepare("SELECT id, current_utilized, accrued_markup FROM running_finance_accounts WHERE LOWER(COALESCE(status,'active'))='active'")
+            .all() as Array<{ id: number; current_utilized: number; accrued_markup: number }>;
+          const rfPrincipal = round2(
+            rfRows.reduce((s, r) => {
+              const txSum = db
+                .prepare(
+                  `SELECT COALESCE(SUM(CASE WHEN transaction_type = 'RF Withdrawal / Amount Utilized' THEN amount WHEN transaction_type = 'RF Deposit / Principal Repayment' THEN -amount ELSE 0 END), 0) AS net_prin
+                   FROM running_finance_transactions WHERE rf_account_id = ? AND DATE(transaction_date) <= DATE(?)`
+                )
+                .get(r.id, asOfDate) as { net_prin: number } | undefined;
+              return s + Math.max(0, Number(txSum?.net_prin ?? r.current_utilized ?? 0));
+            }, 0)
+          );
+          const rfMarkup = round2(rfRows.reduce((s, r) => s + Math.max(0, Number(r.accrued_markup || 0)), 0));
+          const rfTotal = round2(rfPrincipal + rfMarkup);
+          rfExtra = round2(Math.max(0, rfTotal - Math.max(0, rfCoaPayable)));
+          if (rfExtra > 0.005) {
+            liabilityRows.push({
+              id: -2160,
+              account_code: '2160-MOD',
+              account_name: 'Running Finance (RF) Unposted Balance & Markup',
+              main_group: 'FINANCIAL ACCOUNTS',
+              account_group: 'Running Finance',
+              financial_category: 'Liabilities',
+              amount: rfExtra,
+              is_module_row: true,
+            });
+          }
+        } catch {
+          // Optional table
+        }
+
+        // Investor Liabilities differential vs COA 2180/2190
+        let invExtra = 0;
+        try {
+          const invRows = db
+            .prepare("SELECT id, original_amount, unpaid_profit FROM investments WHERE LOWER(COALESCE(status,'active'))='active' AND DATE(investment_date) <= DATE(?)")
+            .all(asOfDate) as Array<{ id: number; original_amount: number; unpaid_profit: number }>;
+          const invCapital = round2(
+            invRows.reduce((s, r) => {
+              const capTx = db
+                .prepare(
+                  `SELECT COALESCE(SUM(CASE WHEN transaction_type = 'Capital Return' THEN amount ELSE 0 END), 0) AS ret
+                   FROM investment_transactions WHERE investment_id = ? AND DATE(transaction_date) <= DATE(?)`
+                )
+                .get(r.id, asOfDate) as { ret: number } | undefined;
+              return s + Math.max(0, Number(r.original_amount || 0) - Number(capTx?.ret || 0));
+            }, 0)
+          );
+          const invProfit = round2(invRows.reduce((s, r) => s + Math.max(0, Number(r.unpaid_profit || 0)), 0));
+          const invTotal = round2(invCapital + invProfit);
+          invExtra = round2(Math.max(0, invTotal - Math.max(0, investorCoaPayable)));
+          if (invExtra > 0.005) {
+            liabilityRows.push({
+              id: -2180,
+              account_code: '2180-MOD',
+              account_name: 'Investor Capital & Unpaid Profit Balance',
+              main_group: 'FINANCIAL ACCOUNTS',
+              account_group: 'Investor Liabilities',
+              financial_category: 'Liabilities',
+              amount: invExtra,
+              is_module_row: true,
+            });
+          }
+        } catch {
+          // Optional table
+        }
+
+        // Custom Financial Assets & Liabilities Registers (unlinked to COA)
+        try {
+          const regAssets = db
+            .prepare(
+              `SELECT id, asset_code, asset_name, category, current_value
+               FROM financial_asset_register
+               WHERE status = 'Active' AND DATE(acquisition_date) <= DATE(?)
+                 AND COALESCE(is_coa_linked, 0) = 0 AND linked_account_id IS NULL
+               ORDER BY category ASC, asset_code ASC`
+            )
+            .all(asOfDate) as Array<{ id: number; asset_code: string; asset_name: string; category: string; current_value: number }>;
+          for (const ra of regAssets) {
+            const val = round2(Math.max(0, Number(ra.current_value || 0)));
+            if (val > 0.005) {
+              assetRows.push({
+                id: -10000 - Number(ra.id),
+                account_code: ra.asset_code,
+                account_name: ra.asset_name,
+                main_group: 'FINANCIAL ACCOUNTS',
+                account_group: ra.category || 'Assets Register',
+                financial_category: 'Assets',
+                amount: val,
+                is_module_row: true,
+              });
+            }
+          }
+        } catch {
+          // Optional table
+        }
+
+        try {
+          const regLiabs = db
+            .prepare(
+              `SELECT id, liability_code, liability_name, category, current_balance
+               FROM financial_liability_register
+               WHERE status = 'Active' AND DATE(effective_date) <= DATE(?)
+                 AND COALESCE(is_coa_linked, 0) = 0 AND linked_account_id IS NULL
+               ORDER BY category ASC, liability_code ASC`
+            )
+            .all(asOfDate) as Array<{ id: number; liability_code: string; liability_name: string; category: string; current_balance: number }>;
+          for (const rl of regLiabs) {
+            const val = round2(Math.max(0, Number(rl.current_balance || 0)));
+            if (val > 0.005) {
+              liabilityRows.push({
+                id: -20000 - Number(rl.id),
+                account_code: rl.liability_code,
+                account_name: rl.liability_name,
+                main_group: 'FINANCIAL ACCOUNTS',
+                account_group: rl.category || 'Liabilities Register',
+                financial_category: 'Liabilities',
+                amount: val,
+                is_module_row: true,
+              });
+            }
+          }
+        } catch {
+          // Optional table
+        }
 
         const totalAssets = round2(assetRows.reduce((s, r) => s + r.amount, 0));
         const totalLiabilities = round2(liabilityRows.reduce((s, r) => s + r.amount, 0));
         const baseEquity = round2(equityRows.reduce((s, r) => s + r.amount, 0));
         const totalEquity = round2(baseEquity + retainedNetProfit);
         const totalLiabilitiesAndEquity = round2(totalLiabilities + totalEquity);
+        const netWorth = round2(totalAssets - totalLiabilities);
+        const balanceDifference = round2(totalAssets - totalLiabilitiesAndEquity);
+        const openingImbalance = round2(
+          cumulativeBalances.reduce((s, b) => s + (b.opening_debit - b.opening_credit), 0)
+        );
 
         return res.json({
           success: true,
@@ -2245,14 +2749,21 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
             baseEquity,
             totalEquity,
             totalLiabilitiesAndEquity,
-            isBalanced: round2(totalAssets - totalLiabilitiesAndEquity) === 0,
+            netWorth,
+            balanceDifference,
+            openingImbalance,
+            localUdharTotal,
+            localUdharCount,
+            committeeAssetAmount,
+            committeeLiabilityAmount,
+            isBalanced: Math.abs(balanceDifference) < 0.05,
           },
         });
       }
 
       case 'cash-flow': {
         const cashAndBankAccounts = balances.filter((b) =>
-          ['Cash in Hand', 'Bank'].includes(b.account_group)
+          ['Cash in Hand', 'Bank', 'Bank Accounts'].includes(b.account_group)
         );
         const cashIds = cashAndBankAccounts.map((a) => a.id);
 
@@ -2272,6 +2783,7 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
           const conds: string[] = [
             `jl.account_id IN (${cashIds.join(',')})`,
             "je.status = 'posted'",
+            "COALESCE(je.reference_type, '') != 'OPENING_BALANCE'",
             POSTED_INVOICE_JE_FILTER_SQL,
           ];
           const params: unknown[] = [];
@@ -2401,44 +2913,570 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
       }
 
       case 'customer-outstanding': {
+        const asOfDate = (endDate && endDate.trim() ? endDate.trim().slice(0, 10) : getPakistanDateISO());
         const rows = balances
           .filter(
             (b) =>
-              ['Customer', 'Customer & Supplier'].includes(b.account_group) &&
+              ['Customer', 'Customers', 'Customer & Supplier'].includes(b.account_group) &&
               b.is_system_account === 0
           )
           .map((b) => ({
             ...b,
             net_receivable: round2(b.closing_debit - b.closing_credit),
           }));
+
+        const monthlyCustomerReceivable = round2(
+          rows.reduce((s, r) => s + (r.net_receivable > 0.005 ? r.net_receivable : 0), 0)
+        );
+        const customerAdvanceCredits = round2(
+          rows.reduce((s, r) => s + (r.net_receivable < -0.005 ? Math.abs(r.net_receivable) : 0), 0)
+        );
+
+        // Local Udhar Register itemized balances (period/as-of aware)
+        let localUdharRows: Array<Record<string, any>> = [];
+        try {
+          const luConds: string[] = [];
+          const luParams: unknown[] = [];
+          if (startDate && startDate.trim()) {
+            luConds.push('DATE(t.entry_date) >= DATE(?)');
+            luParams.push(startDate.trim());
+          }
+          if (endDate && endDate.trim()) {
+            luConds.push('DATE(t.entry_date) <= DATE(?)');
+            luParams.push(endDate.trim().slice(0, 10));
+          }
+          const luJoinFilter = luConds.length > 0 ? `AND ${luConds.join(' AND ')}` : '';
+          const rawLu = db
+            .prepare(
+              `SELECT
+                 p.id,
+                 p.person_name,
+                 COALESCE(p.mobile_number, '') as mobile_number,
+                 COALESCE(p.status, 'Active') as status,
+                 p.total_udhar as stored_udhar,
+                 p.total_received as stored_received,
+                 p.current_balance as stored_balance,
+                 COUNT(t.id) as tx_count,
+                 COALESCE(SUM(t.udhar_amount), 0) as period_udhar,
+                 COALESCE(SUM(t.received_amount), 0) as period_received
+               FROM local_udhar_persons p
+               LEFT JOIN local_udhar_transactions t ON t.person_id = p.id ${luJoinFilter}
+               WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
+               GROUP BY p.id
+               ORDER BY p.current_balance DESC, p.person_name COLLATE NOCASE ASC`
+            )
+            .all(...luParams) as Array<Record<string, any>>;
+
+          localUdharRows = rawLu
+            .map((r) => {
+              const hasDateFilter = Boolean((startDate && startDate.trim()) || (endDate && endDate.trim()));
+              const totalUdhar = hasDateFilter
+                ? round2(Number(r.period_udhar || 0))
+                : round2(Number(r.tx_count || 0) > 0 ? Number(r.period_udhar || 0) : Number(r.stored_udhar || 0));
+              const totalReceived = hasDateFilter
+                ? round2(Number(r.period_received || 0))
+                : round2(Number(r.tx_count || 0) > 0 ? Number(r.period_received || 0) : Number(r.stored_received || 0));
+              const currentBalance = round2(totalUdhar - totalReceived);
+              return {
+                id: Number(r.id),
+                account_code: `LU-${String(r.id).padStart(3, '0')}`,
+                person_name: String(r.person_name),
+                mobile_number: String(r.mobile_number || ''),
+                total_udhar: totalUdhar,
+                total_received: totalReceived,
+                current_balance: currentBalance,
+                status: String(r.status || 'Active'),
+              };
+            })
+            .filter((r) => Math.abs(r.current_balance) > 0.005 || r.total_udhar > 0 || r.total_received > 0);
+        } catch {
+          localUdharRows = [];
+        }
+
+        const localUdharReceivable = round2(
+          localUdharRows.reduce((s, r) => s + (r.current_balance > 0.005 ? r.current_balance : 0), 0)
+        );
+
+        // Other Receivables: Supplier Advances + Tax/Employee/Sundry Receivables + Committee Receivables
+        const otherReceivableRows: Array<Record<string, any>> = [];
+        for (const b of balances) {
+          const codeUpper = b.account_code.toUpperCase();
+          const grp = b.account_group;
+          const signed = round2(b.signed_closing);
+
+          if (['Supplier', 'Suppliers'].includes(grp) && signed > 0.005) {
+            otherReceivableRows.push({
+              id: b.id,
+              account_code: b.account_code,
+              account_name: b.account_name,
+              category: 'Supplier Advance',
+              amount: round2(signed),
+            });
+            continue;
+          }
+
+          if (
+            b.financial_category === 'Assets' &&
+            !['Customer', 'Customers', 'Supplier', 'Suppliers', 'Customer & Supplier', 'Cash in Hand', 'Bank', 'Bank Accounts'].includes(grp) &&
+            !['INV-1030', 'FIN-1030', '1155', '1160', '2150', 'ACC-1000', 'FIN-1010', 'FIN-1020'].includes(codeUpper) &&
+            signed > 0.005
+          ) {
+            otherReceivableRows.push({
+              id: b.id,
+              account_code: b.account_code,
+              account_name: b.account_name,
+              category: codeUpper.startsWith('TAX-') ? 'Tax Receivable' : 'Other Receivable',
+              amount: round2(signed),
+            });
+          }
+        }
+
+        try {
+          const comms = db
+            .prepare("SELECT id, committee_number, committee_name, total_deposited, total_received FROM committees WHERE LOWER(COALESCE(status,'active')) IN ('active', 'completed')")
+            .all() as Array<{ id: number; committee_number: string; committee_name: string; total_deposited: number; total_received: number }>;
+          for (const c of comms) {
+            const net = round2(Number(c.total_deposited || 0) - Number(c.total_received || 0));
+            if (net > 0.005) {
+              otherReceivableRows.push({
+                id: -1160 - Number(c.id),
+                account_code: c.committee_number || `BC-${c.id}`,
+                account_name: `${c.committee_name} (Committee Net Receivable)`,
+                category: 'Committee (BC) Receivable',
+                amount: net,
+              });
+            }
+          }
+        } catch {
+          // Optional table
+        }
+
+        try {
+          const regRecv = db
+            .prepare(
+              `SELECT id, asset_code, asset_name, category, current_value
+               FROM financial_asset_register
+               WHERE status = 'Active' AND DATE(acquisition_date) <= DATE(?)
+                 AND category IN ('Other Receivables', 'Supplier Advance')
+                 AND COALESCE(is_coa_linked, 0) = 0 AND linked_account_id IS NULL`
+            )
+            .all(asOfDate) as Array<{ id: number; asset_code: string; asset_name: string; category: string; current_value: number }>;
+          for (const ra of regRecv) {
+            const val = round2(Math.max(0, Number(ra.current_value || 0)));
+            if (val > 0.005) {
+              otherReceivableRows.push({
+                id: -10000 - Number(ra.id),
+                account_code: ra.asset_code,
+                account_name: ra.asset_name,
+                category: ra.category,
+                amount: val,
+              });
+            }
+          }
+        } catch {
+          // Optional table
+        }
+
+        const otherReceivablesTotal = round2(otherReceivableRows.reduce((s, r) => s + r.amount, 0));
+        const grandTotalCustomerAndUdhar = round2(monthlyCustomerReceivable + localUdharReceivable);
+        const grandTotalAllReceivables = round2(grandTotalCustomerAndUdhar + otherReceivablesTotal);
+
         return res.json({
           success: true,
           reportType,
           rows,
+          localUdharRows,
+          otherReceivableRows,
+          summary: {
+            monthlyCustomerReceivable,
+            customerAdvanceCredits,
+            localUdharReceivable,
+            otherReceivablesTotal,
+            grandTotalCustomerAndUdhar,
+            grandTotalAllReceivables,
+          },
+        });
+      }
+
+      case 'customer-recovery-sheet': {
+        const rawEnd = endDate && endDate.trim() ? endDate.trim().slice(0, 10) : '';
+        const rawStart = startDate && startDate.trim() ? startDate.trim().slice(0, 10) : '';
+        const sheetDate = rawEnd || rawStart || getPakistanDateISO();
+        const townParam = typeof req.query.town === 'string' ? req.query.town.trim() : 'all';
+        const salesmanParam = typeof req.query.salesman === 'string' ? req.query.salesman.trim() : 'all';
+        const includeZero = String(req.query.includeZero || '').toLowerCase() === 'true';
+
+        // Compute exact period split strictly for sheetDate:
+        // opening_debit/credit = GL balance strictly before sheetDate (Previous Balance)
+        // period_debit/credit  = posted GL movement on sheetDate
+        const dayBalances = computeAllAccountPeriodBalances(sheetDate, sheetDate);
+        const dayBalanceMap = new Map<number, (typeof dayBalances)[number]>();
+        for (const b of dayBalances) {
+          dayBalanceMap.set(b.id, b);
+        }
+
+        const customerAccounts = db
+          .prepare(
+            `SELECT id, account_code, account_name, account_group, phone, city,
+                    town_id, town_name, area_name, assigned_salesman_id, assigned_salesman_name
+             FROM accounts
+             WHERE account_group IN ('Customer', 'Customers', 'Customer & Supplier')
+               AND COALESCE(is_system_account, 0) = 0
+               AND COALESCE(status, 'Active') = 'Active'`
+          )
+          .all() as Array<Record<string, any>>;
+
+        const todayBreakdownRows = db
+          .prepare(
+            `SELECT
+               jl.account_id,
+               COALESCE(SUM(jl.debit_amount), 0) as today_debit,
+               COALESCE(SUM(jl.credit_amount), 0) as today_credit,
+               COALESCE(SUM(CASE WHEN UPPER(COALESCE(je.reference_type, '')) = 'SALE_RETURN' THEN jl.credit_amount ELSE 0 END), 0) as today_sale_return,
+               COALESCE(SUM(CASE WHEN UPPER(COALESCE(je.reference_type, '')) != 'SALE_RETURN' THEN jl.credit_amount ELSE 0 END), 0) as today_receipt
+             FROM journal_entry_lines jl
+             INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
+             WHERE je.status = 'posted'
+               AND COALESCE(je.reference_type, '') != 'OPENING_BALANCE'
+               AND ${POSTED_INVOICE_JE_FILTER_SQL}
+               AND DATE(je.entry_date) = DATE(?)
+             GROUP BY jl.account_id`
+          )
+          .all(sheetDate) as Array<{
+          account_id: number;
+          today_debit: number;
+          today_credit: number;
+          today_sale_return: number;
+          today_receipt: number;
+        }>;
+        const todayMap = new Map<number, (typeof todayBreakdownRows)[number]>();
+        for (const r of todayBreakdownRows) {
+          todayMap.set(Number(r.account_id), r);
+        }
+
+        const lastTxRows = db
+          .prepare(
+            `SELECT jl.account_id, MAX(DATE(je.entry_date)) as last_tx_date
+             FROM journal_entry_lines jl
+             INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
+             WHERE je.status = 'posted'
+               AND COALESCE(je.reference_type, '') != 'OPENING_BALANCE'
+               AND ${POSTED_INVOICE_JE_FILTER_SQL}
+               AND DATE(je.entry_date) <= DATE(?)
+             GROUP BY jl.account_id`
+          )
+          .all(sheetDate) as Array<{ account_id: number; last_tx_date: string | null }>;
+        const lastTxMap = new Map<number, string>();
+        for (const r of lastTxRows) {
+          if (r.last_tx_date) lastTxMap.set(Number(r.account_id), String(r.last_tx_date));
+        }
+
+        const todayInvoicesMap = new Map<number, string[]>();
+        try {
+          const invRows = db
+            .prepare(
+              `SELECT customer_account_id, invoice_number
+               FROM sales
+               WHERE DATE(COALESCE(invoice_date, created_at)) = DATE(?)
+                 AND COALESCE(is_posted, 1) = 1
+                 AND COALESCE(status, 'Posted') NOT IN ('Draft', 'Cancelled', 'Void')
+                 AND customer_account_id IS NOT NULL
+               ORDER BY id ASC`
+            )
+            .all(sheetDate) as Array<{ customer_account_id: number; invoice_number: string }>;
+          for (const inv of invRows) {
+            const cid = Number(inv.customer_account_id);
+            const list = todayInvoicesMap.get(cid) || [];
+            if (inv.invoice_number) list.push(String(inv.invoice_number));
+            todayInvoicesMap.set(cid, list);
+          }
+        } catch {
+          // Optional fallback
+        }
+
+        const townSet = new Set<string>();
+        try {
+          const tblTowns = db
+            .prepare(`SELECT name FROM towns WHERE COALESCE(is_active, 1) = 1`)
+            .all() as Array<{ name: string }>;
+          for (const t of tblTowns) {
+            if (t.name && t.name.trim()) townSet.add(t.name.trim());
+          }
+        } catch {
+          // Optional towns table
+        }
+        const salesmanSet = new Set<string>();
+
+        const allRecoveryRows: Array<Record<string, any>> = [];
+        for (const acc of customerAccounts) {
+          const cid = Number(acc.id);
+          const resolvedTown =
+            String(acc.town_name || '').trim() ||
+            String(acc.city || '').trim() ||
+            'Unassigned';
+          townSet.add(resolvedTown);
+
+          const resolvedSalesman = String(acc.assigned_salesman_name || '').trim();
+          if (resolvedSalesman) salesmanSet.add(resolvedSalesman);
+
+          const bal = dayBalanceMap.get(cid);
+          const previousBalance = round2(
+            Number(bal?.opening_debit || 0) - Number(bal?.opening_credit || 0)
+          );
+          const tb = todayMap.get(cid);
+          const todayDebit = round2(Number(tb?.today_debit ?? bal?.period_debit ?? 0));
+          const todaySaleReturn = round2(Number(tb?.today_sale_return || 0));
+          const todayBill = round2(todayDebit - todaySaleReturn);
+          const totalBill = round2(previousBalance + todayBill);
+          const todayRecoveryPosted = round2(
+            Number(tb?.today_receipt ?? Math.max(0, Number(bal?.period_credit || 0) - todaySaleReturn))
+          );
+          const closingBalance = round2(totalBill - todayRecoveryPosted);
+          const lastTxDate = lastTxMap.get(cid) || null;
+          const displayDate = todayBill !== 0 ? sheetDate : lastTxDate || sheetDate;
+          const todayInvoices = todayInvoicesMap.get(cid) || [];
+
+          allRecoveryRows.push({
+            id: cid,
+            account_code: String(acc.account_code || ''),
+            account_name: String(acc.account_name || ''),
+            account_group: String(acc.account_group || 'Customer'),
+            phone: String(acc.phone || ''),
+            town_name: resolvedTown,
+            area_name: String(acc.area_name || ''),
+            salesman_name: resolvedSalesman,
+            sheet_date: sheetDate,
+            last_tx_date: lastTxDate,
+            display_date: displayDate,
+            today_invoices: todayInvoices,
+            previous_balance: previousBalance,
+            today_bill: todayBill,
+            total_bill: totalBill,
+            today_recovery_posted: todayRecoveryPosted,
+            closing_balance: closingBalance,
+          });
+        }
+
+        const filteredRows = allRecoveryRows
+          .filter((r) => {
+            if (
+              townParam &&
+              townParam.toLowerCase() !== 'all' &&
+              r.town_name.toLowerCase() !== townParam.toLowerCase()
+            ) {
+              return false;
+            }
+            if (
+              salesmanParam &&
+              salesmanParam.toLowerCase() !== 'all' &&
+              r.salesman_name.toLowerCase() !== salesmanParam.toLowerCase()
+            ) {
+              return false;
+            }
+            if (!includeZero) {
+              const hasActivity =
+                Math.abs(r.previous_balance) > 0.005 ||
+                Math.abs(r.today_bill) > 0.005 ||
+                Math.abs(r.total_bill) > 0.005 ||
+                Math.abs(r.today_recovery_posted) > 0.005;
+              if (!hasActivity) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const townCmp = a.town_name.localeCompare(b.town_name);
+            if (townCmp !== 0) return townCmp;
+            return a.account_name.localeCompare(b.account_name);
+          });
+
+        const towns = Array.from(townSet).sort((a, b) => {
+          if (a === 'Unassigned') return 1;
+          if (b === 'Unassigned') return -1;
+          return a.localeCompare(b);
+        });
+        const salesmen = Array.from(salesmanSet).sort((a, b) => a.localeCompare(b));
+
+        const summary = {
+          sheetDate,
+          customerCount: filteredRows.length,
+          totalPreviousBalance: round2(
+            filteredRows.reduce((s, r) => s + Number(r.previous_balance || 0), 0)
+          ),
+          totalTodayBill: round2(
+            filteredRows.reduce((s, r) => s + Number(r.today_bill || 0), 0)
+          ),
+          totalBillAmount: round2(
+            filteredRows.reduce((s, r) => s + Number(r.total_bill || 0), 0)
+          ),
+          totalPostedRecovery: round2(
+            filteredRows.reduce((s, r) => s + Number(r.today_recovery_posted || 0), 0)
+          ),
+          totalClosingReceivable: round2(
+            filteredRows.reduce((s, r) => s + Number(r.closing_balance || 0), 0)
+          ),
+        };
+
+        return res.json({
+          success: true,
+          reportType,
+          sheetDate,
+          towns,
+          salesmen,
+          rows: filteredRows,
+          summary,
         });
       }
 
       case 'supplier-outstanding': {
+        const asOfDate = (endDate && endDate.trim() ? endDate.trim().slice(0, 10) : getPakistanDateISO());
         const rows = balances
           .filter(
             (b) =>
-              ['Supplier', 'Customer & Supplier'].includes(b.account_group) &&
+              ['Supplier', 'Suppliers', 'Customer & Supplier'].includes(b.account_group) &&
               b.is_system_account === 0
           )
           .map((b) => ({
             ...b,
             net_payable: round2(b.closing_credit - b.closing_debit),
           }));
+
+        const supplierPayables = round2(
+          rows.reduce((s, r) => s + (r.net_payable > 0.005 ? r.net_payable : 0), 0)
+        );
+        const supplierAdvanceDebits = round2(
+          rows.reduce((s, r) => s + (r.net_payable < -0.005 ? Math.abs(r.net_payable) : 0), 0)
+        );
+
+        // Other Payables: Customer Advances + Accrued Salaries/Expenses + Tax Payables + Loans/RF/Investors + Committees
+        const otherPayableRows: Array<Record<string, any>> = [];
+        let customerAdvances = 0;
+        let salaryAndExpensePayables = 0;
+        let taxPayables = 0;
+        let otherCoaAndModulePayables = 0;
+
+        for (const b of balances) {
+          const codeUpper = b.account_code.toUpperCase();
+          const grp = b.account_group;
+          const signed = round2(b.signed_closing);
+
+          if (['Customer', 'Customers'].includes(grp) && signed < -0.005) {
+            const amt = round2(Math.abs(signed));
+            customerAdvances = round2(customerAdvances + amt);
+            otherPayableRows.push({
+              id: b.id,
+              account_code: b.account_code,
+              account_name: `${b.account_name} (Customer Advance)`,
+              category: 'Customer Advance',
+              amount: amt,
+            });
+            continue;
+          }
+
+          if (
+            b.financial_category === 'Liabilities' &&
+            !['Supplier', 'Suppliers', 'Customer & Supplier'].includes(grp) &&
+            !['ACC-2000', '2150', '1160'].includes(codeUpper) &&
+            signed < -0.005
+          ) {
+            const amt = round2(Math.abs(signed));
+            let cat = 'Other Payable';
+            if (codeUpper.startsWith('TAX-20')) {
+              cat = 'Tax Payable';
+              taxPayables = round2(taxPayables + amt);
+            } else if (
+              ['LIA-2030', 'FIN-001', 'FIN-002', 'FIN-2010'].includes(codeUpper) ||
+              /salary|salaries|rent|electric|expense/i.test(b.account_name)
+            ) {
+              cat = 'Salary & Accrued Expense';
+              salaryAndExpensePayables = round2(salaryAndExpensePayables + amt);
+            } else {
+              otherCoaAndModulePayables = round2(otherCoaAndModulePayables + amt);
+            }
+            otherPayableRows.push({
+              id: b.id,
+              account_code: b.account_code,
+              account_name: b.account_name,
+              category: cat,
+              amount: amt,
+            });
+          }
+        }
+
+        try {
+          const comms = db
+            .prepare("SELECT id, committee_number, committee_name, total_deposited, total_received FROM committees WHERE LOWER(COALESCE(status,'active')) IN ('active', 'completed')")
+            .all() as Array<{ id: number; committee_number: string; committee_name: string; total_deposited: number; total_received: number }>;
+          for (const c of comms) {
+            const net = round2(Number(c.total_received || 0) - Number(c.total_deposited || 0));
+            if (net > 0.005) {
+              otherCoaAndModulePayables = round2(otherCoaAndModulePayables + net);
+              otherPayableRows.push({
+                id: -2150 - Number(c.id),
+                account_code: c.committee_number || `BC-${c.id}`,
+                account_name: `${c.committee_name} (Committee Net Payable)`,
+                category: 'Committee (BC) Payable',
+                amount: net,
+              });
+            }
+          }
+        } catch {
+          // Optional table
+        }
+
+        try {
+          const regLiabs = db
+            .prepare(
+              `SELECT id, liability_code, liability_name, category, current_balance
+               FROM financial_liability_register
+               WHERE status = 'Active' AND DATE(effective_date) <= DATE(?)
+                 AND COALESCE(is_coa_linked, 0) = 0 AND linked_account_id IS NULL`
+            )
+            .all(asOfDate) as Array<{ id: number; liability_code: string; liability_name: string; category: string; current_balance: number }>;
+          for (const rl of regLiabs) {
+            const val = round2(Math.max(0, Number(rl.current_balance || 0)));
+            if (val > 0.005) {
+              otherCoaAndModulePayables = round2(otherCoaAndModulePayables + val);
+              otherPayableRows.push({
+                id: -20000 - Number(rl.id),
+                account_code: rl.liability_code,
+                account_name: rl.liability_name,
+                category: rl.category || 'Other Payable',
+                amount: val,
+              });
+            }
+          }
+        } catch {
+          // Optional table
+        }
+
+        const otherPayablesTotal = round2(otherPayableRows.reduce((s, r) => s + r.amount, 0));
+        const grandTotalAllPayables = round2(supplierPayables + otherPayablesTotal);
+
         return res.json({
           success: true,
           reportType,
           rows,
+          otherPayableRows,
+          summary: {
+            supplierPayables,
+            supplierAdvanceDebits,
+            customerAdvances,
+            salaryAndExpensePayables,
+            taxPayables,
+            otherCoaAndModulePayables,
+            otherPayablesTotal,
+            grandTotalAllPayables,
+          },
         });
       }
 
       case 'expense-summary': {
         const rows = balances
-          .filter((b) => b.financial_category === 'Expenses' && (b.period_debit > 0 || b.closing_debit > 0))
+          .filter(
+            (b) =>
+              b.financial_category === 'Expenses' &&
+              (b.period_debit !== 0 || b.period_credit !== 0 || b.closing_debit !== 0 || b.closing_credit !== 0)
+          )
           .map((b) => ({
             ...b,
             net_expense: round2(b.period_debit - b.period_credit),
@@ -2454,7 +3492,11 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
 
       case 'income-summary': {
         const rows = balances
-          .filter((b) => b.financial_category === 'Income' && (b.period_credit > 0 || b.closing_credit > 0))
+          .filter(
+            (b) =>
+              b.financial_category === 'Income' &&
+              (b.period_debit !== 0 || b.period_credit !== 0 || b.closing_debit !== 0 || b.closing_credit !== 0)
+          )
           .map((b) => ({
             ...b,
             net_income: round2(b.period_credit - b.period_debit),
@@ -2472,10 +3514,108 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
         const taxAccounts = balances.filter((b) =>
           ['TAX-1040', 'TAX-1045', 'TAX-2040', 'TAX-2045'].includes(b.account_code)
         );
+        const sWhere: string[] = ["LOWER(COALESCE(s.status, 'completed')) = 'completed'"];
+        const sParams: unknown[] = [];
+        const pWhere: string[] = ["LOWER(COALESCE(p.status, 'completed')) = 'completed'"];
+        const pParams: unknown[] = [];
+        if (startDate && startDate.trim()) {
+          sWhere.push('DATE(s.invoice_date) >= DATE(?)');
+          sParams.push(startDate.trim().slice(0, 10));
+          pWhere.push('DATE(p.bill_date) >= DATE(?)');
+          pParams.push(startDate.trim().slice(0, 10));
+        }
+        if (endDate && endDate.trim()) {
+          sWhere.push('DATE(s.invoice_date) <= DATE(?)');
+          sParams.push(endDate.trim().slice(0, 10));
+          pWhere.push('DATE(p.bill_date) <= DATE(?)');
+          pParams.push(endDate.trim().slice(0, 10));
+        }
+
+        const saleModeRows = db
+          .prepare(`
+            SELECT
+              COALESCE(NULLIF(TRIM(si.tax_mode), ''), 'qty') AS tax_mode,
+              COUNT(DISTINCT s.id) AS invoice_count,
+              COUNT(si.id) AS line_count,
+              ROUND(COALESCE(SUM(CASE WHEN COALESCE(si.tax_base_amount, 0) != 0 THEN si.tax_base_amount ELSE si.gross_amount END), 0), 2) AS taxable_base,
+              ROUND(COALESCE(SUM(si.tax_amount), 0), 2) AS sales_tax,
+              ROUND(COALESCE(SUM(si.further_tax_amount), 0), 2) AS further_tax
+            FROM sale_items si
+            INNER JOIN sales s ON s.id = si.sale_id
+            WHERE ${sWhere.join(' AND ')}
+            GROUP BY COALESCE(NULLIF(TRIM(si.tax_mode), ''), 'qty')
+            ORDER BY sales_tax DESC, taxable_base DESC
+          `)
+          .all(...sParams) as Array<{
+          tax_mode: string;
+          invoice_count: number;
+          line_count: number;
+          taxable_base: number;
+          sales_tax: number;
+          further_tax: number;
+        }>;
+
+        const purchaseModeRows = db
+          .prepare(`
+            SELECT
+              COALESCE(NULLIF(TRIM(pi.tax_mode), ''), 'qty') AS tax_mode,
+              COUNT(DISTINCT p.id) AS invoice_count,
+              COUNT(pi.id) AS line_count,
+              ROUND(COALESCE(SUM(CASE WHEN COALESCE(pi.tax_base_amount, 0) != 0 THEN pi.tax_base_amount ELSE pi.gross_amount END), 0), 2) AS taxable_base,
+              ROUND(COALESCE(SUM(pi.tax_amount), 0), 2) AS sales_tax,
+              ROUND(COALESCE(SUM(pi.further_tax_amount), 0), 2) AS further_tax
+            FROM purchase_items pi
+            INNER JOIN purchases p ON p.id = pi.purchase_id
+            WHERE ${pWhere.join(' AND ')}
+            GROUP BY COALESCE(NULLIF(TRIM(pi.tax_mode), ''), 'qty')
+            ORDER BY sales_tax DESC, taxable_base DESC
+          `)
+          .all(...pParams) as Array<{
+          tax_mode: string;
+          invoice_count: number;
+          line_count: number;
+          taxable_base: number;
+          sales_tax: number;
+          further_tax: number;
+        }>;
+
+        const enrichModeRows = (rowsIn: typeof saleModeRows) =>
+          rowsIn.map((r) => {
+            const meta = getTaxModeMeta(r.tax_mode);
+            const totalTax = round2(Number(r.sales_tax || 0) + Number(r.further_tax || 0));
+            return {
+              tax_mode: meta.value,
+              label: meta.label,
+              short_label: meta.shortLabel,
+              schedule: meta.schedule,
+              invoice_count: Number(r.invoice_count || 0),
+              line_count: Number(r.line_count || 0),
+              taxable_base: round2(r.taxable_base || 0),
+              sales_tax: round2(r.sales_tax || 0),
+              further_tax: round2(r.further_tax || 0),
+              total_tax: totalTax,
+            };
+          });
+
+        const salesTaxByMode = enrichModeRows(saleModeRows);
+        const purchaseTaxByMode = enrichModeRows(purchaseModeRows);
+        const totalOutputSalesTax = round2(salesTaxByMode.reduce((s, r) => s + r.sales_tax, 0));
+        const totalOutputFurtherTax = round2(salesTaxByMode.reduce((s, r) => s + r.further_tax, 0));
+        const totalInputSalesTax = round2(purchaseTaxByMode.reduce((s, r) => s + r.sales_tax, 0));
+
         return res.json({
           success: true,
           reportType,
           rows: taxAccounts,
+          salesTaxByMode,
+          purchaseTaxByMode,
+          taxPolicySummary: {
+            totalOutputSalesTax,
+            totalOutputFurtherTax,
+            totalOutputTax: round2(totalOutputSalesTax + totalOutputFurtherTax),
+            totalInputSalesTax,
+            netSalesTaxPayable: round2(totalOutputSalesTax + totalOutputFurtherTax - totalInputSalesTax),
+          },
         });
       }
 

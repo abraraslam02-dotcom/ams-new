@@ -117,7 +117,7 @@ export const WhatsAppSendButton: React.FC<WhatsAppSendButtonProps> = ({
     payload.customerName.toLowerCase().includes('walk-in');
 
   const executeSendWithNumber = async (
-    normalizedNumber: string,
+    normalizedNumber: string | null,
     rawPhoneUsed: string,
     mode: 'phase1' | 'phase2'
   ) => {
@@ -126,10 +126,10 @@ export const WhatsAppSendButton: React.FC<WhatsAppSendButtonProps> = ({
 
     const enrichedPayload: WhatsAppDocumentPayload = {
       ...payload,
-      customerPhone: rawPhoneUsed || normalizedNumber,
+      customerPhone: rawPhoneUsed || normalizedNumber || payload.customerPhone || '',
     };
 
-    if (mode === 'phase2') {
+    if (mode === 'phase2' && normalizedNumber) {
       try {
         const res = await api.sendWhatsAppCloudApi({
           invoiceId: payload.invoiceId || null,
@@ -158,21 +158,23 @@ export const WhatsAppSendButton: React.FC<WhatsAppSendButtonProps> = ({
       return;
     }
 
-    // Phase 1 (Free: wa.me + PDF Share/Download)
+    // Direct whatsapp:// launch + PDF download
     try {
       await shareOrOpenWhatsAppPhase1(normalizedNumber, enrichedPayload);
-      await api
-        .logWhatsAppSend({
-          invoiceId: payload.invoiceId || null,
-          documentType: payload.documentType,
-          documentNumber: payload.documentNumber,
-          customerAccountId: payload.customerAccountId || null,
-          customerName: payload.customerName,
-          number: normalizedNumber,
-          mode: 'phase1_wa_me',
-          status: 'Sent',
-        })
-        .catch(() => null);
+      if (normalizedNumber) {
+        await api
+          .logWhatsAppSend({
+            invoiceId: payload.invoiceId || null,
+            documentType: payload.documentType,
+            documentNumber: payload.documentNumber,
+            customerAccountId: payload.customerAccountId || null,
+            customerName: payload.customerName,
+            number: normalizedNumber,
+            mode: 'phase1_whatsapp_desktop_pdf',
+            status: 'Sent',
+          })
+          .catch(() => null);
+      }
       setSendStatus('Sent');
       setPreviouslySent(true);
       setErrorMessage(null);
@@ -186,19 +188,21 @@ export const WhatsAppSendButton: React.FC<WhatsAppSendButtonProps> = ({
       const msg = err instanceof Error ? err.message : String(err);
       setSendStatus('Failed');
       setErrorMessage(msg);
-      await api
-        .logWhatsAppSend({
-          invoiceId: payload.invoiceId || null,
-          documentType: payload.documentType,
-          documentNumber: payload.documentNumber,
-          customerAccountId: payload.customerAccountId || null,
-          customerName: payload.customerName,
-          number: normalizedNumber,
-          mode: 'phase1_wa_me',
-          status: 'Failed',
-          error: msg,
-        })
-        .catch(() => null);
+      if (normalizedNumber) {
+        await api
+          .logWhatsAppSend({
+            invoiceId: payload.invoiceId || null,
+            documentType: payload.documentType,
+            documentNumber: payload.documentNumber,
+            customerAccountId: payload.customerAccountId || null,
+            customerName: payload.customerName,
+            number: normalizedNumber,
+            mode: 'phase1_whatsapp_desktop_pdf',
+            status: 'Failed',
+            error: msg,
+          })
+          .catch(() => null);
+      }
     }
   };
 
@@ -445,28 +449,41 @@ export const WhatsAppSendButton: React.FC<WhatsAppSendButtonProps> = ({
                 </p>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setShowPhoneModal(false)}
-                  className="px-3 py-1.5 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
                   disabled={savingPhone}
-                  className="px-3.5 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  onClick={() => {
+                    setShowPhoneModal(false);
+                    void executeSendWithNumber(null, '', pendingMode);
+                  }}
+                  className="px-3 py-1.5 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold cursor-pointer disabled:opacity-50"
                 >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>
-                    {savingPhone
-                      ? 'Saving...'
-                      : isWalkInCustomer
-                      ? 'Send via WhatsApp'
-                      : 'Save to Customer & Send'}
-                  </span>
+                  Open WhatsApp Directly
                 </button>
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setShowPhoneModal(false)}
+                    className="px-3 py-1.5 rounded border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPhone}
+                    className="px-3.5 py-1.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>
+                      {savingPhone
+                        ? 'Saving...'
+                        : isWalkInCustomer
+                        ? 'Send via WhatsApp'
+                        : 'Save to Customer & Send'}
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
           </form>

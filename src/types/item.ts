@@ -8,7 +8,8 @@ export interface ItemVariantBarcode {
   created_at?: string;
 }
 
-export type ItemTaxType = 'percentage' | 'amount';
+import type { ItemTaxMode, ItemTaxType } from '../utils/taxCalculation';
+export type { ItemTaxMode, ItemTaxType };
 
 export interface ItemVariant {
   id: number;
@@ -35,18 +36,22 @@ export interface ItemVariant {
   retail_price: number;
   loose_rate: number;
   discount_percent: number;
+  tax_mode?: ItemTaxMode;
   tax_type?: ItemTaxType;
   tax_value?: number;
   tax_percent: number;
+  further_tax_percent?: number;
   effective_purchase_price?: number;
   effective_trade_price?: number;
   effective_wholesale_price?: number;
   effective_retail_price?: number;
   effective_loose_rate?: number;
   effective_discount_percent?: number;
+  effective_tax_mode?: ItemTaxMode;
   effective_tax_type?: ItemTaxType;
   effective_tax_value?: number;
   effective_tax_percent?: number;
+  effective_further_tax_percent?: number;
   opening_stock: number;
   minimum_stock: number;
   effective_minimum_stock?: number;
@@ -128,9 +133,11 @@ export interface Item {
   retail_price: number;
   loose_rate?: number;
   discount_percent: number;
+  tax_mode?: ItemTaxMode;
   tax_type?: ItemTaxType;
   tax_value?: number;
   tax_percent: number;
+  further_tax_percent?: number;
   opening_stock: number;
   minimum_stock: number;
   rack_number: string | null;

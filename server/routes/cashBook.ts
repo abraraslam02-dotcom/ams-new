@@ -340,7 +340,7 @@ function ensureCashBookSchema() {
       reference_number TEXT DEFAULT '',
       journal_entry_id INTEGER,
       accounting_voucher_id INTEGER,
-      status TEXT NOT NULL DEFAULT 'posted' CHECK(status IN ('posted', 'cancelled')),
+      status TEXT NOT NULL DEFAULT 'posted' CHECK(status IN ('draft', 'posted', 'cancelled')),
       created_by TEXT NOT NULL DEFAULT 'Super Admin',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -387,7 +387,15 @@ function ensureCashBookSchema() {
 function recordCashBookAudit(data: {
   voucher_id?: number | null;
   voucher_number: string;
-  action: 'CREATED' | 'UPDATED' | 'DELETED' | 'CANCELLED';
+  action:
+    | 'CREATED'
+    | 'UPDATED'
+    | 'DELETED'
+    | 'CANCELLED'
+    | 'CREATED_DRAFT'
+    | 'UPDATED_DRAFT'
+    | 'POSTED_DRAFT'
+    | 'DELETED_DRAFT';
   details?: string;
   previous_values?: any;
   new_values?: any;
@@ -794,6 +802,7 @@ cashBookRouter.get('/vouchers', authenticateToken, (req: Request, res: Response)
       transactionType,
       category,
       accountId,
+      status,
       page = 1,
       pageSize = 30,
     } = req.query;
@@ -838,6 +847,11 @@ cashBookRouter.get('/vouchers', authenticateToken, (req: Request, res: Response)
     if (accountId && typeof accountId === 'string' && accountId !== 'all') {
       sql += ` AND (cb.head_account_id = ? OR cb.cash_bank_account_id = ?)`;
       params.push(Number(accountId), Number(accountId));
+    }
+
+    if (status && typeof status === 'string' && status !== 'all' && status !== 'All') {
+      sql += ` AND LOWER(TRIM(COALESCE(cb.status, 'posted'))) = LOWER(TRIM(?))`;
+      params.push(status.trim());
     }
 
     const countSql = `SELECT COUNT(*) as total FROM (${sql})`;
@@ -915,7 +929,7 @@ cashBookRouter.get('/vouchers/:id', authenticateToken, (req: Request, res: Respo
 
 /**
  * POST /api/cash-book/vouchers
- * Create a new Cash Book Voucher with complete Double-Entry Journal Posting
+ * Create a new Cash Book Voucher (Draft or Posted)
  */
 cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response) => {
   try {
@@ -930,8 +944,12 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       payment_amount = 0,
       narration = '',
       reference_number = '',
+      status: rawStatus = 'posted',
       created_by = (req as any).user?.username || 'Super Admin',
     } = req.body || {};
+
+    const targetStatus: 'draft' | 'posted' =
+      String(rawStatus || 'posted').trim().toLowerCase() === 'draft' ? 'draft' : 'posted';
 
     const cleanDate = String(voucher_date || getPakistanDateISO()).trim();
     assertPeriodOpen(cleanDate, 'create a cash book voucher');
@@ -974,39 +992,20 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       return res.status(404).json({ success: false, error: 'Selected Cash / Bank Account not found.' });
     }
 
-    // Auto compute next continuous sequence and voucher number
     const { nextSequence, nextVoucherNumber } = getNextContinuousVoucherNumber();
 
     const result = db.transaction(() => {
-      // 1. Determine double-entry accounts and amounts
-      // Double Entry Rule:
-      // When receiving money:
-      //   Cash / Bank Account is DEBITED
-      //   Head Account (Customer / Income / Capital / Source Bank) is CREDITED
-      // When paying money:
-      //   Head Account (Supplier / Expense / Drawings / Dest Bank) is DEBITED
-      //   Cash / Bank Account is CREDITED
       let debitAccountId: number;
-      let debitAccountCode: string;
-      let debitAccountName: string;
       let debitLedgerType: 'general' | 'customer' | 'supplier' = 'general';
 
       let creditAccountId: number;
-      let creditAccountCode: string;
-      let creditAccountName: string;
       let creditLedgerType: 'general' | 'customer' | 'supplier' = 'general';
 
-      let autoNarration = narration.trim();
+      let autoNarration = String(narration || '').trim();
 
       if (recAmt > 0) {
-        // RECEIPT: Cash/Bank is Debit, Head is Credit
         debitAccountId = cbAcc.id;
-        debitAccountCode = cbAcc.account_code;
-        debitAccountName = cbAcc.account_name;
-
         creditAccountId = headAcc.id;
-        creditAccountCode = headAcc.account_code;
-        creditAccountName = headAcc.account_name;
         if (headAcc.account_group === 'Customer') creditLedgerType = 'customer';
         if (headAcc.account_group === 'Supplier') creditLedgerType = 'supplier';
 
@@ -1014,50 +1013,43 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
           autoNarration = `Cash Book Voucher #${nextVoucherNumber} Receipt from ${headAcc.account_name}`;
         }
       } else {
-        // PAYMENT: Head is Debit, Cash/Bank is Credit
         debitAccountId = headAcc.id;
-        debitAccountCode = headAcc.account_code;
-        debitAccountName = headAcc.account_name;
         if (headAcc.account_group === 'Customer') debitLedgerType = 'customer';
         if (headAcc.account_group === 'Supplier') debitLedgerType = 'supplier';
-
         creditAccountId = cbAcc.id;
-        creditAccountCode = cbAcc.account_code;
-        creditAccountName = cbAcc.account_name;
 
         if (!autoNarration) {
           autoNarration = `Cash Book Voucher #${nextVoucherNumber} Payment to ${headAcc.account_name}`;
         }
       }
 
-      // 2. Post Journal Entry
-      const jeNumber = `JE-CB-${nextVoucherNumber}`;
-      const jeRes = db
-        .prepare(`
-          INSERT INTO journal_entries (
-            entry_number, entry_date, reference_type, reference_id, description,
-            total_debit, total_credit, is_balanced, status
-          ) VALUES (?, ?, 'VOUCHER', ?, ?, ?, ?, 1, 'posted')
-        `)
-        .run(jeNumber, cleanDate, 0, autoNarration, netAmt, netAmt);
+      let jeId: number | null = null;
+      if (targetStatus === 'posted') {
+        const jeNumber = `JE-CB-${nextVoucherNumber}`;
+        const jeRes = db
+          .prepare(`
+            INSERT INTO journal_entries (
+              entry_number, entry_date, reference_type, reference_id, description,
+              total_debit, total_credit, is_balanced, status
+            ) VALUES (?, ?, 'VOUCHER', ?, ?, ?, ?, 1, 'posted')
+          `)
+          .run(jeNumber, cleanDate, 0, autoNarration, netAmt, netAmt);
 
-      const jeId = Number(jeRes.lastInsertRowid);
+        jeId = Number(jeRes.lastInsertRowid);
 
-      // Debit Line
-      db.prepare(`
-        INSERT INTO journal_entry_lines (
-          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-        ) VALUES (?, ?, ?, ?, 0.0, ?)
-      `).run(jeId, debitAccountId, debitLedgerType, netAmt, autoNarration);
+        db.prepare(`
+          INSERT INTO journal_entry_lines (
+            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+          ) VALUES (?, ?, ?, ?, 0.0, ?)
+        `).run(jeId, debitAccountId, debitLedgerType, netAmt, autoNarration);
 
-      // Credit Line
-      db.prepare(`
-        INSERT INTO journal_entry_lines (
-          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-        ) VALUES (?, ?, ?, 0.0, ?, ?)
-      `).run(jeId, creditAccountId, creditLedgerType, netAmt, autoNarration);
+        db.prepare(`
+          INSERT INTO journal_entry_lines (
+            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+          ) VALUES (?, ?, ?, 0.0, ?, ?)
+        `).run(jeId, creditAccountId, creditLedgerType, netAmt, autoNarration);
+      }
 
-      // 3. Insert into cash_book_vouchers
       const cbInsertRes = db
         .prepare(`
           INSERT INTO cash_book_vouchers (
@@ -1066,7 +1058,7 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
             cash_bank_account_id, cash_bank_account_code, cash_bank_account_name,
             receipt_amount, payment_amount, net_amount,
             narration, reference_number, journal_entry_id, status, created_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted', ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           nextVoucherNumber,
@@ -1086,37 +1078,35 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
           autoNarration,
           reference_number || '',
           jeId,
+          targetStatus,
           created_by
         );
 
       const cbVoucherId = Number(cbInsertRes.lastInsertRowid);
 
-      // Link reference_id in journal_entries
-      db.prepare('UPDATE journal_entries SET reference_id = ? WHERE id = ?').run(cbVoucherId, jeId);
-
-      // Advance sequence high-water mark so deleted voucher numbers are NEVER reused
       db.prepare(`
         UPDATE cash_book_sequences
         SET last_sequence = MAX(last_sequence, ?), updated_at = CURRENT_TIMESTAMP
         WHERE sequence_key = 'voucher_continuous'
       `).run(nextSequence);
 
-      // 4. Recalculate touched accounts to guarantee live accurate balances
-      recalculateAccountBalance(debitAccountId);
-      recalculateAccountBalance(creditAccountId);
+      if (targetStatus === 'posted' && jeId) {
+        db.prepare('UPDATE journal_entries SET reference_id = ? WHERE id = ?').run(cbVoucherId, jeId);
+        recalculateAccountBalance(debitAccountId);
+        recalculateAccountBalance(creditAccountId);
 
-      // 5. Auto-sync to Employee Financial Ledger if head account is dedicated to an employee
-      syncCashBookPostToEmployeeLedger(db, {
-        voucherId: cbVoucherId,
-        voucherNumber: nextVoucherNumber,
-        voucherDate: cleanDate,
-        headAccountId: headAcc.id,
-        recAmt,
-        payAmt,
-        narration: autoNarration,
-        journalEntryId: jeId,
-        createdBy: created_by,
-      });
+        syncCashBookPostToEmployeeLedger(db, {
+          voucherId: cbVoucherId,
+          voucherNumber: nextVoucherNumber,
+          voucherDate: cleanDate,
+          headAccountId: headAcc.id,
+          recAmt,
+          payAmt,
+          narration: autoNarration,
+          journalEntryId: jeId,
+          createdBy: created_by,
+        });
+      }
 
       return {
         id: cbVoucherId,
@@ -1131,30 +1121,37 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       .get(result.id) as Record<string, any> | undefined;
     const createdRecord = enrichVoucherWithHeadBalances(db, rawCreatedRecord) || rawCreatedRecord;
 
-    // Record persistent audit log
     recordCashBookAudit({
       voucher_id: result.id,
       voucher_number: result.voucher_number,
-      action: 'CREATED',
-      details: `Created Cash Book Voucher #${result.voucher_number} (${cleanType} - Net Rs. ${netAmt})`,
+      action: targetStatus === 'draft' ? 'CREATED_DRAFT' : 'CREATED',
+      details:
+        targetStatus === 'draft'
+          ? `Saved Draft Cash Book Voucher #${result.voucher_number} (${cleanType} - Net Rs. ${netAmt})`
+          : `Created Cash Book Voucher #${result.voucher_number} (${cleanType} - Net Rs. ${netAmt})`,
       new_values: createdRecord,
       performed_by: created_by,
       performed_by_role: (req as any).user?.role || 'Staff',
     });
 
-    flagAffectedSnapshotsForBackdatedDate(
-      String(createdRecord?.voucher_date || ''),
-      'Cash Book Voucher',
-      `Voucher #${result.voucher_number} (${cleanType} Rs. ${netAmt})`,
-      'cash_book_vouchers',
-      result.id,
-      netAmt,
-      created_by
-    );
+    if (targetStatus === 'posted') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(createdRecord?.voucher_date || ''),
+        'Cash Book Voucher',
+        `Voucher #${result.voucher_number} (${cleanType} Rs. ${netAmt})`,
+        'cash_book_vouchers',
+        result.id,
+        netAmt,
+        created_by
+      );
+    }
 
     return res.json({
       success: true,
-      message: `Voucher #${result.voucher_number} posted successfully. Double-entry balances updated.`,
+      message:
+        targetStatus === 'draft'
+          ? `Voucher #${result.voucher_number} saved as Draft. Ledgers will only update when posted.`
+          : `Voucher #${result.voucher_number} posted successfully. Double-entry balances updated.`,
       voucher: createdRecord,
     });
   } catch (error: unknown) {
@@ -1166,7 +1163,7 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
 
 /**
  * PUT /api/cash-book/vouchers/:id
- * Edit existing Cash Book Voucher (retains continuous voucher number and updates double entry)
+ * Edit existing Cash Book Voucher (draft or posted; drafts can stay draft or transition to posted)
  */
 cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Response) => {
   try {
@@ -1198,14 +1195,22 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
       payment_amount = 0,
       narration = '',
       reference_number = '',
+      status: requestedStatus,
     } = req.body || {};
+
+    const wasDraft = String(existing.status || '').toLowerCase() === 'draft';
+    const nextStatus: 'draft' | 'posted' = wasDraft
+      ? String(requestedStatus || 'draft').trim().toLowerCase() === 'posted'
+        ? 'posted'
+        : 'draft'
+      : 'posted';
 
     const cleanDate = String(voucher_date || existing.voucher_date).trim();
     assertPeriodOpen(String(existing.voucher_date || ''), 'edit an existing cash book voucher');
     assertPeriodOpen(cleanDate, 'move a cash book voucher into a closed period');
     const cleanType = String(transaction_type || existing.transaction_type);
-    const recAmt = round2(Math.max(0, Number(receipt_amount || 0)));
-    const payAmt = round2(Math.max(0, Number(payment_amount || 0)));
+    const recAmt = round2(Math.max(0, Number(receipt_amount ?? existing.receipt_amount ?? 0)));
+    const payAmt = round2(Math.max(0, Number(payment_amount ?? existing.payment_amount ?? 0)));
     const netAmt = recAmt > 0 ? recAmt : payAmt;
 
     if (netAmt <= 0) {
@@ -1232,8 +1237,9 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
       return res.status(404).json({ success: false, error: 'Accounts not found.' });
     }
 
+    const actorName = (req as any).user?.username || 'Super Admin';
+
     db.transaction(() => {
-      // 1. Collect previously touched accounts to recalculate after modification
       const touchedAccounts = new Set<number>([
         Number(existing.head_account_id),
         Number(existing.cash_bank_account_id),
@@ -1246,7 +1252,7 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
       let creditAccountId: number;
       let creditLedgerType: 'general' | 'customer' | 'supplier' = 'general';
 
-      let autoNarration = narration.trim();
+      let autoNarration = String(narration ?? existing.narration ?? '').trim();
 
       if (recAmt > 0) {
         debitAccountId = cbAcc.id;
@@ -1266,33 +1272,55 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
         }
       }
 
-      // 2. Update journal entry
-      const jeId = existing.journal_entry_id;
-      if (jeId) {
-        db.prepare(`
-          UPDATE journal_entries
-          SET entry_date = ?, description = ?, total_debit = ?, total_credit = ?
-          WHERE id = ?
-        `).run(cleanDate, autoNarration, netAmt, netAmt, jeId);
+      let jeId = existing.journal_entry_id ? Number(existing.journal_entry_id) : null;
 
-        // Delete previous lines
-        db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
+      if (nextStatus === 'posted') {
+        if (jeId) {
+          db.prepare(`
+            UPDATE journal_entries
+            SET entry_date = ?, description = ?, total_debit = ?, total_credit = ?, status = 'posted'
+            WHERE id = ?
+          `).run(cleanDate, autoNarration, netAmt, netAmt, jeId);
 
-        // Insert new lines
-        db.prepare(`
-          INSERT INTO journal_entry_lines (
-            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-          ) VALUES (?, ?, ?, ?, 0.0, ?)
-        `).run(jeId, debitAccountId, debitLedgerType, netAmt, autoNarration);
+          db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
 
-        db.prepare(`
-          INSERT INTO journal_entry_lines (
-            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-          ) VALUES (?, ?, ?, 0.0, ?, ?)
-        `).run(jeId, creditAccountId, creditLedgerType, netAmt, autoNarration);
+          db.prepare(`
+            INSERT INTO journal_entry_lines (
+              journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+            ) VALUES (?, ?, ?, ?, 0.0, ?)
+          `).run(jeId, debitAccountId, debitLedgerType, netAmt, autoNarration);
+
+          db.prepare(`
+            INSERT INTO journal_entry_lines (
+              journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+            ) VALUES (?, ?, ?, 0.0, ?, ?)
+          `).run(jeId, creditAccountId, creditLedgerType, netAmt, autoNarration);
+        } else {
+          const jeNumber = `JE-CB-${existing.voucher_number}`;
+          const jeRes = db
+            .prepare(`
+              INSERT INTO journal_entries (
+                entry_number, entry_date, reference_type, reference_id, description,
+                total_debit, total_credit, is_balanced, status
+              ) VALUES (?, ?, 'VOUCHER', ?, ?, ?, ?, 1, 'posted')
+            `)
+            .run(jeNumber, cleanDate, id, autoNarration, netAmt, netAmt);
+          jeId = Number(jeRes.lastInsertRowid);
+
+          db.prepare(`
+            INSERT INTO journal_entry_lines (
+              journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+            ) VALUES (?, ?, ?, ?, 0.0, ?)
+          `).run(jeId, debitAccountId, debitLedgerType, netAmt, autoNarration);
+
+          db.prepare(`
+            INSERT INTO journal_entry_lines (
+              journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+            ) VALUES (?, ?, ?, 0.0, ?, ?)
+          `).run(jeId, creditAccountId, creditLedgerType, netAmt, autoNarration);
+        }
       }
 
-      // 3. Update cash_book_vouchers record (retaining voucher_number & sequence_number)
       db.prepare(`
         UPDATE cash_book_vouchers
         SET voucher_date = ?,
@@ -1309,6 +1337,8 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
             net_amount = ?,
             narration = ?,
             reference_number = ?,
+            journal_entry_id = ?,
+            status = ?,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `).run(
@@ -1325,55 +1355,78 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
         payAmt,
         netAmt,
         autoNarration,
-        reference_number,
+        reference_number ?? existing.reference_number ?? '',
+        jeId,
+        nextStatus,
         id
       );
 
-      // 4. Recalculate all affected accounts
-      touchedAccounts.forEach((accId) => recalculateAccountBalance(accId));
+      if (nextStatus === 'posted') {
+        touchedAccounts.forEach((accId) => recalculateAccountBalance(accId));
 
-      // 5. Sync employee ledger entry if linked
-      syncCashBookUpdateToEmployeeLedger(db, {
-        voucherId: id,
-        voucherNumber: existing.voucher_number,
-        voucherDate: cleanDate,
-        headAccountId: headAcc.id,
-        recAmt,
-        payAmt,
-        narration: autoNarration,
-        journalEntryId: jeId || null,
-        updatedBy: (req as any).user?.username || 'Super Admin',
-      });
+        if (wasDraft && jeId) {
+          syncCashBookPostToEmployeeLedger(db, {
+            voucherId: id,
+            voucherNumber: existing.voucher_number,
+            voucherDate: cleanDate,
+            headAccountId: headAcc.id,
+            recAmt,
+            payAmt,
+            narration: autoNarration,
+            journalEntryId: jeId,
+            createdBy: actorName,
+          });
+        } else {
+          syncCashBookUpdateToEmployeeLedger(db, {
+            voucherId: id,
+            voucherNumber: existing.voucher_number,
+            voucherDate: cleanDate,
+            headAccountId: headAcc.id,
+            recAmt,
+            payAmt,
+            narration: autoNarration,
+            journalEntryId: jeId || null,
+            updatedBy: actorName,
+          });
+        }
+      }
     })();
 
     const rawUpdated = db.prepare('SELECT * FROM cash_book_vouchers WHERE id = ?').get(id) as Record<string, any> | undefined;
     const updated = enrichVoucherWithHeadBalances(db, rawUpdated) || rawUpdated;
 
-    // Record audit log for edit
     recordCashBookAudit({
       voucher_id: id,
       voucher_number: existing.voucher_number,
-      action: 'UPDATED',
-      details: `Edited Voucher #${existing.voucher_number}: Amount changed from Rs. ${existing.net_amount} to Rs. ${netAmt}`,
+      action: wasDraft && nextStatus === 'posted' ? 'POSTED_DRAFT' : nextStatus === 'draft' ? 'UPDATED_DRAFT' : 'UPDATED',
+      details:
+        wasDraft && nextStatus === 'posted'
+          ? `Posted Draft Voucher #${existing.voucher_number} (Rs. ${netAmt})`
+          : `Edited Voucher #${existing.voucher_number}: Amount changed from Rs. ${existing.net_amount} to Rs. ${netAmt}`,
       previous_values: existing,
       new_values: updated,
-      performed_by: (req as any).user?.username || 'Super Admin',
+      performed_by: actorName,
       performed_by_role: (req as any).user?.role || 'Staff',
     });
 
-    flagAffectedSnapshotsForBackdatedDate(
-      String(updated?.voucher_date || existing.voucher_date || ''),
-      'Cash Book Voucher Edit',
-      `Edited Voucher #${existing.voucher_number} (Rs. ${netAmt})`,
-      'cash_book_vouchers',
-      id,
-      netAmt,
-      (req as any).user?.username || 'Super Admin'
-    );
+    if (nextStatus === 'posted') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(updated?.voucher_date || existing.voucher_date || ''),
+        wasDraft ? 'Cash Book Voucher' : 'Cash Book Voucher Edit',
+        `${wasDraft ? 'Posted' : 'Edited'} Voucher #${existing.voucher_number} (Rs. ${netAmt})`,
+        'cash_book_vouchers',
+        id,
+        netAmt,
+        actorName
+      );
+    }
 
     return res.json({
       success: true,
-      message: `Voucher #${existing.voucher_number} successfully updated and reconciled.`,
+      message:
+        nextStatus === 'draft'
+          ? `Draft Voucher #${existing.voucher_number} updated.`
+          : `Voucher #${existing.voucher_number} successfully ${wasDraft ? 'posted' : 'updated'} and reconciled.`,
       voucher: updated,
     });
   } catch (error: unknown) {
@@ -1384,24 +1437,197 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
 });
 
 /**
+ * POST /api/cash-book/vouchers/:id/post
+ * Post an existing Draft Cash Book Voucher to ledger
+ */
+cashBookRouter.post('/vouchers/:id/post', authenticateToken, (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = Number(req.params.id);
+
+    const existing = db
+      .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
+      .get(id) as Record<string, any> | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Voucher not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only Draft vouchers can be posted.' });
+    }
+
+    const cleanDate = String(req.body?.voucher_date || existing.voucher_date).trim();
+    assertPeriodOpen(cleanDate, 'post a cash book voucher');
+
+    const headAccId = Number(req.body?.head_account_id || existing.head_account_id);
+    const cbAccId = Number(req.body?.cash_bank_account_id || existing.cash_bank_account_id);
+    const recAmt = round2(Math.max(0, Number(req.body?.receipt_amount ?? existing.receipt_amount ?? 0)));
+    const payAmt = round2(Math.max(0, Number(req.body?.payment_amount ?? existing.payment_amount ?? 0)));
+    const netAmt = recAmt > 0 ? recAmt : payAmt;
+
+    if (netAmt <= 0) {
+      return res.status(400).json({ success: false, error: 'Voucher amount must be greater than 0.' });
+    }
+
+    const headAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(headAccId) as Record<string, any>;
+    const cbAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(cbAccId) as Record<string, any>;
+    if (!headAcc || !cbAcc) {
+      return res.status(404).json({ success: false, error: 'Selected accounts not found.' });
+    }
+
+    const actorName = (req as any).user?.username || 'Super Admin';
+    let autoNarration = String(req.body?.narration ?? existing.narration ?? '').trim();
+
+    db.transaction(() => {
+      let debitAccountId: number;
+      let debitLedgerType: 'general' | 'customer' | 'supplier' = 'general';
+      let creditAccountId: number;
+      let creditLedgerType: 'general' | 'customer' | 'supplier' = 'general';
+
+      if (recAmt > 0) {
+        debitAccountId = cbAcc.id;
+        creditAccountId = headAcc.id;
+        if (headAcc.account_group === 'Customer') creditLedgerType = 'customer';
+        if (headAcc.account_group === 'Supplier') creditLedgerType = 'supplier';
+        if (!autoNarration) {
+          autoNarration = `Cash Book Voucher #${existing.voucher_number} Receipt from ${headAcc.account_name}`;
+        }
+      } else {
+        debitAccountId = headAcc.id;
+        creditAccountId = cbAcc.id;
+        if (headAcc.account_group === 'Customer') debitLedgerType = 'customer';
+        if (headAcc.account_group === 'Supplier') debitLedgerType = 'supplier';
+        if (!autoNarration) {
+          autoNarration = `Cash Book Voucher #${existing.voucher_number} Payment to ${headAcc.account_name}`;
+        }
+      }
+
+      const jeNumber = `JE-CB-${existing.voucher_number}`;
+      const jeRes = db
+        .prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id, description,
+            total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'VOUCHER', ?, ?, ?, ?, 1, 'posted')
+        `)
+        .run(jeNumber, cleanDate, id, autoNarration, netAmt, netAmt);
+      const jeId = Number(jeRes.lastInsertRowid);
+
+      db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, ?, ?, 0.0, ?)
+      `).run(jeId, debitAccountId, debitLedgerType, netAmt, autoNarration);
+
+      db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, ?, 0.0, ?, ?)
+      `).run(jeId, creditAccountId, creditLedgerType, netAmt, autoNarration);
+
+      db.prepare(`
+        UPDATE cash_book_vouchers
+        SET voucher_date = ?,
+            transaction_type = ?,
+            category = ?,
+            head_account_id = ?,
+            head_account_code = ?,
+            head_account_name = ?,
+            cash_bank_account_id = ?,
+            cash_bank_account_code = ?,
+            cash_bank_account_name = ?,
+            receipt_amount = ?,
+            payment_amount = ?,
+            net_amount = ?,
+            narration = ?,
+            reference_number = ?,
+            journal_entry_id = ?,
+            status = 'posted',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(
+        cleanDate,
+        String(req.body?.transaction_type || existing.transaction_type),
+        req.body?.category || existing.category,
+        headAcc.id,
+        headAcc.account_code,
+        headAcc.account_name,
+        cbAcc.id,
+        cbAcc.account_code,
+        cbAcc.account_name,
+        recAmt,
+        payAmt,
+        netAmt,
+        autoNarration,
+        req.body?.reference_number ?? existing.reference_number ?? '',
+        jeId,
+        id
+      );
+
+      recalculateAccountBalance(debitAccountId);
+      recalculateAccountBalance(creditAccountId);
+
+      syncCashBookPostToEmployeeLedger(db, {
+        voucherId: id,
+        voucherNumber: existing.voucher_number,
+        voucherDate: cleanDate,
+        headAccountId: headAcc.id,
+        recAmt,
+        payAmt,
+        narration: autoNarration,
+        journalEntryId: jeId,
+        createdBy: actorName,
+      });
+    })();
+
+    const rawPosted = db.prepare('SELECT * FROM cash_book_vouchers WHERE id = ?').get(id) as Record<string, any> | undefined;
+    const postedVoucher = enrichVoucherWithHeadBalances(db, rawPosted) || rawPosted;
+
+    recordCashBookAudit({
+      voucher_id: id,
+      voucher_number: existing.voucher_number,
+      action: 'POSTED_DRAFT',
+      details: `Posted Draft Voucher #${existing.voucher_number} (Rs. ${netAmt})`,
+      previous_values: existing,
+      new_values: postedVoucher,
+      performed_by: actorName,
+      performed_by_role: (req as any).user?.role || 'Staff',
+    });
+
+    flagAffectedSnapshotsForBackdatedDate(
+      cleanDate,
+      'Cash Book Voucher',
+      `Posted Voucher #${existing.voucher_number} (Rs. ${netAmt})`,
+      'cash_book_vouchers',
+      id,
+      netAmt,
+      actorName
+    );
+
+    return res.json({
+      success: true,
+      message: `Voucher #${existing.voucher_number} posted successfully and account balances updated.`,
+      voucher: postedVoucher,
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const status = (error as any)?.status === 423 || msg.includes('Period Locked') ? 423 : 500;
+    return res.status(status).json({ success: false, error: msg });
+  }
+});
+
+/**
  * DELETE /api/cash-book/vouchers/:id
- * Admin-only deletion and accounting reversal
+ * Draft deletion (any user) or Admin-only deletion & accounting reversal for posted vouchers
  */
 cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     const id = Number(req.params.id);
 
-    // 1. Admin permission check
     const user = (req as any).user;
     const userRole = user?.role || '';
     const isAdmin = userRole === 'Super Admin' || userRole === 'Administrator';
-    if (!isAdmin) {
-      return res.status(403).json({
-        success: false,
-        error: 'Access Denied: Only Administrator or Super Admin can delete or reverse vouchers.',
-      });
-    }
 
     const existing = db
       .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
@@ -1411,14 +1637,20 @@ cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Re
       return res.status(404).json({ success: false, error: 'Voucher not found.' });
     }
 
+    const isDraft = String(existing.status || '').toLowerCase() === 'draft';
+    if (!isDraft && !isAdmin) {
+      return res.status(403).json({
+        success: false,
+        error: 'Access Denied: Only Administrator or Super Admin can delete or reverse posted vouchers.',
+      });
+    }
+
     assertPeriodOpen(String(existing.voucher_date || ''), 'delete or cancel a cash book voucher');
 
-    const hardDelete = req.query.soft !== 'true';
+    const hardDelete = isDraft || req.query.soft !== 'true';
 
     db.transaction(() => {
-      // 1. Reverse / remove journal entries
       if (existing.journal_entry_id) {
-        // Delete journal entry lines so balances are reversed
         db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(
           existing.journal_entry_id
         );
@@ -1427,7 +1659,6 @@ cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Re
         );
       }
 
-      // 2. Either delete or mark cancelled
       if (hardDelete) {
         db.prepare('DELETE FROM cash_book_vouchers WHERE id = ?').run(id);
       } else {
@@ -1436,38 +1667,42 @@ cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Re
         );
       }
 
-      // 3. Recalculate touched accounts to guarantee live accurate balances
-      recalculateAccountBalance(Number(existing.head_account_id));
-      recalculateAccountBalance(Number(existing.cash_bank_account_id));
+      if (!isDraft) {
+        recalculateAccountBalance(Number(existing.head_account_id));
+        recalculateAccountBalance(Number(existing.cash_bank_account_id));
+        syncCashBookDeleteToEmployeeLedger(db, id, existing.journal_entry_id ? Number(existing.journal_entry_id) : null);
+      }
 
-      // 3b. Reverse any synced employee ledger entry
-      syncCashBookDeleteToEmployeeLedger(db, id, existing.journal_entry_id ? Number(existing.journal_entry_id) : null);
-
-      // 4. Record permanent immutable audit history
       recordCashBookAudit({
         voucher_id: id,
         voucher_number: existing.voucher_number,
-        action: 'DELETED',
-        details: `Admin ${user.username} (${userRole}) deleted Voucher #${existing.voucher_number} (Rs. ${existing.net_amount}) and reversed all double-entry ledger entries.`,
+        action: isDraft ? 'DELETED_DRAFT' : 'DELETED',
+        details: isDraft
+          ? `${user?.username || 'User'} deleted unposted Draft Voucher #${existing.voucher_number}`
+          : `Admin ${user.username} (${userRole}) deleted Voucher #${existing.voucher_number} (Rs. ${existing.net_amount}) and reversed all double-entry ledger entries.`,
         previous_values: existing,
-        performed_by: user.username,
+        performed_by: user?.username || 'User',
         performed_by_role: userRole,
       });
     })();
 
-    flagAffectedSnapshotsForBackdatedDate(
-      String(existing.voucher_date || ''),
-      'Cash Book Voucher Delete',
-      `Deleted Voucher #${existing.voucher_number} (Rs. ${existing.net_amount})`,
-      'cash_book_vouchers',
-      id,
-      Number(existing.net_amount || 0),
-      user.username
-    );
+    if (!isDraft) {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(existing.voucher_date || ''),
+        'Cash Book Voucher Delete',
+        `Deleted Voucher #${existing.voucher_number} (Rs. ${existing.net_amount})`,
+        'cash_book_vouchers',
+        id,
+        Number(existing.net_amount || 0),
+        user.username
+      );
+    }
 
     return res.json({
       success: true,
-      message: `Voucher #${existing.voucher_number} deleted and double-entry accounting reversed successfully.`,
+      message: isDraft
+        ? `Draft Voucher #${existing.voucher_number} deleted.`
+        : `Voucher #${existing.voucher_number} deleted and double-entry accounting reversed successfully.`,
       deletedVoucherNumber: existing.voucher_number,
     });
   } catch (error: unknown) {

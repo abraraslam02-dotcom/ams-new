@@ -202,9 +202,11 @@ function enrichItemWithPacking(it: ItemRow) {
   return {
     ...it,
     item_name_urdu: String(it.item_name_urdu ?? ''),
+    tax_mode: taxCfg.tax_mode,
     tax_type: taxCfg.tax_type,
     tax_value: taxCfg.tax_value,
     tax_percent: taxCfg.tax_percent,
+    further_tax_percent: taxCfg.further_tax_percent,
     packing: resolved.packing,
     carton: resolved.carton,
     boxes_per_carton: resolved.boxes_per_carton,
@@ -1021,9 +1023,11 @@ itemsRouter.post('/:id/variants', (req: Request, res: Response) => {
       const dPct = round2(safeNum(body.discount_percent, safeNum(parentItem.discount_percent, 0)));
       const parentTaxCfg = resolveItemTaxConfig(parentItem);
       const varTaxCfg = resolveItemTaxConfig({
+        tax_mode: body.tax_mode ?? parentTaxCfg.tax_mode,
         tax_type: body.tax_type ?? parentTaxCfg.tax_type,
         tax_value: body.tax_value ?? body.tax_percent ?? parentTaxCfg.tax_value,
         tax_percent: body.tax_percent ?? parentTaxCfg.tax_percent,
+        further_tax_percent: body.further_tax_percent ?? parentTaxCfg.further_tax_percent,
       });
       const oStock = round2(safeNum(body.opening_stock, 0));
       const mStock = round2(safeNum(body.minimum_stock, safeNum(parentItem.minimum_stock, 0)));
@@ -1040,10 +1044,10 @@ itemsRouter.post('/:id/variants', (req: Request, res: Response) => {
           `INSERT INTO item_variants (
             parent_item_id, variant_code, variant_name, variant_group, colour, flavour, variant_type, other_attributes,
             barcode, packing, use_parent_pricing,
-            purchase_price, trade_price, wholesale_price, retail_price, loose_rate, discount_percent, tax_type, tax_value, tax_percent,
+            purchase_price, trade_price, wholesale_price, retail_price, loose_rate, discount_percent, tax_mode, tax_type, tax_value, tax_percent, further_tax_percent,
             opening_stock, minimum_stock, rack_number,
             image_id, image_url, thumbnail_url, status, created_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           parentItemId,
@@ -1063,9 +1067,11 @@ itemsRouter.post('/:id/variants', (req: Request, res: Response) => {
           rPrice,
           lRate,
           dPct,
+          varTaxCfg.tax_mode,
           varTaxCfg.tax_type,
           varTaxCfg.tax_value,
           varTaxCfg.tax_percent,
+          varTaxCfg.further_tax_percent,
           oStock,
           mStock,
           safeStr(body.rack_number),
@@ -1182,6 +1188,7 @@ itemsRouter.put('/variants/:variantId', (req: Request, res: Response) => {
       const dPct = round2(safeNum(body.discount_percent, safeNum(existing.discount_percent, 0)));
       const existingVarTax = resolveItemTaxConfig(existing);
       const varTaxCfg = resolveItemTaxConfig({
+        tax_mode: body.tax_mode !== undefined ? body.tax_mode : existingVarTax.tax_mode,
         tax_type: body.tax_type !== undefined ? body.tax_type : existingVarTax.tax_type,
         tax_value:
           body.tax_value !== undefined
@@ -1190,6 +1197,10 @@ itemsRouter.put('/variants/:variantId', (req: Request, res: Response) => {
               ? body.tax_percent
               : existingVarTax.tax_value,
         tax_percent: body.tax_percent !== undefined ? body.tax_percent : existingVarTax.tax_percent,
+        further_tax_percent:
+          body.further_tax_percent !== undefined
+            ? body.further_tax_percent
+            : existingVarTax.further_tax_percent,
       });
       const oStock = round2(safeNum(body.opening_stock, safeNum(existing.opening_stock, 0)));
       const mStock = round2(safeNum(body.minimum_stock, safeNum(existing.minimum_stock, 0)));
@@ -1223,7 +1234,7 @@ itemsRouter.put('/variants/:variantId', (req: Request, res: Response) => {
           variant_code = ?, variant_name = ?, variant_group = ?, colour = ?, flavour = ?, variant_type = ?, other_attributes = ?,
           barcode = ?, packing = ?, use_parent_pricing = ?,
           purchase_price = ?, trade_price = ?, wholesale_price = ?, retail_price = ?, loose_rate = ?,
-          discount_percent = ?, tax_type = ?, tax_value = ?, tax_percent = ?, opening_stock = ?, minimum_stock = ?, rack_number = ?,
+          discount_percent = ?, tax_mode = ?, tax_type = ?, tax_value = ?, tax_percent = ?, further_tax_percent = ?, opening_stock = ?, minimum_stock = ?, rack_number = ?,
           image_id = ?, image_url = ?, thumbnail_url = ?, status = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?`
       ).run(
@@ -1243,9 +1254,11 @@ itemsRouter.put('/variants/:variantId', (req: Request, res: Response) => {
         rPrice,
         lRate,
         dPct,
+        varTaxCfg.tax_mode,
         varTaxCfg.tax_type,
         varTaxCfg.tax_value,
         varTaxCfg.tax_percent,
+        varTaxCfg.further_tax_percent,
         oStock,
         mStock,
         rack,
@@ -1582,9 +1595,11 @@ itemsRouter.post('/', (req: Request, res: Response) => {
       retail_price = 0,
       loose_rate,
       discount_percent = 0,
+      tax_mode = 'qty',
       tax_type = 'percentage',
       tax_value,
       tax_percent = 0,
+      further_tax_percent = 0,
       opening_stock = 0,
       minimum_stock = 0,
       rack_number = '',
@@ -1648,7 +1663,7 @@ itemsRouter.post('/', (req: Request, res: Response) => {
       ? round2(parsedLoose > 0 ? parsedLoose : rPrice / Math.max(1, packingUnits))
       : round2(rPrice / Math.max(1, packingUnits));
     const dPercent = Math.round((parseFloat(discount_percent) || 0.0) * 100) / 100;
-    const itemTaxCfg = resolveItemTaxConfig({ tax_type, tax_value, tax_percent });
+    const itemTaxCfg = resolveItemTaxConfig({ tax_mode, tax_type, tax_value, tax_percent, further_tax_percent });
     const oStock = Math.round((parseFloat(opening_stock) || 0.0) * 100) / 100;
     const mStock = Math.round((parseFloat(minimum_stock) || 0.0) * 100) / 100;
     const itemHasVariants = has_variants === true || has_variants === 1 || has_variants === '1' ? 1 : 0;
@@ -1666,9 +1681,9 @@ itemsRouter.post('/', (req: Request, res: Response) => {
         INSERT INTO items (
           item_code, company_name, item_name, item_name_urdu, generic_name, category, packing,
           carton, boxes_per_carton, strips_per_box, tablets_per_strip, units_per_strip, units_per_pack, purchase_unit,
-          barcode, purchase_price, trade_price, wholesale_price, retail_price, loose_rate, discount_percent, tax_type, tax_value, tax_percent,
+          barcode, purchase_price, trade_price, wholesale_price, retail_price, loose_rate, discount_percent, tax_mode, tax_type, tax_value, tax_percent, further_tax_percent,
           opening_stock, minimum_stock, rack_number, has_variants, image_id, image_url, thumbnail_url, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `;
 
       const result = db.prepare(insertSql).run(
@@ -1693,9 +1708,11 @@ itemsRouter.post('/', (req: Request, res: Response) => {
         rPrice,
         lRate,
         dPercent,
+        itemTaxCfg.tax_mode,
         itemTaxCfg.tax_type,
         itemTaxCfg.tax_value,
         itemTaxCfg.tax_percent,
+        itemTaxCfg.further_tax_percent,
         oStock,
         mStock,
         rack_number ? String(rack_number).trim() : null,
@@ -2071,7 +2088,11 @@ itemsRouter.put('/bulk-update', (req: Request, res: Response) => {
         if (changes.tax_percent !== undefined) {
           parseFiniteNonNeg(changes.tax_percent, 'Tax %');
         }
+        if (changes.further_tax_percent !== undefined) {
+          parseFiniteNonNeg(changes.further_tax_percent, 'Further Tax %');
+        }
         const updatedTaxCfg = resolveItemTaxConfig({
+          tax_mode: changes.tax_mode !== undefined ? String(changes.tax_mode) : existingTaxCfg.tax_mode,
           tax_type: changes.tax_type !== undefined ? (changes.tax_type as ItemTaxType) : existingTaxCfg.tax_type,
           tax_value:
             changes.tax_value !== undefined
@@ -2086,6 +2107,10 @@ itemsRouter.put('/bulk-update', (req: Request, res: Response) => {
                 (changes.tax_type ?? existingTaxCfg.tax_type) === 'percentage'
               ? Number(changes.tax_value)
               : existingTaxCfg.tax_percent,
+          further_tax_percent:
+            changes.further_tax_percent !== undefined
+              ? Number(changes.further_tax_percent)
+              : existingTaxCfg.further_tax_percent,
         });
 
         // Build targeted UPDATE of ONLY changed/derived fields inside an isolated per-row transaction
@@ -2155,9 +2180,21 @@ itemsRouter.put('/bulk-update', (req: Request, res: Response) => {
           setClauses.push('discount_percent = ?');
           params.push(nextDiscount);
         }
-        if (changes.tax_type !== undefined || changes.tax_value !== undefined || changes.tax_percent !== undefined) {
-          setClauses.push('tax_type = ?, tax_value = ?, tax_percent = ?');
-          params.push(updatedTaxCfg.tax_type, updatedTaxCfg.tax_value, updatedTaxCfg.tax_percent);
+        if (
+          changes.tax_mode !== undefined ||
+          changes.tax_type !== undefined ||
+          changes.tax_value !== undefined ||
+          changes.tax_percent !== undefined ||
+          changes.further_tax_percent !== undefined
+        ) {
+          setClauses.push('tax_mode = ?, tax_type = ?, tax_value = ?, tax_percent = ?, further_tax_percent = ?');
+          params.push(
+            updatedTaxCfg.tax_mode,
+            updatedTaxCfg.tax_type,
+            updatedTaxCfg.tax_value,
+            updatedTaxCfg.tax_percent,
+            updatedTaxCfg.further_tax_percent
+          );
         }
         if (changes.minimum_stock !== undefined) {
           setClauses.push('minimum_stock = ?');
@@ -2281,9 +2318,11 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
       retail_price,
       loose_rate,
       discount_percent,
+      tax_mode,
       tax_type,
       tax_value,
       tax_percent,
+      further_tax_percent,
       opening_stock,
       minimum_stock,
       rack_number,
@@ -2367,6 +2406,7 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
     const dPercent = discount_percent !== undefined ? Math.round((parseFloat(discount_percent) || 0.0) * 100) / 100 : existingItem.discount_percent;
     const existingTaxCfg = resolveItemTaxConfig(existingItem);
     const updatedTaxCfg = resolveItemTaxConfig({
+      tax_mode: tax_mode !== undefined ? tax_mode : existingTaxCfg.tax_mode,
       tax_type: tax_type !== undefined ? tax_type : existingTaxCfg.tax_type,
       tax_value:
         tax_value !== undefined
@@ -2375,6 +2415,8 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
             ? tax_percent
             : existingTaxCfg.tax_value,
       tax_percent: tax_percent !== undefined ? tax_percent : existingTaxCfg.tax_percent,
+      further_tax_percent:
+        further_tax_percent !== undefined ? further_tax_percent : existingTaxCfg.further_tax_percent,
     });
     const oStock = opening_stock !== undefined ? Math.round((parseFloat(opening_stock) || 0.0) * 100) / 100 : existingItem.opening_stock;
     const mStock = minimum_stock !== undefined ? Math.round((parseFloat(minimum_stock) || 0.0) * 100) / 100 : existingItem.minimum_stock;
@@ -2420,9 +2462,11 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
         retail_price = ?,
         loose_rate = ?,
         discount_percent = ?,
+        tax_mode = ?,
         tax_type = ?,
         tax_value = ?,
         tax_percent = ?,
+        further_tax_percent = ?,
         opening_stock = ?,
         minimum_stock = ?,
         rack_number = ?,
@@ -2472,9 +2516,11 @@ itemsRouter.put('/:id', (req: Request, res: Response) => {
         rPrice,
         lRate,
         dPercent,
+        updatedTaxCfg.tax_mode,
         updatedTaxCfg.tax_type,
         updatedTaxCfg.tax_value,
         updatedTaxCfg.tax_percent,
+        updatedTaxCfg.further_tax_percent,
         oStock,
         mStock,
         rack_number !== undefined ? (rack_number ? String(rack_number).trim() : null) : existingItem.rack_number,

@@ -1,5 +1,5 @@
 import { FilerStatus } from './account';
-import { ItemTaxType } from './item';
+import { ItemTaxMode, ItemTaxType } from './item';
 
 export type AdvanceTaxBasis = 'taxable_plus_gst' | 'taxable_amount' | 'gross_amount';
 
@@ -70,9 +70,13 @@ export interface PurchaseLineItem {
   discount_percent: number;
   discount_amount: number;
   taxable_amount: number;
+  tax_mode?: ItemTaxMode;
   tax_type?: ItemTaxType;
   tax_value?: number;
   tax_percent: number;
+  tax_base_amount?: number;
+  further_tax_percent?: number;
+  further_tax_amount?: number;
   tax_amount: number;
   line_total: number;
   returned_quantity?: number;
@@ -163,9 +167,13 @@ export interface PurchaseReturnLineItem {
   discount_percent: number;
   discount_amount: number;
   taxable_amount: number;
+  tax_mode?: ItemTaxMode;
   tax_type?: ItemTaxType;
   tax_value?: number;
   tax_percent: number;
+  tax_base_amount?: number;
+  further_tax_percent?: number;
+  further_tax_amount?: number;
   gst_amount: number;
   advance_tax_rate: number;
   advance_tax_amount: number;
@@ -199,7 +207,7 @@ export interface PurchaseReturn {
   settlement_account_id: number | null;
   return_reason: string;
   journal_entry_id: number | null;
-  status: 'completed' | 'cancelled';
+  status: 'draft' | 'completed' | 'cancelled';
   item_count?: number;
   created_at: string;
   updated_at: string;

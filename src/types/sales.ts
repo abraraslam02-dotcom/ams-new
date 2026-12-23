@@ -1,4 +1,4 @@
-import { ItemTaxType, ItemVariant } from './item';
+import { ItemTaxMode, ItemTaxType, ItemVariant } from './item';
 
 export type SalesInvoiceType = 'Retail' | 'Wholesale';
 export type SalesPaymentMode = 'Cash' | 'Credit' | 'Partial' | 'Bank';
@@ -35,9 +35,11 @@ export interface FastSearchItem {
   wholesale_price: number;
   retail_price: number;
   discount_percent: number;
+  tax_mode?: ItemTaxMode;
   tax_type?: ItemTaxType;
   tax_value?: number;
   tax_percent: number;
+  further_tax_percent?: number;
   opening_stock: number;
   minimum_stock: number;
   rack_number: string;
@@ -112,9 +114,13 @@ export interface DatasheetRow {
   total_units: number; // quantity * units_per_pack + loose_quantity
   gross_amount: number;
   taxable_amount: number;
+  tax_mode?: ItemTaxMode;
   tax_type?: ItemTaxType;
   tax_value?: number;
   tax_percent: number;
+  tax_base_amount?: number;
+  further_tax_percent?: number;
+  further_tax_amount?: number;
   tax_amount: number;
   line_total: number;
   remarks?: string;
@@ -184,6 +190,13 @@ export interface SalesInvoiceRecord {
   delivery_charges?: number;
   delivery_completed_by?: string | null;
   delivery_completed_at?: string | null;
+  supply_number?: string | null;
+  supply_no?: string | null;
+  supply_id?: number | null;
+  supply_date?: string | null;
+  supply_town_name?: string | null;
+  town_name?: string | null;
+  area_name?: string | null;
   invoice_type: SalesInvoiceType;
   payment_mode: SalesPaymentMode;
   payment_account_id: number | null;
@@ -508,13 +521,82 @@ export interface DeliveryTrackingRecord {
   net_total?: number;
 }
 
+export type SaleReturnSource = 'invoice' | 'direct' | 'other_store';
+
+export interface SalesReturnRow {
+  row_id: string;
+  original_sale_item_id: number | null;
+  item_id: number | null;
+  variant_id: number | null;
+  variant_code: string;
+  variant_name: string;
+  variant_thumbnail_url?: string | null;
+  inventory_id: number | null;
+  item_code: string;
+  barcode: string;
+  company_name: string;
+  item_name: string;
+  packing: string;
+  units_per_pack: number;
+  batch_number: string;
+  expiry_date: string;
+  sold_pack_qty: number;
+  sold_bonus_qty: number;
+  sold_loose_qty: number;
+  sold_total_units: number;
+  sold_pack_rate?: number;
+  sold_loose_rate?: number;
+  sold_discount_1_percent?: number;
+  sold_discount_2_percent?: number;
+  sold_net_rate?: number;
+  sold_line_total?: number;
+  return_pack_qty: number;
+  return_bonus_qty: number;
+  return_loose_qty: number;
+  returned_units: number;
+  return_rate: number;
+  loose_return_rate: number;
+  cost_price_per_unit: number;
+  discount_1_percent: number;
+  discount_2_percent: number;
+  net_rate: number;
+  net_loose_rate: number;
+  discount_percent: number;
+  discount_amount: number;
+  tax_mode?: ItemTaxMode;
+  tax_type: ItemTaxType;
+  tax_value: number;
+  tax_percent: number;
+  tax_base_amount?: number;
+  further_tax_percent?: number;
+  further_tax_amount?: number;
+  tax_amount: number;
+  line_total: number;
+  restock_status: 'restocked' | 'quarantine_damaged' | 'expired_disposed';
+  return_reason: string;
+  remarks?: string;
+  batches: Array<{
+    id: number;
+    batch_number: string;
+    expiry_date: string;
+    current_pack_qty: number;
+    total_stock_units: number;
+    retail_price?: number;
+    wholesale_price?: number;
+    pack_cost?: number;
+  }>;
+}
+
 export interface SaleReturnRecord {
   id: number;
   return_number: string;
   return_date: string;
-  original_sale_id: number;
+  original_sale_id: number | null;
   original_invoice_number: string;
-  customer_account_id: number;
+  return_source?: SaleReturnSource;
+  supply_id?: number | null;
+  supply_number?: string;
+  customer_account_id: number | null;
   customer_name: string;
   customer_code?: string;
   refund_mode: 'Account Adjustment' | 'Cash Refund' | 'Bank Refund';
@@ -526,8 +608,9 @@ export interface SaleReturnRecord {
   advance_tax_adjustment_amount: number;
   total_refund_amount: number;
   return_reason: string;
+  remarks?: string;
   journal_entry_id: number | null;
-  status: string;
+  status: 'draft' | 'completed' | 'cancelled' | string;
   item_count?: number;
   items?: Array<Record<string, any>>;
   journalLines?: Array<Record<string, any>>;
@@ -551,6 +634,6 @@ export interface PaymentVoucherRecord {
   description: string;
   journal_entry_id: number | null;
   journal_entry_number?: string;
-  status: string;
+  status: 'draft' | 'posted' | 'cancelled' | string;
   created_at?: string;
 }

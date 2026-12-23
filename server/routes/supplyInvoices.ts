@@ -5,6 +5,9 @@ import { round2 } from './purchases.ts';
 import { resolveLineSequentialDiscounts } from '../../src/utils/taxCalculation.ts';
 import type { AuthenticatedRequest } from '../middleware/authMiddleware.ts';
 import { getPakistanDateISO } from '../utils/pakistanTime.ts';
+import { assertPeriodOpen } from '../utils/periodLock.ts';
+import { getSystemAccountId, executeSaleReturn } from './sales.ts';
+import { recalculateAccountBalance } from './accounts.ts';
 
 export const supplyInvoicesRouter = Router();
 
@@ -113,6 +116,37 @@ export function ensureSupplyRegisterSchema(dbParam?: ReturnType<typeof getDataba
       VALUES ('invoice_supply', 'SUP', ?, 3, CURRENT_TIMESTAMP)
     `).run(maxNum + 1);
   }
+
+  const addCol = (tbl: string, col: string, def: string) => {
+    try {
+      const cols = db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name.toLowerCase() === col.toLowerCase())) {
+        db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
+      }
+    } catch {}
+  };
+
+  addCol('supply_master', 'salesman_id', 'INTEGER DEFAULT NULL');
+  addCol('supply_master', 'salesman_name', "TEXT DEFAULT ''");
+  addCol('supply_master', 'total_supply_amount', 'REAL DEFAULT 0.0');
+  addCol('supply_master', 'total_return_amount', 'REAL DEFAULT 0.0');
+  addCol('supply_master', 'net_final_amount', 'REAL DEFAULT 0.0');
+  addCol('supply_master', 'total_recovered_amount', 'REAL DEFAULT 0.0');
+  addCol('supply_master', 'finalized_at', 'TEXT DEFAULT NULL');
+  addCol('supply_master', 'finalized_by', 'TEXT DEFAULT NULL');
+
+  addCol('supply_invoice_links', 'returned_amount', 'REAL DEFAULT 0.0');
+  addCol('supply_invoice_links', 'recovered_amount', 'REAL DEFAULT 0.0');
+  addCol('supply_invoice_links', 'net_billed_amount', 'REAL DEFAULT 0.0');
+  addCol('supply_invoice_links', 'finalized_status', "TEXT DEFAULT 'Pending'");
+
+  addCol('supply_recoveries', 'supply_id', 'INTEGER DEFAULT NULL');
+
+  addCol('sale_returns', 'supply_id', 'INTEGER DEFAULT NULL');
+  addCol('sale_returns', 'supply_number', "TEXT DEFAULT ''");
+  addCol('sale_returns', 'salesman_id', 'INTEGER DEFAULT NULL');
+  addCol('sale_returns', 'salesman_name', "TEXT DEFAULT ''");
+
   schemaEnsured = true;
 }
 
@@ -267,16 +301,237 @@ function resequenceSupplyLinks(db: ReturnType<typeof getDatabase>, supplyId: num
   });
 }
 
+function allocateContinuousCashBookVoucherNo(db: ReturnType<typeof getDatabase>): {
+  nextSequence: number;
+  nextVoucherNumber: string;
+} {
+  const curMaxVoucher = Number(
+    (
+      db.prepare('SELECT COALESCE(MAX(sequence_number), 0) as m FROM cash_book_vouchers').get() as {
+        m: number;
+      }
+    )?.m || 0
+  );
+
+  let seqRow = db
+    .prepare("SELECT last_sequence FROM cash_book_sequences WHERE sequence_key = 'voucher_continuous'")
+    .get() as { last_sequence: number } | undefined;
+
+  if (!seqRow) {
+    db.prepare(`
+      INSERT INTO cash_book_sequences (sequence_key, last_sequence, updated_at)
+      VALUES ('voucher_continuous', ?, CURRENT_TIMESTAMP)
+    `).run(curMaxVoucher);
+    seqRow = { last_sequence: curMaxVoucher };
+  }
+
+  const baseSeq = Math.max(Number(seqRow.last_sequence || 0), curMaxVoucher);
+  let nextSeq = baseSeq + 1;
+  let formattedNo = String(nextSeq).padStart(3, '0');
+
+  while (
+    db
+      .prepare('SELECT id FROM cash_book_vouchers WHERE voucher_number = ? OR sequence_number = ?')
+      .get(formattedNo, nextSeq)
+  ) {
+    nextSeq++;
+    formattedNo = String(nextSeq).padStart(3, '0');
+  }
+
+  db.prepare(`
+    UPDATE cash_book_sequences
+    SET last_sequence = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE sequence_key = 'voucher_continuous'
+  `).run(nextSeq);
+
+  return { nextSequence: nextSeq, nextVoucherNumber: formattedNo };
+}
+
+function getNextRecoveryReceiptNo(db: ReturnType<typeof getDatabase>): string {
+  const year = new Date().getFullYear();
+  const prefix = `REC-${year}-`;
+  const row = db
+    .prepare('SELECT receipt_number FROM supply_recoveries WHERE receipt_number LIKE ? ORDER BY id DESC LIMIT 1')
+    .get(`${prefix}%`) as { receipt_number: string } | undefined;
+  let seq = 1;
+  if (row?.receipt_number) {
+    const m = String(row.receipt_number).match(/(\d+)$/);
+    if (m) seq = parseInt(m[1], 10) + 1;
+  }
+  while (
+    db
+      .prepare('SELECT id FROM supply_recoveries WHERE receipt_number = ? OR recovery_receipt_number = ?')
+      .get(`${prefix}${String(seq).padStart(4, '0')}`, `${prefix}${String(seq).padStart(4, '0')}`)
+  ) {
+    seq++;
+  }
+  return `${prefix}${String(seq).padStart(4, '0')}`;
+}
+
+function getNextRecoveryJournalNo(db: ReturnType<typeof getDatabase>, prefix = 'JE-REC'): string {
+  const year = new Date().getFullYear();
+  const fullPrefix = `${prefix}-${year}-`;
+  const row = db
+    .prepare('SELECT entry_number FROM journal_entries WHERE entry_number LIKE ? ORDER BY id DESC LIMIT 1')
+    .get(`${fullPrefix}%`) as { entry_number: string } | undefined;
+  let seq = 1;
+  if (row?.entry_number) {
+    const m = String(row.entry_number).match(/(\d+)$/);
+    if (m) seq = parseInt(m[1], 10) + 1;
+  }
+  while (db.prepare('SELECT id FROM journal_entries WHERE entry_number = ?').get(`${fullPrefix}${String(seq).padStart(4, '0')}`)) {
+    seq++;
+  }
+  return `${fullPrefix}${String(seq).padStart(4, '0')}`;
+}
+
+function getNextRecoveryVoucherNo(db: ReturnType<typeof getDatabase>): string {
+  const year = new Date().getFullYear();
+  const fullPrefix = `VCH-${year}-`;
+  const row = db
+    .prepare('SELECT voucher_number FROM payment_vouchers WHERE voucher_number LIKE ? ORDER BY id DESC LIMIT 1')
+    .get(`${fullPrefix}%`) as { voucher_number: string } | undefined;
+  let seq = 1;
+  if (row?.voucher_number) {
+    const m = String(row.voucher_number).match(/(\d+)$/);
+    if (m) seq = parseInt(m[1], 10) + 1;
+  }
+  while (db.prepare('SELECT id FROM payment_vouchers WHERE voucher_number = ?').get(`${fullPrefix}${String(seq).padStart(4, '0')}`)) {
+    seq++;
+  }
+  return `${fullPrefix}${String(seq).padStart(4, '0')}`;
+}
+
+export function syncSupplyMasterTotals(db: ReturnType<typeof getDatabase>, supplyId: number): void {
+  const supply = db.prepare('SELECT id, supply_no, status FROM supply_master WHERE id = ?').get(supplyId) as
+    | { id: number; supply_no: string; status: string }
+    | undefined;
+  if (!supply) return;
+
+  const linkFilter = String(supply.status || '') === 'Cancelled' ? '' : 'AND sil.is_active = 1';
+  const links = db
+    .prepare(`
+      SELECT sil.id as link_id, sil.invoice_id, COALESCE(s.net_total, 0) as net_total
+      FROM supply_invoice_links sil
+      JOIN sales s ON s.id = sil.invoice_id
+      WHERE sil.supply_id = ? ${linkFilter}
+        AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+    `)
+    .all(supplyId) as Array<{ link_id: number; invoice_id: number; net_total: number }>;
+
+  let totalSupply = 0;
+  const updateLinkStmt = db.prepare(`
+    UPDATE supply_invoice_links
+    SET returned_amount = ?,
+        recovered_amount = ?,
+        net_billed_amount = ?,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `);
+
+  for (const l of links) {
+    const invRet = Number(
+      (
+        db
+          .prepare(`
+            SELECT COALESCE(SUM(total_refund_amount), 0) as s
+            FROM sale_returns
+            WHERE original_sale_id = ?
+              AND LOWER(TRIM(COALESCE(status, 'completed'))) = 'completed'
+          `)
+          .get(l.invoice_id) as { s: number } | undefined
+      )?.s || 0
+    );
+    const invRec = Number(
+      (
+        db
+          .prepare(`
+            SELECT COALESCE(SUM(recovery_amount), 0) as s
+            FROM supply_recoveries
+            WHERE sale_id = ?
+              AND COALESCE(status, 'Posted') != 'Cancelled'
+          `)
+          .get(l.invoice_id) as { s: number } | undefined
+      )?.s || 0
+    );
+    const netBilled = round2(Math.max(0, Number(l.net_total || 0) - invRet));
+    totalSupply += Number(l.net_total || 0);
+    updateLinkStmt.run(round2(invRet), round2(invRec), netBilled, l.link_id);
+  }
+
+  const totalReturn = Number(
+    (
+      db
+        .prepare(`
+          SELECT COALESCE(SUM(sr.total_refund_amount), 0) as s
+          FROM sale_returns sr
+          WHERE LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'
+            AND (
+              sr.supply_id = ?
+              OR (sr.supply_number IS NOT NULL AND LOWER(TRIM(sr.supply_number)) = LOWER(TRIM(?)))
+              OR (sr.original_sale_id IS NOT NULL AND sr.original_sale_id IN (
+                   SELECT sil.invoice_id FROM supply_invoice_links sil WHERE sil.supply_id = ? AND sil.is_active = 1
+                 ))
+            )
+        `)
+        .get(supplyId, supply.supply_no, supplyId) as { s: number } | undefined
+    )?.s || 0
+  );
+
+  const totalRecovered = Number(
+    (
+      db
+        .prepare(`
+          SELECT COALESCE(SUM(rc.recovery_amount), 0) as s
+          FROM supply_recoveries rc
+          WHERE COALESCE(rc.status, 'Posted') != 'Cancelled'
+            AND (
+              rc.supply_id = ?
+              OR (rc.supply_number IS NOT NULL AND LOWER(TRIM(rc.supply_number)) = LOWER(TRIM(?)))
+            )
+        `)
+        .get(supplyId, supply.supply_no) as { s: number } | undefined
+    )?.s || 0
+  );
+
+  const grossRounded = round2(totalSupply);
+  const retRounded = round2(totalReturn);
+  const netFinal = round2(Math.max(0, grossRounded - retRounded));
+  const recRounded = round2(totalRecovered);
+
+  db.prepare(`
+    UPDATE supply_master
+    SET total_supply_amount = ?,
+        total_return_amount = ?,
+        net_final_amount = ?,
+        total_recovered_amount = ?,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(grossRounded, retRounded, netFinal, recRounded, supplyId);
+}
+
 function getHydratedSupplyDetail(
   db: ReturnType<typeof getDatabase>,
   supplyId: number,
   options?: { includeItems?: boolean; fromSeq?: number; toSeq?: number; invoiceIds?: number[] }
-) {
+): (Record<string, any> & {
+  id: number;
+  supply_no: string;
+  status: string;
+  total_supply_amount: number;
+  total_return_amount: number;
+  net_final_amount: number;
+  total_recovered_amount: number;
+  returns: Array<Record<string, any>>;
+  recoveries: Array<Record<string, any>>;
+  invoices: Array<Record<string, any>>;
+  audit_logs: Array<Record<string, any>>;
+}) | null {
   const supply = db.prepare('SELECT * FROM supply_master WHERE id = ?').get(supplyId) as Record<string, any> | undefined;
   if (!supply) return null;
 
   const isCancelled = String(supply.status || '') === 'Cancelled';
-  const linkFilter = isCancelled ? '' : 'AND sil.is_active = 1';
+  const linkFilter = isCancelled ? '' : "AND sil.is_active = 1 AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'";
 
   const allLinkedInvoices = db
     .prepare(`
@@ -286,6 +541,10 @@ function getHydratedSupplyDetail(
         sil.invoice_sequence,
         sil.is_active,
         sil.linked_at,
+        sil.returned_amount as link_returned_amount,
+        sil.recovered_amount as link_recovered_amount,
+        sil.net_billed_amount as link_net_billed_amount,
+        sil.finalized_status,
         s.*,
         COALESCE(NULLIF(TRIM(s.customer_name), ''), a.account_name, 'Walk-in Cash Customer') as customer_name,
         a.account_code as customer_code,
@@ -297,7 +556,9 @@ function getHydratedSupplyDetail(
         COALESCE(a.town_id, tw.id) as resolved_town_id,
         COALESCE(NULLIF(TRIM(a.town_name), ''), NULLIF(TRIM(tw.town_name), ''), NULLIF(TRIM(a.city), ''), 'Unassigned Town') as resolved_town_name,
         COALESCE((SELECT SUM(COALESCE(si.quantity, 0) + COALESCE(si.bonus_quantity, 0)) FROM sale_items si WHERE si.sale_id = s.id), 0) as total_items_qty,
-        COALESCE((SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id), 0) as item_count
+        COALESCE((SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id), 0) as item_count,
+        COALESCE((SELECT SUM(sr.total_refund_amount) FROM sale_returns sr WHERE sr.original_sale_id = s.id AND LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'), 0) as live_returned_amount,
+        COALESCE((SELECT SUM(rc.recovery_amount) FROM supply_recoveries rc WHERE rc.sale_id = s.id AND COALESCE(rc.status, 'Posted') != 'Cancelled'), 0) as live_recovered_amount
       FROM supply_invoice_links sil
       JOIN sales s ON s.id = sil.invoice_id
       LEFT JOIN accounts a ON a.id = s.customer_account_id
@@ -313,22 +574,36 @@ function getHydratedSupplyDetail(
   let totalPaid = 0;
   let totalOutstanding = 0;
   let totalItemsQty = 0;
+  let sumInvEffectiveCollected = 0;
+  let sumInvRecovered = 0;
 
   for (const inv of allLinkedInvoices) {
     const custKey = inv.customer_account_id
       ? `acc:${inv.customer_account_id}`
       : `name:${String(inv.customer_name || '').toLowerCase()}`;
     distinctCustomers.add(custKey);
-    totalSales += Number(inv.net_total || 0);
-    totalPaid += Number(inv.paid_amount || 0);
-    totalOutstanding += Number(inv.balance_amount || 0);
-    totalItemsQty += Number(inv.total_items_qty || 0);
 
-    inv.payment_status = computePaymentStatus(
-      Number(inv.net_total || 0),
-      Number(inv.paid_amount || 0),
-      Number(inv.balance_amount || 0)
-    );
+    const netTotal = round2(Number(inv.net_total || 0));
+    const retAmt = round2(Number(inv.live_returned_amount || 0));
+    const recAmt = round2(Number(inv.live_recovered_amount || 0));
+    const paidAmt = round2(Number(inv.paid_amount || 0));
+    const netBilled = round2(Math.max(0, netTotal - retAmt));
+    const effectiveCollected = round2(Math.min(netBilled, Math.max(paidAmt, recAmt)));
+    const remainingDue = round2(Math.max(0, netBilled - effectiveCollected));
+
+    totalSales += netTotal;
+    totalPaid += paidAmt;
+    totalOutstanding += remainingDue;
+    totalItemsQty += Number(inv.total_items_qty || 0);
+    sumInvEffectiveCollected += effectiveCollected;
+    sumInvRecovered += recAmt;
+
+    inv.returned_amount = retAmt;
+    inv.recovered_amount = recAmt;
+    inv.net_billed_amount = netBilled;
+    inv.effective_collected = effectiveCollected;
+    inv.remaining_due = remainingDue;
+    inv.payment_status = computePaymentStatus(netBilled, effectiveCollected, remainingDue);
     inv.supply_id = supply.id;
     inv.supply_no = supply.supply_no;
     inv.supply_date = supply.supply_date;
@@ -394,23 +669,100 @@ function getHydratedSupplyDetail(
 
   const auditLogs = db
     .prepare('SELECT * FROM supply_audit_log WHERE supply_id = ? ORDER BY id DESC LIMIT 100')
-    .all(supplyId);
+    .all(supplyId) as Array<Record<string, any>>;
+
+  const returns = db
+    .prepare(`
+      SELECT sr.*,
+        (SELECT COUNT(*) FROM sale_return_items sri WHERE sri.sale_return_id = sr.id) as item_count
+      FROM sale_returns sr
+      WHERE LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'
+        AND (
+          sr.supply_id = ?
+          OR (sr.supply_number IS NOT NULL AND LOWER(TRIM(sr.supply_number)) = LOWER(TRIM(?)))
+          OR (sr.original_sale_id IS NOT NULL AND sr.original_sale_id IN (
+               SELECT sil.invoice_id FROM supply_invoice_links sil WHERE sil.supply_id = ? AND sil.is_active = 1
+             ))
+          OR (sr.original_sale_id IS NOT NULL AND sr.original_sale_id IN (
+               SELECT s.id FROM sales s WHERE LOWER(TRIM(s.supply_number)) = LOWER(TRIM(?)) AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+             ))
+        )
+      ORDER BY sr.id DESC
+    `)
+    .all(supplyId, supply.supply_no, supplyId, supply.supply_no) as Array<Record<string, any>>;
+
+  if (returns.length > 0) {
+    const retIds = returns.map((r) => Number(r.id));
+    const retPlaceholders = retIds.map(() => '?').join(',');
+    const retItems = db
+      .prepare(`SELECT * FROM sale_return_items WHERE sale_return_id IN (${retPlaceholders}) ORDER BY id ASC`)
+      .all(...retIds) as Array<Record<string, any>>;
+    const retItemMap = new Map<number, Array<Record<string, any>>>();
+    for (const ri of retItems) {
+      const rid = Number(ri.sale_return_id);
+      if (!retItemMap.has(rid)) retItemMap.set(rid, []);
+      retItemMap.get(rid)!.push(ri);
+    }
+    for (const r of returns) {
+      r.items = retItemMap.get(Number(r.id)) || [];
+    }
+  }
+
+  const recoveries = db
+    .prepare(`
+      SELECT rc.*
+      FROM supply_recoveries rc
+      WHERE COALESCE(rc.status, 'Posted') != 'Cancelled'
+        AND (
+          rc.supply_id = ?
+          OR (rc.supply_number IS NOT NULL AND LOWER(TRIM(rc.supply_number)) = LOWER(TRIM(?)))
+        )
+      ORDER BY rc.id DESC
+    `)
+    .all(supplyId, supply.supply_no) as Array<Record<string, any>>;
+
+  const totalReturnAmount = round2(
+    returns.reduce((sum, r) => sum + Number(r.total_refund_amount || 0), 0)
+  );
+  const totalRecoveredAmount = round2(
+    recoveries.reduce((sum, r) => sum + Number(r.recovery_amount || 0), 0)
+  );
+  const totalSupplyAmount = round2(totalSales);
+  const netFinalAmount = round2(Math.max(0, totalSupplyAmount - totalReturnAmount));
+  const unallocatedRecoveries = round2(Math.max(0, totalRecoveredAmount - sumInvRecovered));
+  const totalEffectiveCollected = round2(
+    Math.min(netFinalAmount, sumInvEffectiveCollected + unallocatedRecoveries)
+  );
+  const remainingBalance = round2(Math.max(0, netFinalAmount - totalEffectiveCollected));
 
   const invoiceFrom = allLinkedInvoices[0]?.invoice_number || '';
   const invoiceTo = allLinkedInvoices[allLinkedInvoices.length - 1]?.invoice_number || '';
 
   return {
     ...supply,
+    id: Number(supply.id),
+    supply_no: String(supply.supply_no || ''),
+    status: String(supply.status || 'Draft'),
+    salesman_id: supply.salesman_id || supply.delivery_person_id || null,
+    salesman_name: String(supply.salesman_name || supply.delivery_person_name || ''),
+    total_supply_amount: totalSupplyAmount,
+    total_return_amount: totalReturnAmount,
+    net_final_amount: netFinalAmount,
+    total_recovered_amount: totalRecoveredAmount,
+    total_effective_collected: totalEffectiveCollected,
+    remaining_balance: remainingBalance,
     invoice_from: invoiceFrom,
     invoice_to: invoiceTo,
     total_invoices: totalSupplyCount,
     total_customers: distinctCustomers.size,
-    total_amount: round2(totalSales),
-    total_sales: round2(totalSales),
+    total_amount: totalSupplyAmount,
+    total_sales: totalSupplyAmount,
     total_paid: round2(totalPaid),
     total_outstanding: round2(totalOutstanding),
     total_items_qty: round2(totalItemsQty),
     invoices: filteredInvoices,
+    returns,
+    recoveries,
     audit_logs: auditLogs,
   };
 }
@@ -511,6 +863,7 @@ supplyInvoicesRouter.get('/eligible-invoices', (req: Request, res: Response) => 
     const townName = String(req.query.town_name || '').trim();
     const customerId = Number(req.query.customer_id || 0);
     const invoiceNumber = String(req.query.invoice_number || '').trim();
+    const supplyRef = String(req.query.supply_ref || '').trim();
     const supplyStatusFilter = String(req.query.supply_status || 'UNASSIGNED').trim().toUpperCase();
 
     let whereSql = " WHERE LOWER(TRIM(COALESCE(s.status, 'completed'))) = 'completed' ";
@@ -529,8 +882,12 @@ supplyInvoicesRouter.get('/eligible-invoices', (req: Request, res: Response) => 
       params.push(customerId);
     }
     if (invoiceNumber) {
-      whereSql += ' AND (s.invoice_number LIKE ? OR s.customer_name LIKE ?) ';
-      params.push(`%${invoiceNumber}%`, `%${invoiceNumber}%`);
+      whereSql += ' AND (s.invoice_number LIKE ? OR s.customer_name LIKE ? OR COALESCE(s.supply_number, \'\') LIKE ?) ';
+      params.push(`%${invoiceNumber}%`, `%${invoiceNumber}%`, `%${invoiceNumber}%`);
+    }
+    if (supplyRef) {
+      whereSql += " AND LOWER(TRIM(COALESCE(s.supply_number, ''))) LIKE LOWER(TRIM(?)) ";
+      params.push(`%${supplyRef}%`);
     }
 
     const rows = db
@@ -543,7 +900,8 @@ supplyInvoicesRouter.get('/eligible-invoices', (req: Request, res: Response) => 
           COALESCE(NULLIF(TRIM(s.customer_name), ''), a.account_name, 'Walk-in Cash Customer') as customer_name,
           a.account_code as customer_code,
           COALESCE(a.town_id, tw.id) as town_id,
-          COALESCE(NULLIF(TRIM(a.town_name), ''), NULLIF(TRIM(tw.town_name), ''), NULLIF(TRIM(a.city), ''), 'Unassigned Town') as town_name,
+          COALESCE(NULLIF(TRIM(s.town_name), ''), NULLIF(TRIM(a.town_name), ''), NULLIF(TRIM(tw.town_name), ''), NULLIF(TRIM(a.city), ''), 'Unassigned Town') as town_name,
+          COALESCE(NULLIF(TRIM(s.supply_number), ''), '') as invoice_supply_ref,
           s.gross_total,
           s.net_total,
           COALESCE(s.paid_amount, 0) as paid_amount,
@@ -602,6 +960,125 @@ supplyInvoicesRouter.get('/eligible-invoices', (req: Request, res: Response) => 
       invoices: filtered,
       totalCount: filtered.length,
     });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ============================================================================
+// 2B. GROUPED BY SALES INVOICE SUPPLY NO REFERENCE
+// ============================================================================
+
+supplyInvoicesRouter.get('/supply-ref-groups', (_req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureSupplyRegisterSchema(db);
+
+    const rows = db
+      .prepare(`
+        SELECT
+          s.id as invoice_id,
+          s.invoice_number,
+          s.invoice_date,
+          s.customer_account_id,
+          COALESCE(NULLIF(TRIM(s.customer_name), ''), a.account_name, 'Walk-in Cash Customer') as customer_name,
+          COALESCE(a.town_id, tw.id) as town_id,
+          COALESCE(NULLIF(TRIM(s.town_name), ''), NULLIF(TRIM(a.town_name), ''), NULLIF(TRIM(tw.town_name), ''), NULLIF(TRIM(a.city), ''), 'Unassigned Town') as town_name,
+          TRIM(s.supply_number) as supply_ref,
+          s.net_total,
+          COALESCE(s.paid_amount, 0) as paid_amount,
+          COALESCE(s.balance_amount, 0) as balance_amount,
+          COALESCE((SELECT SUM(COALESCE(si.quantity, 0) + COALESCE(si.bonus_quantity, 0)) FROM sale_items si WHERE si.sale_id = s.id), 0) as total_items_qty
+        FROM sales s
+        LEFT JOIN accounts a ON a.id = s.customer_account_id
+        LEFT JOIN towns tw ON (a.town_id = tw.id OR (COALESCE(a.town_id, 0) = 0 AND LOWER(TRIM(a.town_name)) = LOWER(TRIM(tw.town_name))))
+        LEFT JOIN supply_invoice_links sil ON sil.invoice_id = s.id AND sil.is_active = 1
+        LEFT JOIN supply_master sm ON sm.id = sil.supply_id AND sm.status != 'Cancelled'
+        WHERE LOWER(TRIM(COALESCE(s.status, 'completed'))) = 'completed'
+          AND TRIM(COALESCE(s.supply_number, '')) != ''
+          AND sm.id IS NULL
+        ORDER BY s.invoice_date DESC, s.id ASC
+      `)
+      .all() as Array<Record<string, any>>;
+
+    const groupMap = new Map<
+      string,
+      {
+        supply_ref: string;
+        town_id: number | null;
+        town_name: string;
+        latest_date: string;
+        invoices: Array<Record<string, any>>;
+      }
+    >();
+
+    for (const r of rows) {
+      const ref = String(r.supply_ref || '').trim();
+      if (!ref) continue;
+      const key = ref.toLowerCase();
+      if (!groupMap.has(key)) {
+        groupMap.set(key, {
+          supply_ref: ref,
+          town_id: r.town_id ? Number(r.town_id) : null,
+          town_name: String(r.town_name || 'Unassigned Town'),
+          latest_date: String(r.invoice_date || ''),
+          invoices: [],
+        });
+      }
+      const g = groupMap.get(key)!;
+      if (String(r.invoice_date || '') > g.latest_date) {
+        g.latest_date = String(r.invoice_date || '');
+      }
+      if ((!g.town_id || g.town_name === 'Unassigned Town') && r.town_id) {
+        g.town_id = Number(r.town_id);
+        g.town_name = String(r.town_name || 'Unassigned Town');
+      }
+      g.invoices.push({
+        invoice_id: Number(r.invoice_id),
+        invoice_number: String(r.invoice_number),
+        invoice_date: String(r.invoice_date),
+        customer_account_id: r.customer_account_id ? Number(r.customer_account_id) : null,
+        customer_name: String(r.customer_name),
+        town_id: r.town_id ? Number(r.town_id) : null,
+        town_name: String(r.town_name || 'Unassigned Town'),
+        net_total: round2(r.net_total || 0),
+        paid_amount: round2(r.paid_amount || 0),
+        balance_amount: round2(r.balance_amount || 0),
+        payment_status: computePaymentStatus(
+          Number(r.net_total || 0),
+          Number(r.paid_amount || 0),
+          Number(r.balance_amount || 0)
+        ),
+        total_items_qty: round2(r.total_items_qty || 0),
+      });
+    }
+
+    const groups = Array.from(groupMap.values()).map((g) => {
+      const custSet = new Set(
+        g.invoices.map((inv) =>
+          inv.customer_account_id ? `acc:${inv.customer_account_id}` : `name:${String(inv.customer_name).toLowerCase()}`
+        )
+      );
+      const townSet = new Set(
+        g.invoices.map((inv) => String(inv.town_name || '').trim()).filter((t) => t && t !== 'Unassigned Town')
+      );
+      return {
+        supply_ref: g.supply_ref,
+        town_id: townSet.size <= 1 ? g.town_id : null,
+        town_name: townSet.size === 1 ? Array.from(townSet)[0] : townSet.size > 1 ? `Multiple (${townSet.size})` : g.town_name,
+        latest_date: g.latest_date,
+        total_invoices: g.invoices.length,
+        total_customers: custSet.size,
+        total_amount: round2(g.invoices.reduce((s, x) => s + Number(x.net_total || 0), 0)),
+        total_paid: round2(g.invoices.reduce((s, x) => s + Number(x.paid_amount || 0), 0)),
+        total_outstanding: round2(g.invoices.reduce((s, x) => s + Number(x.balance_amount || 0), 0)),
+        invoice_from: g.invoices[0]?.invoice_number || '',
+        invoice_to: g.invoices[g.invoices.length - 1]?.invoice_number || '',
+        invoices: g.invoices,
+      };
+    });
+
+    res.json({ success: true, groups });
   } catch (err: unknown) {
     res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }
@@ -685,7 +1162,21 @@ supplyInvoicesRouter.post('/manual', (req: Request, res: Response) => {
       const vanNumber = String(req.body?.van_number || '').trim();
       const remarks = String(req.body?.remarks || '').trim();
 
-      const { supplyNo } = allocateNextSupplyNo(db);
+      const requestedSupplyNo = String(req.body?.supply_no || '').trim();
+      let supplyNo: string;
+      if (requestedSupplyNo) {
+        const dupMaster = db
+          .prepare('SELECT id, supply_no FROM supply_master WHERE LOWER(TRIM(supply_no)) = LOWER(TRIM(?))')
+          .get(requestedSupplyNo) as { id: number; supply_no: string } | undefined;
+        if (dupMaster) {
+          throw new Error(
+            `Supply No "${dupMaster.supply_no}" already exists. Open that Supply to add invoices or leave Supply No blank for auto-numbering.`
+          );
+        }
+        supplyNo = requestedSupplyNo;
+      } else {
+        supplyNo = allocateNextSupplyNo(db).supplyNo;
+      }
 
       const info = db
         .prepare(`
@@ -768,6 +1259,7 @@ supplyInvoicesRouter.post('/auto-preview', (req: Request, res: Response) => {
     const townIdFilter = Number(req.body?.town_id || 0);
     const townNameFilter = String(req.body?.town_name || '').trim();
     const vanNumber = String(req.body?.van_number || '').trim();
+    const groupBy = String(req.body?.group_by || 'town').trim().toLowerCase() === 'supply_ref' ? 'supply_ref' : 'town';
     const dm = resolveDeliveryPerson(db, req.body?.delivery_person_id, req.body?.delivery_person_name);
 
     let whereSql = " WHERE LOWER(TRIM(COALESCE(s.status, 'completed'))) = 'completed' ";
@@ -791,7 +1283,8 @@ supplyInvoicesRouter.post('/auto-preview', (req: Request, res: Response) => {
           s.customer_account_id,
           COALESCE(NULLIF(TRIM(s.customer_name), ''), a.account_name, 'Walk-in Cash Customer') as customer_name,
           COALESCE(a.town_id, tw.id) as resolved_town_id,
-          COALESCE(NULLIF(TRIM(a.town_name), ''), NULLIF(TRIM(tw.town_name), ''), NULLIF(TRIM(a.city), ''), 'Unassigned Town') as resolved_town_name,
+          COALESCE(NULLIF(TRIM(s.town_name), ''), NULLIF(TRIM(a.town_name), ''), NULLIF(TRIM(tw.town_name), ''), NULLIF(TRIM(a.city), ''), 'Unassigned Town') as resolved_town_name,
+          COALESCE(NULLIF(TRIM(s.supply_number), ''), '') as invoice_supply_ref,
           s.net_total,
           COALESCE(s.paid_amount, 0) as paid_amount,
           COALESCE(s.balance_amount, 0) as balance_amount,
@@ -821,17 +1314,21 @@ supplyInvoicesRouter.post('/auto-preview', (req: Request, res: Response) => {
           return false;
         }
       }
+      if (groupBy === 'supply_ref' && !String(r.invoice_supply_ref || '').trim()) {
+        return false;
+      }
       return true;
     });
 
     const excludedAlreadyAssigned = townMatched.filter((r) => Boolean(r.active_supply_id));
     const eligible = townMatched.filter((r) => !r.active_supply_id);
 
-    // Group eligible invoices by resolved Town
+    // Group eligible invoices by resolved Town or by Sales Invoice Supply Ref
     const groupMap = new Map<
       string,
       {
         group_key: string;
+        supply_ref?: string;
         town_id: number | null;
         town_name: string;
         van_number: string;
@@ -844,10 +1341,12 @@ supplyInvoicesRouter.post('/auto-preview', (req: Request, res: Response) => {
     for (const inv of eligible) {
       const tId = inv.resolved_town_id ? Number(inv.resolved_town_id) : null;
       const tName = String(inv.resolved_town_name || 'Unassigned Town').trim() || 'Unassigned Town';
-      const groupKey = `${tId || 0}:${tName.toLowerCase()}`;
+      const refVal = String(inv.invoice_supply_ref || '').trim();
+      const groupKey = groupBy === 'supply_ref' ? `ref:${refVal.toLowerCase()}` : `${tId || 0}:${tName.toLowerCase()}`;
       if (!groupMap.has(groupKey)) {
         groupMap.set(groupKey, {
           group_key: groupKey,
+          supply_ref: groupBy === 'supply_ref' ? refVal : undefined,
           town_id: tId,
           town_name: tName,
           van_number: vanNumber,
@@ -864,6 +1363,7 @@ supplyInvoicesRouter.post('/auto-preview', (req: Request, res: Response) => {
         customer_name: inv.customer_name,
         town_id: tId,
         town_name: tName,
+        invoice_supply_ref: refVal,
         net_total: Number(inv.net_total || 0),
         paid_amount: Number(inv.paid_amount || 0),
         balance_amount: Number(inv.balance_amount || 0),
@@ -923,6 +1423,7 @@ supplyInvoicesRouter.post('/auto-confirm', (req: Request, res: Response) => {
 
     const validGroups = rawGroups
       .map((g) => ({
+        supply_no: g.supply_no ? String(g.supply_no).trim() : '',
         town_id: g.town_id ? Number(g.town_id) : null,
         town_name: String(g.town_name || '').trim(),
         van_number: String(g.van_number ?? defaultVan).trim(),
@@ -986,7 +1487,15 @@ supplyInvoicesRouter.post('/auto-confirm', (req: Request, res: Response) => {
 
         const resolvedTown = resolveTown(db, grp.town_id, grp.town_name);
         const resolvedDm = resolveDeliveryPerson(db, grp.delivery_person_id, grp.delivery_person_name);
-        const { supplyNo } = allocateNextSupplyNo(db);
+        let supplyNo: string;
+        if (grp.supply_no) {
+          const dupMaster = db
+            .prepare('SELECT id FROM supply_master WHERE LOWER(TRIM(supply_no)) = LOWER(TRIM(?))')
+            .get(grp.supply_no);
+          supplyNo = dupMaster ? allocateNextSupplyNo(db).supplyNo : grp.supply_no;
+        } else {
+          supplyNo = allocateNextSupplyNo(db).supplyNo;
+        }
 
         const info = db
           .prepare(`
@@ -1063,6 +1572,676 @@ supplyInvoicesRouter.post('/auto-confirm', (req: Request, res: Response) => {
 });
 
 // ============================================================================
+// 6. INVOICE SUPPLY RETURNS, RECOVERIES & FINALIZATION WORKFLOW
+// ============================================================================
+
+function recordSingleRecovery(
+  db: ReturnType<typeof getDatabase>,
+  entry: {
+    supply_id: number;
+    supply_number: string;
+    sale_id?: number | null;
+    invoice_number?: string | null;
+    party_account_id: number;
+    recovery_amount: number;
+    payment_method?: string;
+    payment_account_id?: number | null;
+    recovery_date?: string;
+    remarks?: string;
+    salesman_id?: number | null;
+    salesman_name?: string | null;
+    town_id?: number | null;
+    town_name?: string | null;
+  },
+  actor: { username: string; id?: number }
+): number | null {
+  const recoveryAmount = round2(Math.max(0, Number(entry.recovery_amount || 0)));
+  if (recoveryAmount <= 0) return null;
+
+  recalculateAccountBalance(entry.party_account_id);
+  const freshParty = db
+    .prepare('SELECT id, account_code, account_name, current_balance, current_balance_type, town_id, town_name, city, assigned_salesman_id, assigned_salesman_name FROM accounts WHERE id = ?')
+    .get(entry.party_account_id) as Record<string, any> | undefined;
+  if (!freshParty) throw new Error(`Customer account #${entry.party_account_id} not found.`);
+  const partyRow = freshParty;
+
+  const recoveryDate = String(entry.recovery_date || getPakistanDateISO()).trim();
+  assertPeriodOpen(recoveryDate, 'record a supply recovery receipt');
+
+  const previousOutstanding = round2(
+    partyRow.current_balance_type === 'Debit'
+      ? Number(partyRow.current_balance || 0)
+      : -Number(partyRow.current_balance || 0)
+  );
+  const remainingBalance = round2(previousOutstanding - recoveryAmount);
+
+  const receiptNumber = getNextRecoveryReceiptNo(db);
+
+  const paymentMethod = ['Cash', 'Bank', 'Cheque', 'Online'].includes(String(entry.payment_method))
+    ? String(entry.payment_method)
+    : 'Cash';
+  const pvPaymentMethod = paymentMethod === 'Bank' ? 'Bank Transfer' : paymentMethod;
+
+  let paymentAccountId = entry.payment_account_id ? Number(entry.payment_account_id) : null;
+  if (!paymentAccountId) {
+    paymentAccountId = paymentMethod === 'Cash' ? getSystemAccountId('FIN-1010') : getSystemAccountId('FIN-1021');
+  }
+
+  const payAccRow = db
+    .prepare('SELECT id, account_code, account_name FROM accounts WHERE id = ?')
+    .get(paymentAccountId) as { id: number; account_code: string; account_name: string } | undefined;
+  const paymentAccountCode = String(payAccRow?.account_code || (paymentMethod === 'Cash' ? 'FIN-1010' : 'FIN-1021'));
+  const paymentAccountName = String(payAccRow?.account_name || (paymentMethod === 'Cash' ? 'Cash in Hand' : 'Bank Account'));
+
+  let invoiceNumber = entry.invoice_number || '';
+  if (entry.sale_id && !invoiceNumber) {
+    const s = db.prepare('SELECT invoice_number FROM sales WHERE id = ?').get(entry.sale_id) as { invoice_number: string } | undefined;
+    if (s) invoiceNumber = s.invoice_number;
+  }
+
+  // 1. Post Journal Entry
+  const jeNumber = getNextRecoveryJournalNo(db, 'JE-REC');
+  const jeDesc = `Recovery Receipt ${receiptNumber} from ${String(partyRow.account_name)} (Supply ${entry.supply_number})${invoiceNumber ? ` [Inv ${invoiceNumber}]` : ''}`;
+
+  const jeRes = db.prepare(`
+    INSERT INTO journal_entries (
+      entry_number, entry_date, reference_type, reference_id, description,
+      total_debit, total_credit, is_balanced, status
+    ) VALUES (?, ?, 'VOUCHER', ?, ?, ?, ?, 1, 'posted')
+  `).run(jeNumber, recoveryDate, entry.party_account_id, jeDesc, recoveryAmount, recoveryAmount);
+  const journalEntryId = Number(jeRes.lastInsertRowid);
+
+  const insertJeLine = db.prepare(`
+    INSERT INTO journal_entry_lines (
+      journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+    ) VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  insertJeLine.run(journalEntryId, paymentAccountId, 'general', recoveryAmount, 0, jeDesc);
+  insertJeLine.run(journalEntryId, entry.party_account_id, 'customer', 0, recoveryAmount, jeDesc);
+
+  // 2. Post Payment Voucher
+  const voucherNumber = getNextRecoveryVoucherNo(db);
+
+  const pvRes = db.prepare(`
+    INSERT INTO payment_vouchers (
+      voucher_number, voucher_date, voucher_type, party_account_id, financial_account_id,
+      amount, payment_method, reference_number, description, journal_entry_id, status
+    ) VALUES (?, ?, 'customer_receipt', ?, ?, ?, ?, ?, ?, ?, 'posted')
+  `).run(
+    voucherNumber,
+    recoveryDate,
+    entry.party_account_id,
+    paymentAccountId,
+    recoveryAmount,
+    pvPaymentMethod,
+    invoiceNumber || entry.supply_number || receiptNumber,
+    jeDesc,
+    journalEntryId
+  );
+  const paymentVoucherId = Number(pvRes.lastInsertRowid);
+
+  // 3. Post Cash Book Voucher if Cash (matching exact cash_book_vouchers schema)
+  let cashBookVoucherId: number | null = null;
+  if (paymentMethod === 'Cash') {
+    const { nextSequence, nextVoucherNumber } = allocateContinuousCashBookVoucherNo(db);
+    const cbRes = db.prepare(`
+      INSERT INTO cash_book_vouchers (
+        voucher_number, sequence_number, voucher_date, transaction_type, category,
+        head_account_id, head_account_code, head_account_name,
+        cash_bank_account_id, cash_bank_account_code, cash_bank_account_name,
+        receipt_amount, payment_amount, net_amount,
+        narration, reference_number, journal_entry_id, status, created_by
+      ) VALUES (?, ?, ?, 'Receipt', 'customer_receipt', ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, 'posted', ?)
+    `).run(
+      nextVoucherNumber,
+      nextSequence,
+      recoveryDate,
+      entry.party_account_id,
+      String(partyRow.account_code || ''),
+      String(partyRow.account_name),
+      paymentAccountId,
+      paymentAccountCode,
+      paymentAccountName,
+      recoveryAmount,
+      recoveryAmount,
+      jeDesc,
+      receiptNumber,
+      journalEntryId,
+      actor.username || 'Super Admin'
+    );
+    cashBookVoucherId = Number(cbRes.lastInsertRowid);
+  }
+
+  // 4. Insert into supply_recoveries
+  const resolvedSalesmanId = entry.salesman_id || partyRow.assigned_salesman_id || null;
+  const resolvedSalesmanName = String(entry.salesman_name || partyRow.assigned_salesman_name || '');
+  const resolvedTownId = entry.town_id || partyRow.town_id || null;
+  const resolvedTownName = String(entry.town_name || partyRow.town_name || partyRow.city || '');
+
+  const recRes = db.prepare(`
+    INSERT INTO supply_recoveries (
+      receipt_number, recovery_receipt_number, recovery_date,
+      salesman_id, salesman_name, town_id, town_name,
+      party_account_id, party_code, party_name,
+      supply_id, supply_number,
+      sale_id, invoice_number,
+      previous_outstanding, recovery_amount, remaining_balance,
+      payment_method, financial_account_id, financial_account_name,
+      payment_account_id, payment_account_name,
+      journal_entry_id, payment_voucher_id, cash_book_voucher_id,
+      is_settled, status, remarks, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Posted', ?, ?)
+  `).run(
+    receiptNumber,
+    receiptNumber,
+    recoveryDate,
+    resolvedSalesmanId,
+    resolvedSalesmanName,
+    resolvedTownId,
+    resolvedTownName,
+    entry.party_account_id,
+    String(partyRow.account_code || ''),
+    String(partyRow.account_name),
+    entry.supply_id,
+    entry.supply_number,
+    entry.sale_id || null,
+    invoiceNumber,
+    previousOutstanding,
+    recoveryAmount,
+    remainingBalance,
+    paymentMethod,
+    paymentAccountId,
+    paymentAccountName,
+    paymentAccountId,
+    paymentAccountName,
+    journalEntryId,
+    paymentVoucherId,
+    cashBookVoucherId,
+    entry.remarks || '',
+    actor.username
+  );
+
+  const recoveryId = Number(recRes.lastInsertRowid);
+
+  // 5. Update Sales Invoice paid_amount & balance_amount when sale_id provided
+  if (entry.sale_id) {
+    const sRow = db
+      .prepare('SELECT paid_amount, balance_amount, total_receivable, net_total FROM sales WHERE id = ?')
+      .get(entry.sale_id) as
+      | { paid_amount: number; balance_amount: number; total_receivable: number; net_total: number }
+      | undefined;
+    if (sRow) {
+      const newPaid = round2(Number(sRow.paid_amount || 0) + recoveryAmount);
+      const baseReceivable = Number(sRow.total_receivable || sRow.net_total || 0);
+      const newBal = round2(Math.max(0, baseReceivable - newPaid));
+      db.prepare('UPDATE sales SET paid_amount = ?, balance_amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+        newPaid,
+        newBal,
+        entry.sale_id
+      );
+    }
+  }
+
+  // 6. Recalculate account balances & sync supply_master/links totals
+  recalculateAccountBalance(entry.party_account_id);
+  if (paymentAccountId) {
+    recalculateAccountBalance(paymentAccountId);
+  }
+  syncSupplyMasterTotals(db, entry.supply_id);
+
+  return recoveryId;
+}
+
+/**
+ * POST /api/supply-invoices/:id/returns
+ * Record customer sales returns against a specific invoice in the supply
+ */
+supplyInvoicesRouter.post('/:id/returns', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureSupplyRegisterSchema(db);
+    const actor = resolveActor(req);
+    const supplyId = Number(req.params.id || 0);
+
+    const result = db.transaction(() => {
+      const supply = db.prepare('SELECT * FROM supply_master WHERE id = ?').get(supplyId) as Record<string, any> | undefined;
+      if (!supply) throw new Error('Supply record not found.');
+      if (supply.status === 'Cancelled') {
+        throw new Error(`Cannot record returns on Cancelled Supply ${supply.supply_no}.`);
+      }
+
+      const body = req.body || {};
+      const originalSaleId = Number(body.original_sale_id || body.invoice_id || 0);
+      if (originalSaleId > 0) {
+        const link = db.prepare('SELECT id FROM supply_invoice_links WHERE supply_id = ? AND invoice_id = ?').get(supplyId, originalSaleId);
+        if (!link) {
+          throw new Error(`Invoice #${originalSaleId} is not linked to Supply ${supply.supply_no}.`);
+        }
+      }
+
+      const returnPayload = {
+        ...body,
+        original_sale_id: originalSaleId > 0 ? originalSaleId : null,
+        supply_id: supplyId,
+        supply_number: supply.supply_no,
+        salesman_id: body.salesman_id || supply.salesman_id || supply.delivery_person_id || null,
+        salesman_name: body.salesman_name || supply.salesman_name || supply.delivery_person_name || null,
+      };
+
+      const retResult = executeSaleReturn(db, returnPayload, actor);
+
+      insertSupplyAudit(
+        db,
+        supplyId,
+        'RECORD_RETURN',
+        '',
+        {
+          sale_return_id: retResult.saleReturnId,
+          return_number: retResult.returnRecord.return_number,
+          total_refund_amount: retResult.returnRecord.total_refund_amount,
+          invoice_id: originalSaleId,
+        },
+        actor
+      );
+
+      const updatedSupply = getHydratedSupplyDetail(db, supplyId, { includeItems: true });
+      return {
+        supply: updatedSupply,
+        sale_return: {
+          ...retResult.returnRecord,
+          items: retResult.items,
+        },
+      };
+    })();
+
+    res.status(201).json({
+      success: true,
+      message: `Return recorded against Supply ${result.supply?.supply_no} successfully.`,
+      ...result,
+    });
+  } catch (err: unknown) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+/**
+ * POST /api/supply-invoices/:id/recoveries
+ * Record payment collection / recovery against an invoice in this supply
+ */
+supplyInvoicesRouter.post('/:id/recoveries', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureSupplyRegisterSchema(db);
+    const actor = resolveActor(req);
+    const supplyId = Number(req.params.id || 0);
+
+    const result = db.transaction(() => {
+      const supply = db.prepare('SELECT * FROM supply_master WHERE id = ?').get(supplyId) as Record<string, any> | undefined;
+      if (!supply) throw new Error('Supply record not found.');
+      if (supply.status === 'Cancelled') {
+        throw new Error(`Cannot record recoveries on Cancelled Supply ${supply.supply_no}.`);
+      }
+
+      const body = req.body || {};
+      const recoveryAmount = round2(Math.max(0, Number(body.recovery_amount || body.amount || 0)));
+      if (recoveryAmount <= 0) {
+        throw new Error('Recovery amount must be greater than zero.');
+      }
+
+      const partyAccountId = Number(body.party_account_id || body.customer_account_id || 0);
+      if (!partyAccountId) {
+        throw new Error('Customer / Party Account is required.');
+      }
+
+      const saleId = body.sale_id || body.invoice_id ? Number(body.sale_id || body.invoice_id) : null;
+      if (saleId) {
+        const link = db.prepare('SELECT id FROM supply_invoice_links WHERE supply_id = ? AND invoice_id = ?').get(supplyId, saleId);
+        if (!link) {
+          throw new Error(`Invoice #${saleId} is not linked to Supply ${supply.supply_no}.`);
+        }
+      }
+
+      const recoveryId = recordSingleRecovery(
+        db,
+        {
+          supply_id: supplyId,
+          supply_number: supply.supply_no,
+          sale_id: saleId,
+          party_account_id: partyAccountId,
+          recovery_amount: recoveryAmount,
+          payment_method: body.payment_method || 'Cash',
+          payment_account_id: body.payment_account_id || null,
+          recovery_date: body.recovery_date || getPakistanDateISO(),
+          remarks: body.remarks || `Recovery collection for Supply ${supply.supply_no}`,
+          salesman_id: body.salesman_id || supply.salesman_id || supply.delivery_person_id || null,
+          salesman_name: body.salesman_name || supply.salesman_name || supply.delivery_person_name || null,
+          town_id: supply.town_id,
+          town_name: supply.town_name,
+        },
+        actor
+      );
+
+      insertSupplyAudit(
+        db,
+        supplyId,
+        'RECORD_RECOVERY',
+        '',
+        {
+          recovery_id: recoveryId,
+          amount: recoveryAmount,
+          party_account_id: partyAccountId,
+          sale_id: saleId,
+        },
+        actor
+      );
+
+      const updatedSupply = getHydratedSupplyDetail(db, supplyId, { includeItems: true });
+      return {
+        supply: updatedSupply,
+        recovery_id: recoveryId,
+      };
+    })();
+
+    res.status(201).json({
+      success: true,
+      message: `Recovery recorded against Supply ${result.supply?.supply_no} successfully.`,
+      ...result,
+    });
+  } catch (err: unknown) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+/**
+ * POST /api/supply-invoices/:id/recoveries/:recoveryId/cancel
+ * Cancel/void a posted recovery entry, reverse its vouchers & journal entry, and resync supply/invoice balances
+ */
+supplyInvoicesRouter.post('/:id/recoveries/:recoveryId/cancel', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureSupplyRegisterSchema(db);
+    const actor = resolveActor(req);
+    const supplyId = Number(req.params.id || 0);
+    const recoveryId = Number(req.params.recoveryId || 0);
+
+    const updated = db.transaction(() => {
+      const supply = db.prepare('SELECT * FROM supply_master WHERE id = ?').get(supplyId) as Record<string, any> | undefined;
+      if (!supply) throw new Error('Supply record not found.');
+
+      const rec = db.prepare('SELECT * FROM supply_recoveries WHERE id = ?').get(recoveryId) as Record<string, any> | undefined;
+      if (!rec) throw new Error('Recovery receipt not found.');
+      if (String(rec.status || '') === 'Cancelled') {
+        throw new Error('Recovery receipt is already cancelled.');
+      }
+      if (Number(rec.is_settled || 0) === 1) {
+        throw new Error('Cannot cancel a recovery receipt that has already been included in a Salesman Settlement.');
+      }
+
+      assertPeriodOpen(String(rec.recovery_date || getPakistanDateISO()), 'cancel a supply recovery receipt');
+
+      const recAmt = round2(Number(rec.recovery_amount || 0));
+
+      db.prepare(`
+        UPDATE supply_recoveries
+        SET status = 'Cancelled'
+        WHERE id = ?
+      `).run(recoveryId);
+
+      if (rec.payment_voucher_id) {
+        db.prepare("UPDATE payment_vouchers SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(Number(rec.payment_voucher_id));
+      }
+      if (rec.cash_book_voucher_id) {
+        db.prepare("UPDATE cash_book_vouchers SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(Number(rec.cash_book_voucher_id));
+      }
+      if (rec.journal_entry_id) {
+        db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(Number(rec.journal_entry_id));
+        db.prepare("UPDATE journal_entries SET status = 'voided', total_debit = 0, total_credit = 0 WHERE id = ?").run(Number(rec.journal_entry_id));
+      }
+
+      if (rec.sale_id) {
+        const sRow = db
+          .prepare('SELECT paid_amount, balance_amount, total_receivable, net_total FROM sales WHERE id = ?')
+          .get(Number(rec.sale_id)) as
+          | { paid_amount: number; balance_amount: number; total_receivable: number; net_total: number }
+          | undefined;
+        if (sRow) {
+          const newPaid = round2(Math.max(0, Number(sRow.paid_amount || 0) - recAmt));
+          const baseReceivable = Number(sRow.total_receivable || sRow.net_total || 0);
+          const newBal = round2(Math.max(0, baseReceivable - newPaid));
+          db.prepare('UPDATE sales SET paid_amount = ?, balance_amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+            newPaid,
+            newBal,
+            Number(rec.sale_id)
+          );
+        }
+      }
+
+      if (rec.party_account_id) recalculateAccountBalance(Number(rec.party_account_id));
+      if (rec.payment_account_id) recalculateAccountBalance(Number(rec.payment_account_id));
+      syncSupplyMasterTotals(db, supplyId);
+
+      insertSupplyAudit(
+        db,
+        supplyId,
+        'CANCEL_RECOVERY',
+        { recovery_id: recoveryId, receipt_number: rec.receipt_number, amount: recAmt },
+        { status: 'Cancelled' },
+        actor
+      );
+
+      return getHydratedSupplyDetail(db, supplyId, { includeItems: true });
+    })();
+
+    res.json({
+      success: true,
+      message: `Recovery receipt cancelled and Supply ${updated?.supply_no} balances recalculated.`,
+      supply: updated,
+    });
+  } catch (err: unknown) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+/**
+ * POST /api/supply-invoices/:id/finalize
+ * Finalize the supply: freeze supply totals, record returns/recoveries, update links to Finalized
+ */
+supplyInvoicesRouter.post('/:id/finalize', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureSupplyRegisterSchema(db);
+    const actor = resolveActor(req);
+    const supplyId = Number(req.params.id || 0);
+
+    const updated = db.transaction(() => {
+      const supply = db.prepare('SELECT * FROM supply_master WHERE id = ?').get(supplyId) as Record<string, any> | undefined;
+      if (!supply) throw new Error('Supply record not found.');
+      if (supply.status === 'Cancelled') {
+        throw new Error(`Cancelled Supply ${supply.supply_no} cannot be finalized.`);
+      }
+      if (supply.status === 'Finalized') {
+        throw new Error(`Supply ${supply.supply_no} is already finalized.`);
+      }
+
+      // 1. If any returns are submitted inline in the finalize body, record them
+      const rawReturns = Array.isArray(req.body?.returns) ? req.body.returns : [];
+      for (const ret of rawReturns) {
+        if (Array.isArray(ret.items) && ret.items.length > 0) {
+          executeSaleReturn(
+            db,
+            {
+              ...ret,
+              supply_id: supplyId,
+              supply_number: supply.supply_no,
+              salesman_id: supply.salesman_id || supply.delivery_person_id,
+              salesman_name: supply.salesman_name || supply.delivery_person_name,
+            },
+            actor
+          );
+        }
+      }
+
+      // 2. If any recoveries (cash/bank collections) are submitted inline, record them
+      const rawRecoveries = Array.isArray(req.body?.recoveries) ? req.body.recoveries : [];
+      for (const rec of rawRecoveries) {
+        const recAmt = round2(Math.max(0, Number(rec.recovery_amount || rec.amount || 0)));
+        if (recAmt <= 0) continue;
+        const partyAccId = Number(rec.party_account_id || rec.customer_account_id || 0);
+        if (!partyAccId) continue;
+        const invId = rec.invoice_id || rec.sale_id ? Number(rec.invoice_id || rec.sale_id) : null;
+        recordSingleRecovery(
+          db,
+          {
+            supply_id: supplyId,
+            supply_number: supply.supply_no,
+            sale_id: invId,
+            party_account_id: partyAccId,
+            recovery_amount: recAmt,
+            payment_method: rec.payment_method || 'Cash',
+            payment_account_id: rec.payment_account_id || null,
+            recovery_date: rec.recovery_date || getPakistanDateISO(),
+            remarks: rec.remarks || `Recovery at Finalization of Supply ${supply.supply_no}`,
+            salesman_id: supply.salesman_id || supply.delivery_person_id,
+            salesman_name: supply.salesman_name || supply.delivery_person_name,
+            town_id: supply.town_id,
+            town_name: supply.town_name,
+          },
+          actor
+        );
+      }
+
+      // 3. Sync live per-link & master totals and finalize
+      syncSupplyMasterTotals(db, supplyId);
+      const detail = getHydratedSupplyDetail(db, supplyId);
+      if (!detail) throw new Error('Failed to hydrate supply detail.');
+
+      const finalizedAt = getPakistanDateISO();
+      const dispatchedAt = supply.dispatched_at || finalizedAt;
+      const deliveredAt = supply.delivered_at || finalizedAt;
+
+      db.prepare(`
+        UPDATE supply_master
+        SET status = 'Finalized',
+            dispatch_status = 'Dispatched',
+            delivery_status = 'Delivered',
+            dispatched_at = ?,
+            delivered_at = ?,
+            total_supply_amount = ?,
+            total_return_amount = ?,
+            net_final_amount = ?,
+            total_recovered_amount = ?,
+            finalized_at = ?,
+            finalized_by = ?,
+            updated_by = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(
+        dispatchedAt,
+        deliveredAt,
+        detail.total_supply_amount,
+        detail.total_return_amount,
+        detail.net_final_amount,
+        detail.total_recovered_amount,
+        finalizedAt,
+        actor.username,
+        actor.username,
+        supplyId
+      );
+
+      db.prepare(`
+        UPDATE supply_invoice_links
+        SET finalized_status = 'Finalized',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE supply_id = ? AND is_active = 1
+      `).run(supplyId);
+
+      insertSupplyAudit(
+        db,
+        supplyId,
+        'FINALIZE_SUPPLY',
+        { status: supply.status },
+        {
+          status: 'Finalized',
+          total_supply_amount: detail.total_supply_amount,
+          total_return_amount: detail.total_return_amount,
+          net_final_amount: detail.net_final_amount,
+          total_recovered_amount: detail.total_recovered_amount,
+          finalized_at: finalizedAt,
+        },
+        actor
+      );
+
+      return getHydratedSupplyDetail(db, supplyId, { includeItems: true });
+    })();
+
+    res.json({
+      success: true,
+      message: `Supply ${updated?.supply_no} finalized successfully.`,
+      supply: updated,
+    });
+  } catch (err: unknown) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+/**
+ * POST /api/supply-invoices/:id/unfinalize
+ * Reopen a finalized supply back to Draft (Admin / Super Admin)
+ */
+supplyInvoicesRouter.post('/:id/unfinalize', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureSupplyRegisterSchema(db);
+    const actor = resolveActor(req);
+    const supplyId = Number(req.params.id || 0);
+
+    const updated = db.transaction(() => {
+      const supply = db.prepare('SELECT * FROM supply_master WHERE id = ?').get(supplyId) as Record<string, any> | undefined;
+      if (!supply) throw new Error('Supply record not found.');
+      if (supply.status !== 'Finalized') {
+        throw new Error(`Only Finalized supplies can be reopened (Current status: ${supply.status}).`);
+      }
+
+      db.prepare(`
+        UPDATE supply_master
+        SET status = 'Draft',
+            finalized_at = NULL,
+            finalized_by = NULL,
+            updated_by = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(actor.username, supplyId);
+
+      db.prepare(`
+        UPDATE supply_invoice_links
+        SET finalized_status = 'Pending',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE supply_id = ? AND is_active = 1
+      `).run(supplyId);
+
+      insertSupplyAudit(
+        db,
+        supplyId,
+        'UNFINALIZE_SUPPLY',
+        { status: 'Finalized', finalized_at: supply.finalized_at },
+        { status: 'Draft' },
+        actor
+      );
+
+      return getHydratedSupplyDetail(db, supplyId);
+    })();
+
+    res.json({
+      success: true,
+      message: `Supply ${updated?.supply_no} reopened to Draft.`,
+      supply: updated,
+    });
+  } catch (err: unknown) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ============================================================================
 // 5. SUPPLY REGISTER LIST & DETAIL & PRINT BUNDLE
 // ============================================================================
 
@@ -1070,6 +2249,65 @@ supplyInvoicesRouter.get('/', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
     ensureSupplyRegisterSchema(db);
+
+    // Sync any completed sales that carry a supply_number into supply_master if not yet linked
+    try {
+      const unlinkedRefSales = db
+        .prepare(`
+          SELECT
+            s.id, s.invoice_number, s.invoice_date, TRIM(s.supply_number) as supply_ref,
+            s.town_name, s.salesman_id, s.salesman, a.town_id
+          FROM sales s
+          LEFT JOIN accounts a ON a.id = s.customer_account_id
+          WHERE LOWER(TRIM(COALESCE(s.status, 'completed'))) = 'completed'
+            AND TRIM(COALESCE(s.supply_number, '')) != ''
+            AND NOT EXISTS (
+              SELECT 1 FROM supply_invoice_links sil WHERE sil.invoice_id = s.id
+            )
+          ORDER BY s.invoice_date ASC, s.id ASC
+        `)
+        .all() as Array<Record<string, any>>;
+
+      if (unlinkedRefSales.length > 0) {
+        db.transaction(() => {
+          for (const s of unlinkedRefSales) {
+            const cleanSupNo = String(s.supply_ref || '').trim().toUpperCase();
+            if (!cleanSupNo) continue;
+            let sm = db
+              .prepare("SELECT id FROM supply_master WHERE LOWER(TRIM(supply_no)) = LOWER(TRIM(?)) AND status != 'Cancelled'")
+              .get(cleanSupNo) as { id: number } | undefined;
+            let smId: number;
+            if (!sm) {
+              const ins = db.prepare(`
+                INSERT INTO supply_master (
+                  supply_no, supply_date, town_id, town_name,
+                  creation_method, status, dispatch_status, delivery_status,
+                  salesman_id, salesman_name, remarks, created_by, updated_by
+                ) VALUES (?, ?, ?, ?, 'manual', 'Draft', 'Pending', 'Pending', ?, ?, ?, 'System', 'System')
+              `).run(
+                cleanSupNo,
+                String(s.invoice_date || getPakistanDateISO()),
+                s.town_id ? Number(s.town_id) : null,
+                String(s.town_name || ''),
+                s.salesman_id ? Number(s.salesman_id) : null,
+                String(s.salesman || ''),
+                `Auto-synced from Sales Invoice ${s.invoice_number}`
+              );
+              smId = Number(ins.lastInsertRowid);
+            } else {
+              smId = sm.id;
+            }
+            const maxSeq = db
+              .prepare('SELECT COALESCE(MAX(invoice_sequence), 0) as m FROM supply_invoice_links WHERE supply_id = ? AND is_active = 1')
+              .get(smId) as { m: number };
+            db.prepare(`
+              INSERT OR IGNORE INTO supply_invoice_links (supply_id, invoice_id, invoice_sequence, is_active, updated_at)
+              VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
+            `).run(smId, Number(s.id), (maxSeq?.m || 0) + 1);
+          }
+        })();
+      }
+    } catch {}
 
     const fromDate = String(req.query.from_date || '').trim();
     const toDate = String(req.query.to_date || '').trim();
@@ -1108,11 +2346,14 @@ supplyInvoicesRouter.get('/', (req: Request, res: Response) => {
           sil.invoice_sequence,
           sil.is_active,
           s.invoice_number,
+          s.status as sale_status,
           s.customer_account_id,
           COALESCE(NULLIF(TRIM(s.customer_name), ''), a.account_name, 'Walk-in Cash Customer') as customer_name,
           COALESCE(s.net_total, 0) as net_total,
           COALESCE(s.paid_amount, 0) as paid_amount,
-          COALESCE(s.balance_amount, 0) as balance_amount
+          COALESCE(s.balance_amount, 0) as balance_amount,
+          COALESCE((SELECT SUM(sr.total_refund_amount) FROM sale_returns sr WHERE sr.original_sale_id = s.id AND LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'), 0) as live_returned_amount,
+          COALESCE((SELECT SUM(rc.recovery_amount) FROM supply_recoveries rc WHERE rc.sale_id = s.id AND COALESCE(rc.status, 'Posted') != 'Cancelled'), 0) as live_recovered_amount
         FROM supply_invoice_links sil
         JOIN sales s ON s.id = sil.invoice_id
         LEFT JOIN accounts a ON a.id = s.customer_account_id
@@ -1127,27 +2368,93 @@ supplyInvoicesRouter.get('/', (req: Request, res: Response) => {
       linksBySupply.get(sid)!.push(lr);
     }
 
+    // Pre-aggregate returns and recoveries for all supplies
+    const returnsBySupply = new Map<number, number>();
+    const returnRows = db
+      .prepare(`
+        SELECT
+          COALESCE(sr.supply_id, sil.supply_id, sm.id) as supply_id,
+          COALESCE(SUM(sr.total_refund_amount), 0) as ret_sum
+        FROM sale_returns sr
+        LEFT JOIN supply_invoice_links sil ON sil.invoice_id = sr.original_sale_id AND sil.is_active = 1
+        LEFT JOIN sales s ON s.id = sr.original_sale_id
+        LEFT JOIN supply_master sm ON LOWER(TRIM(sm.supply_no)) = LOWER(TRIM(COALESCE(NULLIF(TRIM(sr.supply_number), ''), s.supply_number))) AND sm.status != 'Cancelled'
+        WHERE LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'
+          AND (sr.supply_id IS NOT NULL OR sil.supply_id IS NOT NULL OR sm.id IS NOT NULL)
+        GROUP BY COALESCE(sr.supply_id, sil.supply_id, sm.id)
+      `)
+      .all() as Array<{ supply_id: number; ret_sum: number }>;
+    for (const r of returnRows) {
+      if (r.supply_id) returnsBySupply.set(Number(r.supply_id), Number(r.ret_sum || 0));
+    }
+
+    const recoveriesBySupply = new Map<number, number>();
+    const recRows = db
+      .prepare(`
+        SELECT
+          COALESCE(rc.supply_id, sm.id) as supply_id,
+          COALESCE(SUM(rc.recovery_amount), 0) as rec_sum
+        FROM supply_recoveries rc
+        LEFT JOIN supply_master sm ON LOWER(TRIM(sm.supply_no)) = LOWER(TRIM(rc.supply_number)) AND sm.status != 'Cancelled'
+        WHERE COALESCE(rc.status, 'Posted') != 'Cancelled'
+          AND (rc.supply_id IS NOT NULL OR sm.id IS NOT NULL)
+        GROUP BY COALESCE(rc.supply_id, sm.id)
+      `)
+      .all() as Array<{ supply_id: number; rec_sum: number }>;
+    for (const r of recRows) {
+      if (r.supply_id) recoveriesBySupply.set(Number(r.supply_id), Number(r.rec_sum || 0));
+    }
+
     let registerRows = masters.map((m) => {
       const allLinks = linksBySupply.get(Number(m.id)) || [];
       const activeOrHistLinks =
-        String(m.status) === 'Cancelled' ? allLinks : allLinks.filter((l) => Number(l.is_active) === 1);
+        String(m.status) === 'Cancelled'
+          ? allLinks
+          : allLinks.filter((l) => Number(l.is_active) === 1 && String(l.sale_status || 'completed').trim().toLowerCase() !== 'cancelled');
       const custSet = new Set<string>();
       let totalAmount = 0;
       let totalPaid = 0;
       let totalOutstanding = 0;
+      let sumInvEffectiveCollected = 0;
+      let sumInvRecovered = 0;
       for (const l of activeOrHistLinks) {
         custSet.add(l.customer_account_id ? `acc:${l.customer_account_id}` : `name:${String(l.customer_name).toLowerCase()}`);
-        totalAmount += Number(l.net_total || 0);
-        totalPaid += Number(l.paid_amount || 0);
-        totalOutstanding += Number(l.balance_amount || 0);
+        const netTotal = Number(l.net_total || 0);
+        const invRet = Number(l.live_returned_amount || 0);
+        const invRec = Number(l.live_recovered_amount || 0);
+        const paidAmt = Number(l.paid_amount || 0);
+        const netBilled = Math.max(0, netTotal - invRet);
+        const invEffCollected = Math.min(netBilled, Math.max(paidAmt, invRec));
+        const invRemaining = Math.max(0, netBilled - invEffCollected);
+
+        totalAmount += netTotal;
+        totalPaid += paidAmt;
+        totalOutstanding += invRemaining;
+        sumInvEffectiveCollected += invEffCollected;
+        sumInvRecovered += invRec;
       }
+
+      const retAmt = round2(returnsBySupply.get(Number(m.id)) ?? Number(m.total_return_amount || 0));
+      const recAmt = round2(recoveriesBySupply.get(Number(m.id)) ?? Number(m.total_recovered_amount || 0));
+      const grossAmt = round2(totalAmount);
+      const netFinal = round2(Math.max(0, grossAmt - retAmt));
+      const unallocatedRec = round2(Math.max(0, recAmt - sumInvRecovered));
+      const totalEffectiveCollected = round2(Math.min(netFinal, sumInvEffectiveCollected + unallocatedRec));
+      const remainingBalance = round2(Math.max(0, netFinal - totalEffectiveCollected));
+
       return {
         ...m,
         invoice_from: activeOrHistLinks[0]?.invoice_number || '—',
         invoice_to: activeOrHistLinks[activeOrHistLinks.length - 1]?.invoice_number || '—',
         total_invoices: activeOrHistLinks.length,
         total_customers: custSet.size,
-        total_amount: round2(totalAmount),
+        total_amount: grossAmt,
+        total_supply_amount: grossAmt,
+        total_return_amount: retAmt,
+        net_final_amount: netFinal,
+        total_recovered_amount: recAmt,
+        total_effective_collected: totalEffectiveCollected,
+        remaining_balance: remainingBalance,
         total_paid: round2(totalPaid),
         total_outstanding: round2(totalOutstanding),
       };
@@ -1213,7 +2520,7 @@ supplyInvoicesRouter.get('/:id', (req: Request, res: Response) => {
     if (!Number.isInteger(supplyId) || supplyId <= 0) {
       return res.status(400).json({ success: false, error: 'Invalid Supply ID.' });
     }
-    const detail = getHydratedSupplyDetail(db, supplyId, { includeItems: false });
+    const detail = getHydratedSupplyDetail(db, supplyId, { includeItems: true });
     if (!detail) {
       return res.status(404).json({ success: false, error: 'Supply record not found.' });
     }

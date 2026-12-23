@@ -1832,33 +1832,39 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
           const returnLines = Array.isArray(payload.items) ? payload.items : [];
 
           const srId = db.transaction(() => {
+            const refundModeVal = ['Account Adjustment', 'Cash Refund', 'Bank Refund'].includes(
+              String(payload.refund_mode || payload.settlement_mode)
+            )
+              ? String(payload.refund_mode || payload.settlement_mode)
+              : 'Cash Refund';
             const ins = db
               .prepare(`
                 INSERT INTO sale_returns (
-                  return_number, return_date, original_sale_id, original_invoice_number,
-                  customer_account_id, customer_name, return_mode, settlement_mode,
-                  payment_account_id, subtotal_amount, discount_amount, tax_amount,
-                  net_return_amount, refund_paid, credit_adjusted, reason, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  return_number, return_date, original_sale_id, original_invoice_number, return_source,
+                  customer_account_id, customer_name, refund_mode, refund_account_id,
+                  gross_return_amount, return_discount_amount, taxable_return_amount,
+                  gst_adjustment_amount, advance_tax_adjustment_amount, total_refund_amount,
+                  return_reason, remarks, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed')
               `)
               .run(
                 returnNumber,
                 returnDate,
-                payload.original_sale_id || null,
-                payload.original_invoice_number || null,
+                payload.original_sale_id ? Number(payload.original_sale_id) : null,
+                String(payload.original_invoice_number || ''),
+                String(payload.return_source || (payload.original_sale_id ? 'invoice' : 'direct')),
                 customerAccId,
-                payload.customer_name || 'Walk-in Customer',
-                payload.return_mode || 'direct',
-                payload.settlement_mode || 'Cash Refund',
-                payload.payment_account_id || null,
-                round2(payload.subtotal_amount || netReturnAmt),
-                round2(payload.discount_amount || 0),
-                round2(payload.tax_amount || 0),
-                netReturnAmt,
-                refundPaid,
-                round2(netReturnAmt - refundPaid),
-                payload.reason || 'Customer Return (Synced)',
-                payload.notes || null
+                payload.customer_name || 'Walk-in Cash Customer',
+                refundModeVal,
+                payload.refund_account_id || payload.payment_account_id || null,
+                round2(payload.gross_return_amount || payload.subtotal_amount || netReturnAmt),
+                round2(payload.return_discount_amount || payload.discount_amount || 0),
+                round2(payload.taxable_return_amount || netReturnAmt),
+                round2(payload.gst_adjustment_amount || payload.tax_amount || 0),
+                round2(payload.advance_tax_adjustment_amount || 0),
+                round2(payload.total_refund_amount || netReturnAmt),
+                payload.return_reason || payload.reason || 'Customer Return (Synced)',
+                payload.remarks || payload.notes || ''
               );
             const newSrId = Number(ins.lastInsertRowid);
             try {
@@ -1871,42 +1877,60 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
             }
 
             for (const line of returnLines) {
-              const itemId = Number(line.item_id || 0);
-              const unitsReturned = Number(line.total_units_returned || line.quantity_returned || 0);
+              const itemId = line.item_id ? Number(line.item_id) : null;
               const uPerPack = Math.max(1, Number(line.units_per_pack || 1));
-              const packRet = Number(line.pack_qty || Math.floor(unitsReturned / uPerPack));
-              const looseRet = Number(line.loose_qty || unitsReturned % uPerPack);
+              const packRet = Number(line.return_pack_qty ?? line.pack_qty ?? 0);
+              const bonusRet = Number(line.return_bonus_qty ?? line.bonus_qty ?? 0);
+              const looseRet = Number(line.return_loose_qty ?? line.loose_qty ?? 0);
+              const unitsReturned = Number(
+                line.returned_units ?? line.total_units_returned ?? line.quantity_returned ?? (packRet + bonusRet) * uPerPack + looseRet
+              );
+              const retRate = round2(line.return_rate ?? line.unit_price ?? 0);
 
               db.prepare(`
                 INSERT INTO sale_return_items (
-                  sale_return_id, item_id, item_name, batch_id, batch_number,
-                  sale_mode, units_per_pack, pack_qty, loose_qty, quantity_returned,
-                  total_units_returned, unit_price, discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount, line_total
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  sale_return_id, original_sale_item_id, item_id, inventory_id,
+                  item_code, company_name, item_name, packing, units_per_pack,
+                  batch_number, expiry_date,
+                  return_pack_qty, return_bonus_qty, return_loose_qty, returned_units,
+                  return_rate, loose_return_rate, discount_1_percent, discount_2_percent,
+                  net_rate, discount_percent, discount_amount, tax_percent, tax_amount,
+                  line_total, return_reason, restock_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               `).run(
                 newSrId,
+                line.original_sale_item_id ? Number(line.original_sale_item_id) : null,
                 itemId,
-                line.item_name || 'Item',
-                line.batch_id || null,
-                line.batch_number || 'DEFAULT',
-                line.sale_mode || 'pack',
+                line.inventory_id || line.batch_id || null,
+                String(line.item_code || ''),
+                String(line.company_name || ''),
+                String(line.item_name || 'Item'),
+                String(line.packing || '1x1'),
                 uPerPack,
+                String(line.batch_number || 'RET-BATCH'),
+                String(line.expiry_date || ''),
                 packRet,
+                bonusRet,
                 looseRet,
                 unitsReturned,
-                unitsReturned,
-                round2(line.unit_price || 0),
+                retRate,
+                round2(line.loose_return_rate ?? retRate / uPerPack),
                 round2(line.discount_1_percent ?? line.discount_percent ?? 0),
                 round2(line.discount_2_percent ?? 0),
-                round2(line.net_rate ?? line.unit_price ?? 0),
+                round2(line.net_rate ?? retRate),
                 round2(line.discount_percent || 0),
                 round2(line.discount_amount || 0),
-                round2(line.line_total || 0)
+                round2(line.tax_percent || 0),
+                round2(line.tax_amount || 0),
+                round2(line.line_total || 0),
+                String(line.return_reason || ''),
+                String(line.restock_status || 'restocked')
               );
 
-              if (itemId > 0 && unitsReturned > 0) {
-                const batchRow = line.batch_id
-                  ? (db.prepare('SELECT * FROM inventory WHERE id = ?').get(Number(line.batch_id)) as any)
+              if (itemId && itemId > 0 && unitsReturned > 0 && String(line.restock_status || 'restocked') === 'restocked') {
+                const invLookupId = Number(line.inventory_id || line.batch_id || 0);
+                const batchRow = invLookupId > 0
+                  ? (db.prepare('SELECT * FROM inventory WHERE id = ?').get(invLookupId) as any)
                   : (db.prepare('SELECT * FROM inventory WHERE item_id = ? ORDER BY id DESC LIMIT 1').get(itemId) as any);
                 if (batchRow) {
                   const prevUnits = Number(
@@ -1919,12 +1943,14 @@ syncRouter.post('/push', authenticateToken, requireRole(['Super Admin']), (req: 
                     SET total_stock_units = ?,
                         current_pack_qty = ?,
                         current_loose_qty = ?,
+                        sales_return_qty = ROUND(COALESCE(sales_return_qty, 0) + ?, 2),
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                   `).run(
                     nextTotalUnits,
                     round2(nextTotalUnits / bUnitsPerPack),
                     nextTotalUnits % bUnitsPerPack,
+                    round2(unitsReturned / bUnitsPerPack),
                     batchRow.id
                   );
                 }

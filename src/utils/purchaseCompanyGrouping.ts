@@ -198,9 +198,13 @@ export function buildCompanyGroupedPurchaseData(
       rawLineAfterItemDisc,
       rawTaxable,
       rawSalesTax,
+      taxMode: resolvedTax.tax_mode,
       taxType: resolvedTax.tax_type,
       taxValue: resolvedTax.tax_value,
       taxPercent: round2(item.tax_percent ?? 0),
+      furtherTaxPercent: resolvedTax.further_tax_percent,
+      mrpRate: round2(Number(item.mrp_rate || item.retail_price || 0)),
+      purchaseRate: round2(Number(item.purchase_rate || tradePrice || 0)),
       remarks: String(item.remarks || item.line_remarks || '').trim(),
     };
   });
@@ -266,11 +270,18 @@ export function buildCompanyGroupedPurchaseData(
       calculateLineTax({
         grossAmount: r.grossAmount,
         quantity: r.quantity,
+        bonusQuantity: r.bonusQuantity,
         looseQuantity: r.looseQuantity,
         unitsPerPack: r.unitsPerPack,
+        discountAmount: r.rawItemDiscount,
+        retailPrice: r.mrpRate,
+        tradePrice: r.tradePrice,
+        purchasePrice: r.purchaseRate,
+        taxMode: r.taxMode,
         taxType: r.taxType,
         taxValue: r.taxValue,
         taxPercent: r.taxPercent,
+        furtherTaxPercent: r.furtherTaxPercent,
       })
     );
     lineSalesTaxes = allocateAmountCents(headerSalesTax, rawTaxOnGross);

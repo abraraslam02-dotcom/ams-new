@@ -29,10 +29,12 @@ import { getEnrichedVariants, type EnrichedVariantRecord } from '../services/ite
 import { assertPeriodOpen } from '../utils/periodLock.ts';
 import {
   calculateLineTax,
+  calculateLineTaxBreakdown,
   calculateSequentialLineDiscount,
   clampDiscountPercent,
   resolveItemTaxConfig,
   resolveLineSequentialDiscounts,
+  type ItemTaxMode,
   type ItemTaxType,
 } from '../utils/taxCalculation.ts';
 import {
@@ -41,6 +43,7 @@ import {
   recordCloudMutationCommittedInRoute,
   type CloudSyncResponseMeta,
 } from '../services/cloudPersistenceService.ts';
+import { ensureSupplyRegisterSchema } from './supplyInvoices.ts';
 
 function resolveSaleRowSyncStatus(
   row: Record<string, unknown>,
@@ -177,7 +180,7 @@ const SYSTEM_ACCOUNT_DEFINITIONS: Record<
   },
 };
 
-function getSystemAccountId(accountCode: string): number {
+export function getSystemAccountId(accountCode: string): number {
   const db = getDatabase();
   const row = db
     .prepare('SELECT id FROM accounts WHERE account_code = ?')
@@ -616,6 +619,158 @@ salesRouter.get('/next-numbers', (req: Request, res: Response) => {
 });
 
 /**
+ * GET /api/sales/supply-references
+ * Returns next suggested Supply No and recent/active Supply No references from Sales Invoices and Supply Master
+ */
+salesRouter.get('/supply-references', (_req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureSupplyRegisterSchema(db);
+
+    const seqRow = db
+      .prepare("SELECT prefix, next_seq, pad_length FROM supply_sequences WHERE seq_key = 'invoice_supply'")
+      .get() as { prefix: string; next_seq: number; pad_length: number } | undefined;
+
+    const prefix = String(seqRow?.prefix || 'SUP').trim().toUpperCase() || 'SUP';
+    const padLength = Math.max(3, Math.min(6, Number(seqRow?.pad_length || 3)));
+
+    const masterRows = db
+      .prepare('SELECT id, supply_no, supply_date, town_name, van_number, delivery_person_name, status FROM supply_master ORDER BY id DESC LIMIT 100')
+      .all() as Array<Record<string, any>>;
+
+    const salesRefRows = db
+      .prepare(`
+        SELECT
+          TRIM(s.supply_number) as supply_ref,
+          COUNT(*) as invoice_count,
+          COALESCE(SUM(s.net_total), 0) as total_amount,
+          MAX(s.invoice_date) as latest_date,
+          GROUP_CONCAT(DISTINCT NULLIF(TRIM(COALESCE(NULLIF(TRIM(s.town_name), ''), NULLIF(TRIM(a.town_name), ''), a.city)), '')) as towns_csv,
+          MAX(sm.id) as linked_supply_id,
+          MAX(sm.supply_no) as linked_supply_no,
+          MAX(sm.status) as linked_supply_status
+        FROM sales s
+        LEFT JOIN accounts a ON a.id = s.customer_account_id
+        LEFT JOIN supply_invoice_links sil ON sil.invoice_id = s.id AND sil.is_active = 1
+        LEFT JOIN supply_master sm ON sm.id = sil.supply_id AND sm.status != 'Cancelled'
+        WHERE TRIM(COALESCE(s.supply_number, '')) != ''
+          AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+        GROUP BY LOWER(TRIM(s.supply_number))
+        ORDER BY MAX(s.id) DESC
+        LIMIT 80
+      `)
+      .all() as Array<Record<string, any>>;
+
+    let maxSeq = Math.max(0, Number(seqRow?.next_seq || 1) - 1);
+    const scanSeq = (val: unknown) => {
+      const m = String(val || '').trim().match(/(\d+)$/);
+      if (m) {
+        const parsed = parseInt(m[1], 10);
+        if (Number.isFinite(parsed) && parsed > maxSeq) maxSeq = parsed;
+      }
+    };
+    for (const r of masterRows) scanSeq(r.supply_no);
+    for (const r of salesRefRows) {
+      if (String(r.supply_ref || '').toUpperCase().startsWith(prefix)) {
+        scanSeq(r.supply_ref);
+      }
+    }
+
+    const usedUpperSet = new Set<string>([
+      ...masterRows.map((r) => String(r.supply_no || '').trim().toUpperCase()),
+      ...salesRefRows.map((r) => String(r.supply_ref || '').trim().toUpperCase()),
+    ]);
+    let nextSeq = maxSeq + 1;
+    let nextSupplyNo = `${prefix}-${String(nextSeq).padStart(padLength, '0')}`;
+    while (usedUpperSet.has(nextSupplyNo.toUpperCase())) {
+      nextSeq++;
+      nextSupplyNo = `${prefix}-${String(nextSeq).padStart(padLength, '0')}`;
+    }
+
+    const refMap = new Map<
+      string,
+      {
+        supply_number: string;
+        supply_no: string;
+        source: 'invoice_ref' | 'supply_master' | 'both';
+        invoice_count: number;
+        unassigned_count: number;
+        total_amount: number;
+        town_name: string;
+        latest_date: string;
+        supply_date: string;
+        supply_id: number | null;
+        supply_master_id: number | null;
+        dispatch_status: string | null;
+        status: string;
+      }
+    >();
+
+    for (const r of salesRefRows) {
+      const ref = String(r.supply_ref || '').trim();
+      if (!ref) continue;
+      const key = ref.toLowerCase();
+      refMap.set(key, {
+        supply_number: ref,
+        supply_no: ref,
+        source: r.linked_supply_id ? 'both' : 'invoice_ref',
+        invoice_count: Number(r.invoice_count || 0),
+        unassigned_count: r.linked_supply_id ? 0 : Number(r.invoice_count || 0),
+        total_amount: round2(r.total_amount || 0),
+        town_name: String(r.towns_csv || '').split(',')[0]?.trim() || '',
+        latest_date: String(r.latest_date || ''),
+        supply_date: String(r.latest_date || ''),
+        supply_id: r.linked_supply_id ? Number(r.linked_supply_id) : null,
+        supply_master_id: r.linked_supply_id ? Number(r.linked_supply_id) : null,
+        dispatch_status: r.linked_supply_status ? String(r.linked_supply_status) : null,
+        status: String(r.linked_supply_status || 'Unlinked Ref'),
+      });
+    }
+
+    for (const m of masterRows) {
+      if (String(m.status || '') === 'Cancelled') continue;
+      const ref = String(m.supply_no || '').trim();
+      if (!ref) continue;
+      const key = ref.toLowerCase();
+      const existing = refMap.get(key);
+      if (existing) {
+        existing.source = 'both';
+        existing.supply_id = Number(m.id);
+        existing.supply_master_id = Number(m.id);
+        existing.status = String(m.status || 'Draft');
+        existing.dispatch_status = String(m.status || 'Draft');
+        if (!existing.town_name && m.town_name) existing.town_name = String(m.town_name);
+      } else {
+        refMap.set(key, {
+          supply_number: ref,
+          supply_no: ref,
+          source: 'supply_master',
+          invoice_count: 0,
+          unassigned_count: 0,
+          total_amount: 0,
+          town_name: String(m.town_name || ''),
+          latest_date: String(m.supply_date || ''),
+          supply_date: String(m.supply_date || ''),
+          supply_id: Number(m.id),
+          supply_master_id: Number(m.id),
+          dispatch_status: String(m.status || 'Draft'),
+          status: String(m.status || 'Draft'),
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      nextSupplyNo,
+      references: Array.from(refMap.values()),
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
  * GET /api/sales/fast-search
  * Ultra-fast indexed item & batch search by Item Code, Barcode, Item Name, Company Name, Generic Name
  */
@@ -914,6 +1069,7 @@ salesRouter.get('/', (req: Request, res: Response) => {
       salesmanId,
       deliverymanId,
       deliveryStatus,
+      supplyNo,
       startDate,
       endDate,
       page = '1',
@@ -974,6 +1130,11 @@ salesRouter.get('/', (req: Request, res: Response) => {
       params.push(String(deliveryStatus));
     }
 
+    if (!isAllParam(supplyNo)) {
+      whereSql += " AND LOWER(TRIM(COALESCE(NULLIF(TRIM(sm.supply_no), ''), NULLIF(TRIM(s.supply_number), ''), ''))) = LOWER(TRIM(?)) ";
+      params.push(String(supplyNo));
+    }
+
     if (startDate && String(startDate).trim()) {
       whereSql += ' AND DATE(s.invoice_date) >= DATE(?) ';
       params.push(String(startDate).trim());
@@ -992,9 +1153,11 @@ salesRouter.get('/', (req: Request, res: Response) => {
         OR COALESCE(s.buyer_name, '') LIKE ?
         OR a.account_code LIKE ?
         OR s.salesman LIKE ?
+        OR COALESCE(s.supply_number, '') LIKE ?
+        OR COALESCE(sm.supply_no, '') LIKE ?
         OR s.remarks LIKE ?
       ) `;
-      params.push(term, term, term, term, term, term);
+      params.push(term, term, term, term, term, term, term, term);
     }
 
     const postedSaleStatusSql =
@@ -1012,6 +1175,8 @@ salesRouter.get('/', (req: Request, res: Response) => {
                COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.balance_amount ELSE 0 END), 0) as totalBalance
         FROM sales s
         LEFT JOIN accounts a ON s.customer_account_id = a.id
+        LEFT JOIN supply_invoice_links sil ON sil.invoice_id = s.id AND sil.is_active = 1
+        LEFT JOIN supply_master sm ON sm.id = sil.supply_id AND sm.status != 'Cancelled'
         ${whereSql}
       `)
       .get(...params) as Record<string, number>;
@@ -1038,9 +1203,10 @@ salesRouter.get('/', (req: Request, res: Response) => {
           payAcc.account_name as payment_account_name,
           (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) as item_count,
           sm.id as supply_id,
-          sm.supply_no as supply_no,
+          COALESCE(NULLIF(TRIM(sm.supply_no), ''), NULLIF(TRIM(s.supply_number), ''), '') as supply_no,
+          COALESCE(NULLIF(TRIM(s.supply_number), ''), '') as supply_number,
           sm.supply_date as supply_date,
-          sm.town_name as supply_town_name,
+          COALESCE(NULLIF(TRIM(sm.town_name), ''), NULLIF(TRIM(s.town_name), ''), NULLIF(TRIM(a.town_name), ''), '') as supply_town_name,
           sm.van_number as supply_van_number,
           sm.delivery_person_name as supply_delivery_person,
           sil.invoice_sequence as supply_sequence,
@@ -1833,7 +1999,7 @@ salesRouter.get('/item-log/:itemId', (req: Request, res: Response) => {
 salesRouter.get('/:id', (req: Request, res: Response, next) => {
   const rawId = req.params.id;
   if (
-    ['next-numbers', 'fast-search', 'item-history', 'price-history', 'item-log', 'returns', 'payments', 'ledgers', 'reports'].includes(
+    ['next-numbers', 'supply-references', 'fast-search', 'item-history', 'price-history', 'item-log', 'returns', 'payments', 'ledgers', 'reports'].includes(
       rawId
     )
   ) {
@@ -1858,9 +2024,10 @@ salesRouter.get('/:id', (req: Request, res: Response, next) => {
           payAcc.account_name as payment_account_name,
           payAcc.account_code as payment_account_code,
           sm.id as supply_id,
-          sm.supply_no as supply_no,
+          COALESCE(NULLIF(TRIM(sm.supply_no), ''), NULLIF(TRIM(s.supply_number), ''), '') as supply_no,
+          COALESCE(NULLIF(TRIM(s.supply_number), ''), '') as supply_number,
           sm.supply_date as supply_date,
-          sm.town_name as supply_town_name,
+          COALESCE(NULLIF(TRIM(sm.town_name), ''), NULLIF(TRIM(s.town_name), ''), NULLIF(TRIM(a.town_name), ''), '') as supply_town_name,
           sm.van_number as supply_van_number,
           sm.delivery_person_name as supply_delivery_person,
           sil.invoice_sequence as supply_sequence,
@@ -1885,11 +2052,22 @@ salesRouter.get('/:id', (req: Request, res: Response, next) => {
       .prepare(`
         SELECT
           si.*,
+          COALESCE(NULLIF(si.item_id, 0), i.id, 0) as resolved_item_id,
           COALESCE(NULLIF(TRIM(si.company_name), ''), i.company_name, '') as company_name,
           COALESCE(NULLIF(TRIM(i.item_name_urdu), ''), '') as item_name_urdu,
           COALESCE(NULLIF(TRIM(si.variant_code), ''), iv.variant_code, NULL) as variant_code,
           COALESCE(NULLIF(TRIM(si.variant_name), ''), iv.variant_name, NULL) as variant_name,
           COALESCE(NULLIF(TRIM(iv.thumbnail_url), ''), NULLIF(TRIM(iv.image_url), ''), i.thumbnail_url, i.image_url, '') as thumbnail_url,
+          COALESCE(i.purchase_price, 0) as item_purchase_price,
+          COALESCE(iv.purchase_price, 0) as variant_purchase_price,
+          COALESCE(i.retail_price, 0) as item_retail_price,
+          COALESCE(iv.retail_price, 0) as variant_retail_price,
+          COALESCE(i.wholesale_price, i.trade_price, i.retail_price, 0) as item_wholesale_price,
+          COALESCE(iv.wholesale_price, 0) as variant_wholesale_price,
+          COALESCE(i.packing, '1x1') as item_packing,
+          COALESCE(i.units_per_pack, 1) as item_units_per_pack,
+          COALESCE(i.strips_per_box, 1) as item_strips_per_box,
+          COALESCE(i.tablets_per_strip, 1) as item_tablets_per_strip,
           (si.total_units - si.returned_total_units) as eligible_return_units
         FROM sale_items si
         LEFT JOIN items i ON (si.item_id = i.id OR (COALESCE(si.item_id, 0) = 0 AND LOWER(TRIM(si.item_code)) = LOWER(TRIM(i.item_code))))
@@ -1899,13 +2077,120 @@ salesRouter.get('/:id', (req: Request, res: Response, next) => {
       `)
       .all(saleId) as Array<Record<string, any>>;
 
+    const itemIdsForCost = Array.from(
+      new Set(
+        items
+          .map((row) => Number(row.resolved_item_id || row.item_id || 0))
+          .filter((id) => Number.isFinite(id) && id > 0)
+      )
+    );
+    const weightedAvgCostMap = computeWeightedAvgPurchaseCosts(db, itemIdsForCost);
+
+    const batchesByItemVariant = new Map<string, Array<Record<string, unknown>>>();
+    const batchesByItem = new Map<number, Array<Record<string, unknown>>>();
+    if (itemIdsForCost.length > 0) {
+      const ph = itemIdsForCost.map(() => '?').join(',');
+      const batchRows = db
+        .prepare(`
+          SELECT *
+          FROM inventory
+          WHERE item_id IN (${ph})
+          ORDER BY
+            CASE WHEN total_stock_units > 0 THEN 0 ELSE 1 END,
+            expiry_date ASC,
+            id ASC
+        `)
+        .all(...itemIdsForCost) as Array<Record<string, unknown>>;
+
+      for (const b of batchRows) {
+        const iId = Number(b.item_id || 0);
+        const vKey = Number(b.variant_id || 0);
+        if (!batchesByItem.has(iId)) batchesByItem.set(iId, []);
+        batchesByItem.get(iId)!.push(b);
+        const vk = `${iId}:${vKey}`;
+        if (!batchesByItemVariant.has(vk)) batchesByItemVariant.set(vk, []);
+        batchesByItemVariant.get(vk)!.push(b);
+      }
+    }
+
     const enrichedItems = items.map((row) => {
       const seq = resolveLineSequentialDiscounts(row, Number(row.unit_price || 0));
+      const itemId = Number(row.resolved_item_id || row.item_id || 0);
+      const vKey = Number(row.variant_id || 0);
+      const parsed = parsePacking(
+        String(row.packing || row.item_packing || '1x1'),
+        {
+          strips_per_box: row.item_strips_per_box,
+          tablets_per_strip: row.item_tablets_per_strip,
+          units_per_pack: row.item_units_per_pack,
+        } as Record<string, unknown>
+      );
+      const unitsPerPack = Math.max(1, Number(row.units_per_pack || parsed.unitsPerPack || 1));
+
+      const effectivePurchasePrice =
+        Number(row.variant_purchase_price || 0) > 0
+          ? Number(row.variant_purchase_price)
+          : Number(row.item_purchase_price || 0);
+      const effectiveRetailPrice =
+        Number(row.variant_retail_price || 0) > 0
+          ? Number(row.variant_retail_price)
+          : Number(row.item_retail_price || row.unit_price || 0);
+      const effectiveWholesalePrice =
+        Number(row.variant_wholesale_price || 0) > 0
+          ? Number(row.variant_wholesale_price)
+          : Number(row.item_wholesale_price || effectiveRetailPrice || 0);
+
+      const wacEntry =
+        weightedAvgCostMap.get(`${itemId}:${vKey}`) ||
+        (vKey > 0 ? weightedAvgCostMap.get(`${itemId}:0`) : undefined);
+      const resolvedCost = resolveApplicablePackCost(
+        wacEntry?.weightedAvgPackCost ?? null,
+        effectivePurchasePrice
+      );
+      const savedUnitCost = Number(row.cost_price_per_unit || 0);
+      const lastPurchasePrice = resolvedCost.hasValidCost
+        ? round2(resolvedCost.packCost)
+        : savedUnitCost > 0
+        ? round2(savedUnitCost * unitsPerPack)
+        : null;
+
+      const rawBatches =
+        vKey > 0
+          ? batchesByItemVariant.get(`${itemId}:${vKey}`) || []
+          : batchesByItemVariant.get(`${itemId}:0`) || batchesByItem.get(itemId) || [];
+      const mappedBatches = rawBatches.map((b) => ({
+        id: Number(b.id),
+        variant_id: b.variant_id ? Number(b.variant_id) : null,
+        batch_number: String(b.batch_number || ''),
+        manufacturing_date: String(b.manufacturing_date || ''),
+        expiry_date: String(b.expiry_date || ''),
+        current_pack_qty: round2(b.current_pack_qty),
+        current_strip_qty: round2(b.current_strip_qty),
+        current_loose_qty: round2(b.current_loose_qty),
+        total_stock_units: round2(b.total_stock_units),
+        units_per_pack: Number(b.units_per_pack || unitsPerPack),
+        mrp_per_pack: round2(b.pack_retail || b.retail_price || effectiveRetailPrice),
+        purchase_price_per_pack: round2(b.pack_cost || effectivePurchasePrice),
+        status: String(b.status || 'in_stock'),
+      }));
+
       return {
         ...row,
+        item_id: itemId > 0 ? itemId : row.item_id,
+        strips_per_box: Number(row.item_strips_per_box || parsed.stripsPerBox || 1),
+        units_per_strip: Number(row.item_tablets_per_strip || parsed.unitsPerStrip || 1),
+        units_per_pack: unitsPerPack,
         discount_1_percent: seq.discount_1_percent,
         discount_2_percent: seq.discount_2_percent,
         net_rate: seq.net_rate,
+        purchase_price: effectivePurchasePrice > 0 ? round2(effectivePurchasePrice) : null,
+        effective_purchase_price: effectivePurchasePrice > 0 ? round2(effectivePurchasePrice) : null,
+        retail_price_ref: round2(effectiveRetailPrice),
+        wholesale_price_ref: round2(effectiveWholesalePrice),
+        weighted_avg_pack_cost: wacEntry?.weightedAvgPackCost ?? null,
+        applicable_pack_cost: resolvedCost.hasValidCost ? resolvedCost.packCost : null,
+        last_purchase_price: lastPurchasePrice,
+        batches: mappedBatches,
       };
     });
 
@@ -1957,13 +2242,22 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
   const db = getDatabase();
 
   const tx = db.transaction(() => {
-    let existingSaleRow: { invoice_number: string; status: string } | undefined;
+    let existingSaleRow: {
+      invoice_number: string;
+      status: string;
+      is_hand_carry?: number;
+      hand_carry_person_type?: string | null;
+      hand_carry_person_id?: number | null;
+      hand_carry_person_name?: string | null;
+    } | undefined;
     // Preserve historical cost_price_per_unit on already-completed invoices when editing
     const preservedCompletedLineCosts = new Map<string, number>();
     if (saleId) {
       existingSaleRow = db
-        .prepare('SELECT invoice_number, status FROM sales WHERE id = ?')
-        .get(saleId) as { invoice_number: string; status: string } | undefined;
+        .prepare(
+          'SELECT invoice_number, status, is_hand_carry, hand_carry_person_type, hand_carry_person_id, hand_carry_person_name FROM sales WHERE id = ?'
+        )
+        .get(saleId) as typeof existingSaleRow;
       if (!existingSaleRow) {
         throw new Error(`Sales invoice #${saleId} not found.`);
       }
@@ -2096,6 +2390,36 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
           )
         : defaultBatchWiseSales;
 
+    const handCarryProvided = body.is_hand_carry !== undefined;
+    const isHandCarry = handCarryProvided
+      ? Number(Boolean(body.is_hand_carry))
+      : existingSaleRow
+      ? Number(existingSaleRow.is_hand_carry || 0)
+      : 0;
+    const handCarryPersonType = handCarryProvided
+      ? isHandCarry
+        ? String(body.hand_carry_person_type || '').trim()
+        : null
+      : existingSaleRow?.hand_carry_person_type ?? null;
+    const handCarryPersonId = handCarryProvided
+      ? isHandCarry && body.hand_carry_person_id
+        ? Number(body.hand_carry_person_id)
+        : null
+      : existingSaleRow?.hand_carry_person_id ?? null;
+    const handCarryPersonName = handCarryProvided
+      ? isHandCarry
+        ? String(body.hand_carry_person_name || '').trim()
+        : ''
+      : String(existingSaleRow?.hand_carry_person_name || '');
+    if (handCarryProvided && isHandCarry) {
+      if (!['Salesman', 'Medical Representative', 'Supplier'].includes(handCarryPersonType || '')) {
+        throw new Error('Hand Carry Person Type must be Salesman, Medical Representative, or Supplier.');
+      }
+      if (!handCarryPersonId) {
+        throw new Error(`Please select a valid Hand Carry ${handCarryPersonType}.`);
+      }
+    }
+
     // Resolve customer account
     let customerAccountId = Number(body.customer_account_id || 0);
     if (!customerAccountId) {
@@ -2112,6 +2436,10 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
 
     const customerName = String(body.customer_name || customer.account_name || 'Walk-in Cash Customer').trim();
     const buyerName = String(body.buyer_name || '').trim();
+    const supplyNumberRaw = String(body.supply_number ?? body.supply_no ?? '').trim();
+    const supplyNumber = supplyNumberRaw ? supplyNumberRaw : null;
+    const townName = String(body.town_name || customer.town_name || customer.city || '').trim();
+    const areaName = String(body.area_name || customer.area_name || '').trim();
     const rawDbFiler = String(customer.filer_status || '').trim();
     const rawBodyFiler = String(body.customer_filer_status || '').trim();
     const isCustomerTaxExempt = /exempt/i.test(rawDbFiler) || /exempt/i.test(rawBodyFiler);
@@ -2137,6 +2465,7 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
     let grossTotal = 0;
     let itemDiscountTotal = 0;
     let totalGst = 0;
+    let totalFurtherTax = 0;
 
     interface ProcessedSaleLine {
       itemId: number;
@@ -2169,9 +2498,13 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       costPricePerUnit: number;
       grossAmount: number;
       taxableAmount: number;
+      taxMode: ItemTaxMode;
       taxType: ItemTaxType;
       taxValue: number;
       taxPercent: number;
+      taxBaseAmount: number;
+      furtherTaxPercent: number;
+      furtherTaxAmount: number;
       taxAmount: number;
       lineTotal: number;
       offerId: number | null;
@@ -2426,16 +2759,21 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
 
       const baseTaxCfg = useVarCustom
         ? resolveItemTaxConfig({
+            tax_mode: (variantRow?.tax_mode ?? itemRow.tax_mode) as string | undefined,
             tax_type: (variantRow?.tax_type ?? itemRow.tax_type) as string | undefined,
             tax_value: (variantRow?.tax_value ?? variantRow?.tax_percent ?? itemRow.tax_value ?? itemRow.tax_percent ?? 0) as number,
             tax_percent: (variantRow?.tax_percent ?? itemRow.tax_percent ?? 0) as number,
+            further_tax_percent: (variantRow?.further_tax_percent ?? itemRow.further_tax_percent ?? 0) as number,
           })
         : resolveItemTaxConfig({
+            tax_mode: itemRow.tax_mode as string | undefined,
             tax_type: itemRow.tax_type as string | undefined,
             tax_value: (itemRow.tax_value ?? itemRow.tax_percent ?? 0) as number,
             tax_percent: (itemRow.tax_percent ?? 0) as number,
+            further_tax_percent: (itemRow.further_tax_percent ?? 0) as number,
           });
       const resolvedLineTax = resolveItemTaxConfig({
+        tax_mode: line.tax_mode !== undefined ? String(line.tax_mode) : baseTaxCfg.tax_mode,
         tax_type: line.tax_type !== undefined ? String(line.tax_type) : baseTaxCfg.tax_type,
         tax_value:
           line.tax_value !== undefined
@@ -2444,22 +2782,49 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
               ? Number(line.tax_percent)
               : baseTaxCfg.tax_value,
         tax_percent: line.tax_percent !== undefined ? Number(line.tax_percent) : baseTaxCfg.tax_percent,
+        further_tax_percent:
+          line.further_tax_percent !== undefined
+            ? Number(line.further_tax_percent)
+            : baseTaxCfg.further_tax_percent,
       });
+      const taxMode: ItemTaxMode = resolvedLineTax.tax_mode;
       const taxType = resolvedLineTax.tax_type;
       const taxValue = resolvedLineTax.tax_value;
       const taxPercent = resolvedLineTax.tax_percent;
-      // CRITICAL TAX RULE: If Customer is Tax Exempted, SalesTax = 0. Otherwise calculate on ORIGINAL grossAmount BEFORE discounts.
-      let taxAmount = isCustomerTaxExempt
-        ? 0
-        : calculateLineTax({
+      const furtherTaxPercent = resolvedLineTax.further_tax_percent;
+      const effRetailRef = Number(
+        (useVarCustom ? variantRow?.retail_price : undefined) || itemRow.retail_price || 0
+      );
+      const effTradeRef = Number(
+        (useVarCustom ? variantRow?.trade_price : undefined) || itemRow.trade_price || 0
+      );
+      const effPurchaseRef = Number(
+        (useVarCustom ? variantRow?.purchase_price : undefined) || itemRow.purchase_price || 0
+      );
+      const isUnregisteredBuyer = customerFilerStatus === 'Non-Filer';
+      // CRITICAL TAX RULE: If Customer is Tax Exempted, SalesTax & FurtherTax = 0.
+      const taxBreakdown = isCustomerTaxExempt
+        ? { taxMode, taxBase: 0, salesTax: 0, furtherTax: 0, totalTax: 0, isInclusive: false }
+        : calculateLineTaxBreakdown({
             grossAmount,
             quantity,
+            bonusQuantity,
             looseQuantity,
             unitsPerPack: parsed.unitsPerPack,
+            discountAmount,
+            retailPrice: effRetailRef,
+            tradePrice: effTradeRef,
+            purchasePrice: effPurchaseRef,
+            taxMode,
             taxType,
             taxValue,
             taxPercent,
+            furtherTaxPercent,
+            isUnregisteredBuyer,
           });
+      let taxAmount = taxBreakdown.salesTax;
+      const taxBaseAmount = taxBreakdown.taxBase;
+      const furtherTaxAmount = taxBreakdown.furtherTax;
       if (
         !isCustomerTaxExempt &&
         isExcelImport &&
@@ -2470,7 +2835,7 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       ) {
         taxAmount = round2(Math.max(0, Number(line.exact_tax_amount)));
       }
-      const lineTotal = round2(grossAmount + taxAmount - discountAmount);
+      const lineTotal = round2(grossAmount + taxAmount + furtherTaxAmount - discountAmount);
 
       // Resolve batch in inventory with strict variant_key isolation, FIFO & Expiry / Block validation
       const todayIso = getPakistanDateISO();
@@ -2486,8 +2851,8 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
             .prepare('SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND batch_number = ?')
             .get(itemId, variantKey, String(line.batch_number).trim()) as Record<string, unknown> | undefined;
         }
-        // Only block expired/blocked batch selection on positive sale lines (not on return lines)
-        if (totalUnits > 0 && batchRow && (line.inventory_id || line.batch_number)) {
+        // Only block expired/blocked batch selection on positive completed sale lines (not on return or hold lines)
+        if (status === 'completed' && totalUnits > 0 && batchRow && (line.inventory_id || line.batch_number)) {
           if (Number(batchRow.is_blocked || 0) === 1) {
             throw new Error(
               `Row #${idx + 1} (${itemRow.item_name}): Batch "${batchRow.batch_number}" is Blocked (${batchRow.blocked_reason || 'Hold'}) and cannot be sold.`
@@ -2616,6 +2981,7 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       grossTotal = round2(grossTotal + grossAmount);
       itemDiscountTotal = round2(itemDiscountTotal + discountAmount);
       totalGst = isCustomerTaxExempt ? 0 : round2(totalGst + taxAmount);
+      totalFurtherTax = isCustomerTaxExempt ? 0 : round2(totalFurtherTax + furtherTaxAmount);
 
       processedLines.push({
         itemId,
@@ -2648,9 +3014,13 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         costPricePerUnit,
         grossAmount,
         taxableAmount,
+        taxMode,
         taxType,
         taxValue,
         taxPercent,
+        taxBaseAmount,
+        furtherTaxPercent,
+        furtherTaxAmount,
         taxAmount,
         lineTotal,
         offerId: offerRemoved
@@ -2804,11 +3174,12 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
 
     if (isCustomerTaxExempt) {
       totalGst = 0;
+      totalFurtherTax = 0;
       advanceTaxRate = 0;
       advanceTaxAmount = 0;
     }
 
-    const totalTaxAmount = isCustomerTaxExempt ? 0 : round2(totalGst + advanceTaxAmount);
+    const totalTaxAmount = isCustomerTaxExempt ? 0 : round2(totalGst + totalFurtherTax + advanceTaxAmount);
     const netTotal = round2(taxableAmount + totalTaxAmount);
 
     // Customer previous balance before this invoice
@@ -2849,16 +3220,13 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
     let allocatedPermanentNow = false;
     let registerImportedInvoiceNow = false;
     if (saleId && existingSaleRow) {
-      const wasTempOrHeld = isTemporaryOrHeldInvoiceNumber(
-        existingSaleRow.invoice_number,
-        existingSaleRow.status
-      );
-      if (wasTempOrHeld && status === 'completed') {
+      const hasTempNumber = isTemporaryOrHeldInvoiceNumber(existingSaleRow.invoice_number, null);
+      if (hasTempNumber && status === 'completed') {
         invoiceNumber = allocateNextInvoiceNumber('SALE', invoiceDate, saleId);
         bindInvoiceNumberRecordId(invoiceNumber, 'SALE', saleId);
         allocatedPermanentNow = true;
-      } else if (wasTempOrHeld && (status === 'held' || status === 'draft')) {
-        invoiceNumber = isTemporaryOrHeldInvoiceNumber(existingSaleRow.invoice_number, null)
+      } else if (hasTempNumber && (status === 'held' || status === 'draft')) {
+        invoiceNumber = String(existingSaleRow.invoice_number || '').trim()
           ? String(existingSaleRow.invoice_number)
           : generateTemporaryHeldInvoiceNumber('SALE', status === 'draft' ? 'draft' : 'held', invoiceDate);
       } else {
@@ -2881,10 +3249,16 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
           .prepare('SELECT id, invoice_number FROM sales WHERE UPPER(TRIM(invoice_number)) = UPPER(TRIM(?)) LIMIT 1')
           .get(candidateInv) as { id: number; invoice_number: string } | undefined;
         if (existingDup) {
-          throw new Error(`Duplicate Invoice Number "${candidateInv}" already exists (Sale ID #${existingDup.id}).`);
+          if (body.is_excel_import === true) {
+            invoiceNumber = allocateNextInvoiceNumber('SALE', invoiceDate);
+            allocatedPermanentNow = true;
+          } else {
+            throw new Error(`Duplicate Invoice Number "${candidateInv}" already exists (Sale ID #${existingDup.id}).`);
+          }
+        } else {
+          invoiceNumber = candidateInv;
+          registerImportedInvoiceNow = true;
         }
-        invoiceNumber = candidateInv;
-        registerImportedInvoiceNow = true;
       } else {
         invoiceNumber = allocateNextInvoiceNumber('SALE', invoiceDate);
         allocatedPermanentNow = true;
@@ -2901,6 +3275,9 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
             customer_account_id = ?,
             customer_name = ?,
             buyer_name = ?,
+            supply_number = ?,
+            town_name = ?,
+            area_name = ?,
             customer_filer_status = ?,
             salesman_id = ?,
             salesman = ?,
@@ -2925,6 +3302,7 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
             discount_amount = ?,
             taxable_amount = ?,
             gst_amount = ?,
+            further_tax_amount = ?,
             advance_tax_applicable = ?,
             advance_tax_rate = ?,
             advance_tax_amount = ?,
@@ -2939,6 +3317,10 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
             paid_amount = ?,
             balance_amount = ?,
             allow_negative_stock = ?,
+            is_hand_carry = ?,
+            hand_carry_person_type = ?,
+            hand_carry_person_id = ?,
+            hand_carry_person_name = ?,
             journal_entry_id = NULL,
             payment_journal_entry_id = NULL,
             status = ?,
@@ -2951,6 +3333,9 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         customerAccountId,
         customerName,
         buyerName,
+        supplyNumber,
+        townName,
+        areaName,
         customerFilerStatus,
         salesmanId,
         salesman,
@@ -2975,6 +3360,7 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         totalDiscountAmount,
         taxableAmount,
         totalGst,
+        totalFurtherTax,
         advanceTaxApplicable,
         advanceTaxRate,
         advanceTaxAmount,
@@ -2989,6 +3375,10 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         paidAmount,
         balanceAmount,
         allowNegativeStock,
+        isHandCarry,
+        handCarryPersonType,
+        handCarryPersonId,
+        handCarryPersonName,
         status,
         body.remarks ? String(body.remarks) : '',
         saleId
@@ -2999,27 +3389,31 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       const insertSale = db.prepare(`
         INSERT INTO sales (
           invoice_number, invoice_date, customer_account_id, customer_name, buyer_name,
+          supply_number, town_name, area_name,
           customer_filer_status, salesman_id, salesman,
           deliveryman_id, deliveryman_name, delivery_status, delivery_date, delivery_time,
           delivery_notes, delivery_charges, delivery_completed_by, delivery_completed_at,
           invoice_type, payment_mode, payment_account_id,
           gross_total, item_discount_amount, invoice_discount_percent, invoice_discount_amount,
           discount_override_by, discount_override_reason, discount_amount, taxable_amount,
-          gst_amount, advance_tax_applicable, advance_tax_rate, advance_tax_amount,
+          gst_amount, further_tax_amount, advance_tax_applicable, advance_tax_rate, advance_tax_amount,
           is_tax_overridden, tax_override_reason, tax_override_authorized_by,
           tax_amount, net_total, previous_customer_balance, previous_balance_type,
           total_receivable, paid_amount, balance_amount, allow_negative_stock,
+          is_hand_carry, hand_carry_person_type, hand_carry_person_id, hand_carry_person_name,
           status, remarks
         ) VALUES (
           ?, ?, ?, ?, ?,
           ?, ?, ?,
+          ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?
@@ -3032,6 +3426,9 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         customerAccountId,
         customerName,
         buyerName,
+        supplyNumber,
+        townName,
+        areaName,
         customerFilerStatus,
         salesmanId,
         salesman,
@@ -3056,6 +3453,7 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         totalDiscountAmount,
         taxableAmount,
         totalGst,
+        totalFurtherTax,
         advanceTaxApplicable,
         advanceTaxRate,
         advanceTaxAmount,
@@ -3070,6 +3468,10 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         paidAmount,
         balanceAmount,
         allowNegativeStock,
+        isHandCarry,
+        handCarryPersonType,
+        handCarryPersonId,
+        handCarryPersonName,
         status,
         body.remarks ? String(body.remarks) : ''
       );
@@ -3090,12 +3492,12 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         available_stock_packs, available_stock_units,
         quantity, bonus_quantity, unit_price, discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount,
         loose_quantity, loose_rate, total_units, cost_price_per_unit,
-        gross_amount, taxable_amount, tax_type, tax_value, tax_percent, tax_amount, line_total,
+        gross_amount, taxable_amount, tax_mode, tax_type, tax_value, tax_percent, tax_base_amount, further_tax_percent, further_tax_amount, tax_amount, line_total,
         offer_id, offer_name, applied_slab_label, offer_discount_percent, offer_fixed_discount_amount, offer_discount_amount,
         party_discount_id, party_discount_percent, party_discount_amount,
         bonus_item_id, bonus_item_name, offer_removed,
         manual_override_reason, fifo_batches_json, remarks
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const todayIso = getPakistanDateISO();
@@ -3660,9 +4062,13 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         pLine.costPricePerUnit,
         pLine.grossAmount,
         pLine.taxableAmount,
+        pLine.taxMode,
         pLine.taxType,
         pLine.taxValue,
         pLine.taxPercent,
+        pLine.taxBaseAmount,
+        pLine.furtherTaxPercent,
+        pLine.furtherTaxAmount,
         pLine.taxAmount,
         pLine.lineTotal,
         pLine.offerId,
@@ -3786,6 +4192,25 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
           debit: Math.abs(totalGst),
           credit: 0,
           narration: `Output GST reversed on Return Invoice ${invoiceNumber}`,
+        });
+      }
+
+      // 4b. Further Tax u/s 3(1A) (Credit if > 0, Debit if < 0)
+      if (totalFurtherTax > 0) {
+        pendingLines.push({
+          accountId: gstPayableAccountId,
+          ledgerType: 'general',
+          debit: 0,
+          credit: totalFurtherTax,
+          narration: `Further Tax u/s 3(1A) collected on ${invoiceNumber}`,
+        });
+      } else if (totalFurtherTax < 0) {
+        pendingLines.push({
+          accountId: gstPayableAccountId,
+          ledgerType: 'general',
+          debit: Math.abs(totalFurtherTax),
+          credit: 0,
+          narration: `Further Tax u/s 3(1A) reversed on Return Invoice ${invoiceNumber}`,
         });
       }
 
@@ -3938,6 +4363,73 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       cleanupSaleJournalEntries(finalSaleId!);
     }
 
+    // Auto-link or auto-create Supply in Supply & Distribution if supplyNumber is specified
+    if (finalSaleId && status === 'completed') {
+      try {
+        if (supplyNumberRaw) {
+          const cleanSupNo = supplyNumberRaw.trim().toUpperCase();
+          let sm = db
+            .prepare("SELECT id, status FROM supply_master WHERE LOWER(TRIM(supply_no)) = LOWER(TRIM(?)) AND status != 'Cancelled'")
+            .get(cleanSupNo) as { id: number; status: string } | undefined;
+          let smId: number;
+          if (!sm) {
+            const smInsert = db.prepare(`
+              INSERT INTO supply_master (
+                supply_no, supply_date, town_id, town_name,
+                creation_method, status, dispatch_status, delivery_status,
+                salesman_id, salesman_name,
+                remarks, created_by, updated_by
+              ) VALUES (?, ?, ?, ?, 'manual', 'Draft', 'Pending', 'Pending', ?, ?, ?, ?, ?)
+            `).run(
+              cleanSupNo,
+              invoiceDate,
+              (customer as any).town_id || null,
+              townName || '',
+              salesmanId || null,
+              salesman || '',
+              `Auto-created from Sales Invoice ${invoiceNumber}`,
+              'System',
+              'System'
+            );
+            smId = Number(smInsert.lastInsertRowid);
+          } else {
+            smId = sm.id;
+          }
+
+          // Deactivate links to any other supply for this invoice
+          db.prepare('UPDATE supply_invoice_links SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE invoice_id = ? AND supply_id != ?').run(finalSaleId, smId);
+
+          // Link to this supply
+          const existingLink = db
+            .prepare('SELECT id, is_active FROM supply_invoice_links WHERE supply_id = ? AND invoice_id = ?')
+            .get(smId, finalSaleId) as { id: number; is_active: number } | undefined;
+          if (!existingLink) {
+            const maxSeq = db
+              .prepare('SELECT COALESCE(MAX(invoice_sequence), 0) as m FROM supply_invoice_links WHERE supply_id = ? AND is_active = 1')
+              .get(smId) as { m: number };
+            db.prepare(`
+              INSERT INTO supply_invoice_links (supply_id, invoice_id, invoice_sequence, is_active, updated_at)
+              VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
+            `).run(smId, finalSaleId, (maxSeq?.m || 0) + 1);
+          } else if (!existingLink.is_active) {
+            db.prepare('UPDATE supply_invoice_links SET is_active = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(existingLink.id);
+          }
+        } else {
+          db.prepare('UPDATE supply_invoice_links SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE invoice_id = ?').run(finalSaleId);
+        }
+      } catch (linkErr) {
+        console.warn('Auto-link supply_master error:', linkErr);
+      }
+    } else if (finalSaleId) {
+      try {
+        db.prepare(
+          'UPDATE supply_invoice_links SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE invoice_id = ?'
+        ).run(finalSaleId);
+      } catch {
+        // ignore if supply_invoice_links is absent
+      }
+    }
+
     return finalSaleId!;
   });
 
@@ -4074,24 +4566,29 @@ salesRouter.put('/:id', (req: Request, res: Response) => {
       });
     }
 
-    // Protect posted (completed) invoices from unauthorized editing or reverting to held/draft
+    // Protect posted (completed) invoices: allow Super Admin / Administrator to edit or move to Hold/Draft safely
+    const movingPostedToHold =
+      existingStatus === 'completed' && isHeldOrDraftStatus(req.body?.status);
+
     if (existingStatus === 'completed') {
-      if (isHeldOrDraftStatus(req.body?.status)) {
-        return res.status(400).json({
-          success: false,
-          error: 'A posted Sales Invoice cannot be downgraded back to Hold or Draft. Use Sales Return or Cancel instead.',
-        });
-      }
       const role = req.user?.role || '';
       if (role !== 'Super Admin' && role !== 'Administrator') {
         return res.status(403).json({
           success: false,
-          error:
-            'Posted invoices cannot be modified by non-administrative staff. Please use Sales Return or contact a Super Admin.',
+          error: movingPostedToHold
+            ? 'Posted invoices cannot be moved to Hold by non-administrative staff. Please contact a Super Admin or Administrator.'
+            : 'Posted invoices cannot be modified by non-administrative staff. Please use Sales Return or contact a Super Admin.',
         });
       }
+
+      if (movingPostedToHold) {
+        assertPostedSaleCanTransitionToHold(db, saleId, existing);
+      }
+
       triggerPreChangeBackupIfEnabled(
-        `Modify Posted Sales Invoice ${existing.invoice_number}`,
+        movingPostedToHold
+          ? `Hold Posted Sales Invoice ${existing.invoice_number}`
+          : `Modify Posted Sales Invoice ${existing.invoice_number}`,
         req.user?.username || 'Administrator'
       );
     }
@@ -4125,13 +4622,16 @@ salesRouter.put('/:id', (req: Request, res: Response) => {
     db.prepare(
       `
       INSERT INTO auth_audit_logs (user_id, username, action, status, ip_address, details)
-      VALUES (?, ?, 'SALE_INVOICE_UPDATED', 'SUCCESS', ?, ?)
+      VALUES (?, ?, ?, 'SUCCESS', ?, ?)
     `
     ).run(
       req.user?.id || null,
       username,
+      movingPostedToHold ? 'SALE_INVOICE_HELD' : 'SALE_INVOICE_UPDATED',
       req.ip || '',
-      `Updated Sales Invoice ${updated.invoice_number} (Status: ${updated.status}, Net: Rs. ${updated.net_total})`
+      movingPostedToHold
+        ? `Moved posted Sales Invoice ${updated.invoice_number} to Hold (Net: Rs. ${updated.net_total})`
+        : `Updated Sales Invoice ${updated.invoice_number} (Status: ${updated.status}, Net: Rs. ${updated.net_total})`
     );
 
     const cloudSync = recordCloudMutationCommittedInRoute(res, 'PUT', `/api/sales/${saleId}`, {
@@ -4140,11 +4640,13 @@ salesRouter.put('/:id', (req: Request, res: Response) => {
       clientTxId: reqClientId || String(updated.client_request_id || ''),
     });
 
-    if (String(updated.status || '').toLowerCase() === 'completed') {
+    if (String(updated.status || '').toLowerCase() === 'completed' || movingPostedToHold) {
       flagAffectedSnapshotsForBackdatedDate(
         String(updated.invoice_date || ''),
-        'Sales Invoice Edit',
-        `Edited Sale ${updated.invoice_number} (Rs. ${updated.net_total})`,
+        movingPostedToHold ? 'Sales Invoice Hold' : 'Sales Invoice Edit',
+        movingPostedToHold
+          ? `Held Posted Sale ${updated.invoice_number} (Rs. ${updated.net_total})`
+          : `Edited Sale ${updated.invoice_number} (Rs. ${updated.net_total})`,
         'sales',
         saleId,
         Number(updated.net_total || 0),
@@ -4154,7 +4656,9 @@ salesRouter.put('/:id', (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      message: 'Sales invoice updated successfully.',
+      message: movingPostedToHold
+        ? `Sales invoice ${updated.invoice_number} moved to Hold with stock & accounting reversal.`
+        : 'Sales invoice updated successfully.',
       cloudSync,
       sync_status: cloudSync.status,
       data: { ...updated, items, sync_status: cloudSync.status },
@@ -4228,6 +4732,12 @@ function handleCancelOrDeleteSale(req: Request, res: Response) {
         `
         ).run(username, cancelReason, username, saleId);
 
+        try {
+          db.prepare(
+            'UPDATE supply_invoice_links SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE invoice_id = ?'
+          ).run(saleId);
+        } catch {}
+
         db.prepare(
           `
           INSERT INTO auth_audit_logs (user_id, username, action, status, ip_address, details)
@@ -4241,6 +4751,9 @@ function handleCancelOrDeleteSale(req: Request, res: Response) {
         );
       } else {
         cleanupSaleJournalEntries(saleId);
+        try {
+          db.prepare('DELETE FROM supply_invoice_links WHERE invoice_id = ?').run(saleId);
+        } catch {}
         db.prepare('DELETE FROM sale_items WHERE sale_id = ?').run(saleId);
         db.prepare('DELETE FROM sales WHERE id = ?').run(saleId);
       }
@@ -4271,6 +4784,165 @@ function handleCancelOrDeleteSale(req: Request, res: Response) {
   }
 }
 
+/**
+ * Validates whether a posted (completed) Sales Invoice can safely transition back to Hold/Draft.
+ */
+function assertPostedSaleCanTransitionToHold(
+  db: ReturnType<typeof getDatabase>,
+  saleId: number,
+  existing: Record<string, unknown>
+): void {
+  const activeReturns = db
+    .prepare(
+      "SELECT COUNT(*) as c FROM sale_returns WHERE original_sale_id = ? AND LOWER(TRIM(COALESCE(status, 'completed'))) = 'completed'"
+    )
+    .get(saleId) as { c: number } | undefined;
+  if (Number(activeReturns?.c || 0) > 0) {
+    throw new Error(
+      `Cannot put Sales Invoice "${existing.invoice_number}" on Hold because ${activeReturns?.c} Sales Return(s) exist against it.`
+    );
+  }
+
+  try {
+    const activeRecoveries = db
+      .prepare(
+        "SELECT COUNT(*) as c FROM supply_recoveries WHERE sale_id = ? AND COALESCE(status, 'Posted') != 'Cancelled'"
+      )
+      .get(saleId) as { c: number } | undefined;
+    if (Number(activeRecoveries?.c || 0) > 0) {
+      throw new Error(
+        `Cannot put Sales Invoice "${existing.invoice_number}" on Hold because ${activeRecoveries?.c} Supply Recovery receipt(s) are linked to it.`
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Supply Recovery')) throw err;
+  }
+
+  if (Number(existing.stock_deducted_at_dispatch || 0) === 1) {
+    throw new Error(
+      `Cannot put Sales Invoice "${existing.invoice_number}" on Hold because its stock has already been dispatched in a Supply.`
+    );
+  }
+}
+
+/**
+ * POST /api/sales/:id/hold
+ * Directly moves a posted Sales Invoice to Hold with full stock, ledger, and supply link reversal.
+ */
+salesRouter.post('/:id/hold', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const saleId = Number(req.params.id);
+    const existing = db
+      .prepare('SELECT * FROM sales WHERE id = ?')
+      .get(saleId) as Record<string, unknown> | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Sales invoice not found.' });
+    }
+
+    const existingStatus = String(existing.status || '').trim().toLowerCase();
+    if (existingStatus === 'cancelled') {
+      return res.status(400).json({
+        success: false,
+        error: 'Cancelled invoices are permanently locked and cannot be put on Hold.',
+      });
+    }
+    if (isHeldOrDraftStatus(existingStatus)) {
+      const items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(saleId);
+      return res.json({
+        success: true,
+        message: `Sales invoice ${existing.invoice_number} is already on Hold.`,
+        data: { ...existing, items },
+      });
+    }
+
+    const role = req.user?.role || '';
+    if (role !== 'Super Admin' && role !== 'Administrator') {
+      return res.status(403).json({
+        success: false,
+        error: 'Posted invoices cannot be moved to Hold by non-administrative staff. Please contact a Super Admin or Administrator.',
+      });
+    }
+
+    assertPeriodOpen(String(existing.invoice_date || ''), 'put a posted sales invoice on hold');
+    assertPostedSaleCanTransitionToHold(db, saleId, existing);
+
+    const username = req.user?.username || 'Super Admin';
+    triggerPreChangeBackupIfEnabled(`Hold Posted Sales Invoice ${existing.invoice_number}`, username);
+
+    const holdTx = db.transaction(() => {
+      revertCompletedSaleEffects(saleId);
+      db.prepare(`
+        UPDATE sales
+        SET status = 'held',
+            journal_entry_id = NULL,
+            payment_journal_entry_id = NULL,
+            updated_by = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(username, saleId);
+
+      try {
+        db.prepare(
+          'UPDATE supply_invoice_links SET is_active = 0, updated_at = CURRENT_TIMESTAMP WHERE invoice_id = ?'
+        ).run(saleId);
+      } catch {
+        // ignore if supply_invoice_links is absent
+      }
+
+      db.prepare(`
+        INSERT INTO auth_audit_logs (user_id, username, action, status, ip_address, details)
+        VALUES (?, ?, 'SALE_INVOICE_HELD', 'SUCCESS', ?, ?)
+      `).run(
+        req.user?.id || null,
+        username,
+        req.ip || '',
+        `Moved posted Sales Invoice ${existing.invoice_number} to Hold (Net: Rs. ${existing.net_total})`
+      );
+    });
+
+    holdTx();
+
+    const updated = db
+      .prepare(`
+        SELECT s.*, COALESCE(NULLIF(TRIM(s.customer_name), ''), a.account_name, 'Walk-in Cash Customer') as customer_name
+        FROM sales s
+        LEFT JOIN accounts a ON s.customer_account_id = a.id
+        WHERE s.id = ?
+      `)
+      .get(saleId) as Record<string, unknown>;
+    const items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(saleId);
+
+    const cloudSync = recordCloudMutationCommittedInRoute(res, 'POST', `/api/sales/${saleId}/hold`, {
+      tableName: 'sales',
+      recordId: String(saleId),
+      clientTxId: String(updated.client_request_id || ''),
+    });
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(updated.invoice_date || ''),
+      'Sales Invoice Hold',
+      `Held Posted Sale ${updated.invoice_number} (Rs. ${updated.net_total})`,
+      'sales',
+      saleId,
+      Number(updated.net_total || 0),
+      username
+    );
+
+    return res.json({
+      success: true,
+      message: `Sales invoice ${updated.invoice_number} moved to Hold with stock & accounting reversal.`,
+      cloudSync,
+      sync_status: cloudSync.status,
+      data: { ...updated, items, sync_status: cloudSync.status },
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: msg });
+  }
+});
+
 salesRouter.delete('/:id', handleCancelOrDeleteSale);
 salesRouter.post('/:id/cancel', handleCancelOrDeleteSale);
 
@@ -4281,7 +4953,7 @@ salesRouter.post('/:id/cancel', handleCancelOrDeleteSale);
 salesRouter.get('/returns/list', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
-    const { q, customerId, startDate, endDate } = req.query;
+    const { q, customerId, startDate, endDate, status } = req.query;
 
     let sql = `
       SELECT
@@ -4297,6 +4969,10 @@ salesRouter.get('/returns/list', (req: Request, res: Response) => {
     if (customerId && customerId !== 'All') {
       sql += ' AND sr.customer_account_id = ? ';
       params.push(Number(customerId));
+    }
+    if (status && status !== 'All' && status !== 'all') {
+      sql += ' AND LOWER(TRIM(COALESCE(sr.status, \'completed\'))) = LOWER(TRIM(?)) ';
+      params.push(String(status));
     }
     if (startDate) {
       sql += ' AND sr.return_date >= ? ';
@@ -4315,13 +4991,16 @@ salesRouter.get('/returns/list', (req: Request, res: Response) => {
     sql += ' ORDER BY sr.return_date DESC, sr.id DESC ';
     const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
 
-    const totalRefund = rows.reduce((sum, r) => sum + Number(r.total_refund_amount || 0), 0);
+    const completedRows = rows.filter((r) => String(r.status || 'completed').toLowerCase() === 'completed');
+    const draftRows = rows.filter((r) => String(r.status || '').toLowerCase() === 'draft');
+    const totalRefund = completedRows.reduce((sum, r) => sum + Number(r.total_refund_amount || 0), 0);
 
     res.json({
       success: true,
       count: rows.length,
       summary: {
-        totalReturns: rows.length,
+        totalReturns: completedRows.length,
+        draftCount: draftRows.length,
         totalRefundAmount: round2(totalRefund),
       },
       data: rows,
@@ -4385,31 +5064,74 @@ salesRouter.get('/returns/:id', (req: Request, res: Response) => {
 
 /**
  * POST /api/sales/returns
- * Create a Sales Return against an Original Sales Invoice, restore batch stock, and post Double-Entry reversal
+ * Create a Sales Return (optional original invoice, standalone, catalog item, or other-store batch),
+ * restore/create batch stock when restocked, and post balanced Double-Entry reversal.
  */
-salesRouter.post('/returns', (req: Request, res: Response) => {
-  try {
-    const db = getDatabase();
-    const body = req.body || {};
+/**
+ * Core engine for processing a Sales Return (direct, against original invoice, or other store).
+ * Restores/quarantines batch stock, creates sale_returns & sale_return_items,
+ * posts balanced double-entry accounting reversal, and recalculates account balances.
+ */
+export function executeSaleReturn(
+  db: ReturnType<typeof getDatabase>,
+  body: Record<string, any>,
+  actor?: { userId?: number | null; username?: string },
+  existingReturnId?: number
+): {
+  saleReturnId: number;
+  returnRecord: Record<string, any>;
+  items: Array<Record<string, any>>;
+} {
+  const runner = () => {
+    const requestedStatus = String(body.status || 'completed').trim().toLowerCase();
+    const targetStatus: 'draft' | 'completed' = requestedStatus === 'draft' ? 'draft' : 'completed';
 
-    const tx = db.transaction(() => {
-      const originalSaleId = Number(body.original_sale_id || 0);
-      if (!originalSaleId) {
-        throw new Error('Original Sales Invoice is required for a Sales Return.');
+    let existingReturnRow: Record<string, unknown> | undefined;
+    if (existingReturnId && existingReturnId > 0) {
+      existingReturnRow = db
+        .prepare('SELECT * FROM sale_returns WHERE id = ?')
+        .get(existingReturnId) as Record<string, unknown> | undefined;
+      if (!existingReturnRow) {
+        throw new Error('Sales Return draft not found.');
+      }
+      if (String(existingReturnRow.status || '').toLowerCase() !== 'draft') {
+        throw new Error('Only unposted Draft Sales Returns can be edited or posted.');
+      }
+    }
+
+    const originalSaleIdRaw = Number(body.original_sale_id || 0);
+      const originalSaleId: number | null = originalSaleIdRaw > 0 ? originalSaleIdRaw : null;
+
+      let sale: Record<string, unknown> | undefined;
+      if (originalSaleId !== null) {
+        sale = db
+          .prepare('SELECT * FROM sales WHERE id = ?')
+          .get(originalSaleId) as Record<string, unknown> | undefined;
+        if (!sale || sale.status !== 'completed') {
+          throw new Error('Selected Original Sales Invoice must be a confirmed completed invoice.');
+        }
       }
 
-      const sale = db
-        .prepare('SELECT * FROM sales WHERE id = ?')
-        .get(originalSaleId) as Record<string, unknown> | undefined;
+      const rawReturnSource = String(body.return_source || '').trim();
+      const returnSource: 'invoice' | 'direct' | 'other_store' =
+        rawReturnSource === 'other_store'
+          ? 'other_store'
+          : rawReturnSource === 'direct'
+          ? 'direct'
+          : originalSaleId !== null
+          ? 'invoice'
+          : 'direct';
 
-      if (!sale || sale.status !== 'completed') {
-        throw new Error('Original Sales Invoice must be a confirmed completed invoice.');
-      }
-
-      const returnNumber = String(body.return_number || '').trim() || getNextSaleReturnNumber();
-      const dupCheck = db
-        .prepare('SELECT id FROM sale_returns WHERE LOWER(return_number) = LOWER(?)')
-        .get(returnNumber);
+      const returnNumber =
+        String(body.return_number || existingReturnRow?.return_number || '').trim() ||
+        getNextSaleReturnNumber();
+      const dupCheck = existingReturnId
+        ? db
+            .prepare('SELECT id FROM sale_returns WHERE LOWER(return_number) = LOWER(?) AND id != ?')
+            .get(returnNumber, existingReturnId)
+        : db
+            .prepare('SELECT id FROM sale_returns WHERE LOWER(return_number) = LOWER(?)')
+            .get(returnNumber);
       if (dupCheck) {
         throw new Error(`Duplicate Sales Return Number "${returnNumber}" is not allowed.`);
       }
@@ -4418,8 +5140,16 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
       assertPeriodOpen(returnDate, 'record a sales return');
       const refundMode = ['Account Adjustment', 'Cash Refund', 'Bank Refund'].includes(String(body.refund_mode))
         ? String(body.refund_mode)
-        : 'Account Adjustment';
-      const returnReason = String(body.return_reason || 'Customer medicine return').trim();
+        : body.customer_account_id || sale?.customer_account_id
+        ? 'Account Adjustment'
+        : 'Cash Refund';
+      const returnReason = String(
+        body.return_reason ||
+          (returnSource === 'other_store'
+            ? 'Customer return (other medical store)'
+            : 'Customer medicine return')
+      ).trim();
+      const remarks = String(body.remarks || '').trim();
 
       const rawItems = Array.isArray(body.items) ? body.items : [];
       if (rawItems.length === 0) {
@@ -4432,8 +5162,8 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
       let gstAdjustmentAmount = 0;
 
       interface ProcessedReturnItem {
-        originalSaleItemId: number;
-        itemId: number;
+        originalSaleItemId: number | null;
+        itemId: number | null;
         variantId: number | null;
         variantCode: string | null;
         variantName: string | null;
@@ -4444,6 +5174,7 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
         packing: string;
         unitsPerPack: number;
         stripsPerBox: number;
+        unitsPerStrip: number;
         batchNumber: string;
         expiryDate: string;
         soldPackQty: number;
@@ -4456,59 +5187,156 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
         returnedUnits: number;
         returnRate: number;
         looseReturnRate: number;
+        costPricePerUnit: number;
         discount1Percent: number;
         discount2Percent: number;
         netRate: number;
         discountPercent: number;
         discountAmount: number;
+        taxMode: ItemTaxMode;
+        taxType: ItemTaxType;
+        taxValue: number;
         taxPercent: number;
+        taxBaseAmount: number;
+        furtherTaxPercent: number;
+        furtherTaxAmount: number;
         taxAmount: number;
         lineTotal: number;
         reason: string;
+        restockStatus: 'restocked' | 'quarantine_damaged' | 'expired_disposed';
+        retailPriceRef: number;
+        wholesalePriceRef: number;
+        tradePriceRef: number;
+        minStock: number;
       }
 
       const processedItems: ProcessedReturnItem[] = [];
 
       for (const rItem of rawItems) {
-        const origItemId = Number(rItem.original_sale_item_id || 0);
-        const origLine = db
-          .prepare('SELECT * FROM sale_items WHERE id = ? AND sale_id = ?')
-          .get(origItemId, originalSaleId) as Record<string, unknown> | undefined;
-
-        if (!origLine) {
-          throw new Error(`Invalid original sale line item ID ${origItemId}.`);
+        const origItemIdRaw = Number(rItem.original_sale_item_id || 0);
+        let origLine: Record<string, unknown> | undefined;
+        if (origItemIdRaw > 0 && originalSaleId !== null) {
+          origLine = db
+            .prepare('SELECT * FROM sale_items WHERE id = ? AND sale_id = ?')
+            .get(origItemIdRaw, originalSaleId) as Record<string, unknown> | undefined;
         }
+        const origItemId: number | null = origLine ? origItemIdRaw : null;
 
-        const parsed = parsePacking(String(origLine.packing || '1x1'));
-        const unitsPerPack = Math.max(1, Number(origLine.units_per_pack || parsed.unitsPerPack));
-        const returnPackQty = round2(Math.max(0, Number(rItem.return_pack_qty || 0)));
-        const returnBonusQty = round2(Math.max(0, Number(rItem.return_bonus_qty || 0)));
-        const returnLooseQty = round2(Math.max(0, Number(rItem.return_loose_qty || 0)));
+        const rawItemId = Number(rItem.item_id || origLine?.item_id || 0);
+        let itemRow: Record<string, unknown> | undefined;
+        if (rawItemId > 0) {
+          itemRow = db
+            .prepare('SELECT * FROM items WHERE id = ?')
+            .get(rawItemId) as Record<string, unknown> | undefined;
+        } else if (rItem.item_code && String(rItem.item_code).trim()) {
+          itemRow = db
+            .prepare('SELECT * FROM items WHERE LOWER(item_code) = LOWER(?) LIMIT 1')
+            .get(String(rItem.item_code).trim()) as Record<string, unknown> | undefined;
+        }
+        const itemId: number | null = itemRow ? Number(itemRow.id) : null;
+
+        const packingStr = String(
+          rItem.packing || origLine?.packing || itemRow?.packing || '1x1'
+        ).trim() || '1x1';
+        const parsed = parsePacking(packingStr);
+        const unitsPerPack = Math.max(
+          1,
+          Number(rItem.units_per_pack || origLine?.units_per_pack || itemRow?.units_per_pack || parsed.unitsPerPack || 1)
+        );
+        const stripsPerBox = Math.max(1, Number(itemRow?.strips_per_box || parsed.stripsPerBox || 1));
+        const unitsPerStrip = Math.max(1, Number(itemRow?.units_per_strip || parsed.unitsPerStrip || 1));
+
+        const returnPackQty = round2(Math.max(0, Number(rItem.return_pack_qty ?? rItem.quantity ?? 0)));
+        const returnBonusQty = round2(Math.max(0, Number(rItem.return_bonus_qty ?? rItem.bonus_quantity ?? 0)));
+        const returnLooseQty = round2(Math.max(0, Number(rItem.return_loose_qty ?? rItem.loose_quantity ?? 0)));
         const returnedUnits = round2((returnPackQty + returnBonusQty) * unitsPerPack + returnLooseQty);
 
         if (returnedUnits <= 0) continue;
 
-        const soldTotalUnits = round2(Number(origLine.total_units || 0));
-        const alreadyReturnedUnits = round2(Number(origLine.returned_total_units || 0));
-        const eligibleUnits = round2(soldTotalUnits - alreadyReturnedUnits);
+        const itemName = String(
+          rItem.item_name || origLine?.item_name || itemRow?.item_name || ''
+        ).trim();
+        if (!itemName) continue;
 
-        if (returnedUnits > eligibleUnits) {
-          throw new Error(
-            `Cannot return ${returnedUnits} units of "${origLine.item_name}" (Batch ${origLine.batch_number}). Eligible remaining sold units: ${eligibleUnits}.`
-          );
+        const itemCode = String(
+          rItem.item_code || origLine?.item_code || itemRow?.item_code || 'EXT-ITEM'
+        ).trim();
+        const companyName = String(
+          rItem.company_name || origLine?.company_name || itemRow?.company_name || ''
+        ).trim();
+
+        const soldTotalUnits = origLine ? round2(Number(origLine.total_units || 0)) : 0;
+
+        // If strictly enforcing original invoice cap (only when explicitly requested)
+        if (origLine && body.enforce_invoice_limit === true) {
+          const alreadyReturnedUnits = round2(Number(origLine.returned_total_units || 0));
+          const eligibleUnits = round2(soldTotalUnits - alreadyReturnedUnits);
+          if (returnedUnits > eligibleUnits) {
+            throw new Error(
+              `Cannot return ${returnedUnits} units of "${itemName}". Eligible remaining sold units: ${eligibleUnits}.`
+            );
+          }
         }
 
-        const returnRate = round2(Number(rItem.return_rate ?? origLine.unit_price));
-        const looseReturnRate = round2(Number(rItem.loose_return_rate ?? origLine.loose_rate ?? returnRate / unitsPerPack));
+        const variantId =
+          rItem.variant_id !== undefined && rItem.variant_id !== null && Number(rItem.variant_id) > 0
+            ? Number(rItem.variant_id)
+            : origLine?.variant_id
+            ? Number(origLine.variant_id)
+            : null;
+        const variantCode = variantId
+          ? String(rItem.variant_code || origLine?.variant_code || '').trim() || null
+          : null;
+        const variantName = variantId
+          ? String(rItem.variant_name || origLine?.variant_name || '').trim() || null
+          : null;
+
+        const rawInventoryId = Number(rItem.inventory_id || origLine?.inventory_id || 0);
+        const inventoryId: number | null = rawInventoryId > 0 ? rawInventoryId : null;
+
+        const batchNumber =
+          String(rItem.batch_number || origLine?.batch_number || '').trim() ||
+          `RET-${returnNumber.slice(-6)}`;
+        const expiryDate = String(rItem.expiry_date || origLine?.expiry_date || '').trim() || '';
+
+        const defaultPackRate = Number(
+          origLine?.unit_price ?? itemRow?.retail_price ?? itemRow?.trade_price ?? 0
+        );
+        const returnRate = round2(Math.max(0, Number(rItem.return_rate ?? rItem.unit_price ?? defaultPackRate)));
+        const looseReturnRate = round2(
+          Math.max(
+            0,
+            Number(
+              rItem.loose_return_rate ??
+                rItem.loose_rate ??
+                origLine?.loose_rate ??
+                returnRate / unitsPerPack
+            )
+          )
+        );
         const lineGross = round2(returnPackQty * returnRate + returnLooseQty * looseReturnRate);
 
-        const origSeq = resolveLineSequentialDiscounts(origLine as any, returnRate);
+        const origSeq = origLine
+          ? resolveLineSequentialDiscounts(origLine as any, returnRate)
+          : { discount_1_percent: 0, discount_2_percent: 0 };
+
+        const reqDisc1 =
+          rItem.discount_1_percent !== undefined
+            ? clampDiscountPercent(rItem.discount_1_percent)
+            : rItem.discount_percent !== undefined
+            ? clampDiscountPercent(rItem.discount_percent)
+            : origSeq.discount_1_percent;
+        const reqDisc2 =
+          rItem.discount_2_percent !== undefined
+            ? clampDiscountPercent(rItem.discount_2_percent)
+            : origSeq.discount_2_percent;
+
         const retSeq = calculateSequentialLineDiscount({
           originalRate: returnRate,
           looseRate: looseReturnRate,
           grossAmount: lineGross,
-          discount1Percent: origSeq.discount_1_percent,
-          discount2Percent: origSeq.discount_2_percent,
+          discount1Percent: reqDisc1,
+          discount2Percent: reqDisc2,
         });
         const discount1Percent = retSeq.discount_1_percent;
         const discount2Percent = retSeq.discount_2_percent;
@@ -4516,22 +5344,75 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
         const discountPercent = retSeq.effective_discount_percent;
         const lineDiscount = retSeq.discount_amount;
         const lineTaxable = round2(Math.max(0, lineGross - lineDiscount));
-        const origTaxCfg = resolveItemTaxConfig({
-          tax_type: origLine.tax_type as string | undefined,
-          tax_value: (origLine.tax_value ?? origLine.tax_percent ?? 0) as number,
-          tax_percent: (origLine.tax_percent ?? 0) as number,
+
+        const taxCfg = resolveItemTaxConfig({
+          tax_mode: (rItem.tax_mode ?? origLine?.tax_mode ?? itemRow?.tax_mode) as string | undefined,
+          tax_type: (rItem.tax_type ?? origLine?.tax_type ?? itemRow?.tax_type) as string | undefined,
+          tax_value: (rItem.tax_value ?? origLine?.tax_value ?? itemRow?.tax_value ?? rItem.tax_percent ?? origLine?.tax_percent ?? itemRow?.tax_percent ?? 0) as number,
+          tax_percent: (rItem.tax_percent ?? origLine?.tax_percent ?? itemRow?.tax_percent ?? 0) as number,
+          further_tax_percent: (rItem.further_tax_percent ?? origLine?.further_tax_percent ?? itemRow?.further_tax_percent ?? 0) as number,
         });
-        const taxPercent = origTaxCfg.tax_percent;
-        const lineTax = calculateLineTax({
+        const taxPercent = taxCfg.tax_percent;
+        const retTaxBreakdown = calculateLineTaxBreakdown({
           grossAmount: lineGross,
           quantity: returnPackQty,
+          bonusQuantity: returnBonusQty,
           looseQuantity: returnLooseQty,
           unitsPerPack,
-          taxType: origTaxCfg.tax_type,
-          taxValue: origTaxCfg.tax_value,
-          taxPercent: origTaxCfg.tax_percent,
+          discountAmount: lineDiscount,
+          retailPrice: Number(itemRow?.retail_price || 0),
+          tradePrice: Number(itemRow?.trade_price || 0),
+          purchasePrice: Number(itemRow?.purchase_price || 0),
+          taxMode: taxCfg.tax_mode,
+          taxType: taxCfg.tax_type,
+          taxValue: taxCfg.tax_value,
+          taxPercent: taxCfg.tax_percent,
+          furtherTaxPercent: taxCfg.further_tax_percent,
+          isUnregisteredBuyer: false,
         });
-        const lineTotal = round2(lineGross + lineTax - lineDiscount);
+        const lineTax = retTaxBreakdown.salesTax;
+        const lineTotal = round2(Math.max(0, lineGross + lineTax - lineDiscount));
+
+        const rawRestock = String(rItem.restock_status || 'restocked').trim().toLowerCase();
+        const restockStatus: 'restocked' | 'quarantine_damaged' | 'expired_disposed' =
+          rawRestock === 'quarantine_damaged' || rawRestock === 'quarantined' || rawRestock === 'damaged'
+            ? 'quarantine_damaged'
+            : rawRestock === 'expired_disposed' || rawRestock === 'expired'
+            ? 'expired_disposed'
+            : 'restocked';
+
+        // Resolve unit cost for inventory valuation & COGS reversal
+        let costPricePerUnit = Number(rItem.cost_price_per_unit || 0);
+        if (costPricePerUnit <= 0 && origLine) {
+          costPricePerUnit = Number(origLine.cost_price_per_unit || 0);
+        }
+        if (costPricePerUnit <= 0 && inventoryId) {
+          const invCost = db
+            .prepare('SELECT pack_cost, cost_price, units_per_pack FROM inventory WHERE id = ?')
+            .get(inventoryId) as { pack_cost?: number; cost_price?: number; units_per_pack?: number } | undefined;
+          if (invCost) {
+            const pCost = Number(invCost.pack_cost || invCost.cost_price || 0);
+            costPricePerUnit = round6(pCost / Math.max(1, Number(invCost.units_per_pack || unitsPerPack)));
+          }
+        }
+        if (costPricePerUnit <= 0 && itemId) {
+          const batchCost = db
+            .prepare(
+              'SELECT pack_cost, cost_price, units_per_pack FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND batch_number = ? LIMIT 1'
+            )
+            .get(itemId, variantId || 0, batchNumber) as
+            | { pack_cost?: number; cost_price?: number; units_per_pack?: number }
+            | undefined;
+          if (batchCost) {
+            const pCost = Number(batchCost.pack_cost || batchCost.cost_price || 0);
+            costPricePerUnit = round6(pCost / Math.max(1, Number(batchCost.units_per_pack || unitsPerPack)));
+          } else if (itemRow) {
+            const pCost = Number(itemRow.purchase_price || 0);
+            if (pCost > 0) {
+              costPricePerUnit = round6(pCost / unitsPerPack);
+            }
+          }
+        }
 
         grossReturnAmount = round2(grossReturnAmount + lineGross);
         returnDiscountAmount = round2(returnDiscountAmount + lineDiscount);
@@ -4540,22 +5421,23 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
 
         processedItems.push({
           originalSaleItemId: origItemId,
-          itemId: Number(origLine.item_id),
-          variantId: origLine.variant_id ? Number(origLine.variant_id) : null,
-          variantCode: origLine.variant_id ? (String(origLine.variant_code || '').trim() || null) : null,
-          variantName: origLine.variant_id ? (String(origLine.variant_name || '').trim() || null) : null,
-          inventoryId: origLine.inventory_id ? Number(origLine.inventory_id) : null,
-          itemCode: String(origLine.item_code),
-          companyName: String(origLine.company_name || ''),
-          itemName: String(origLine.item_name),
-          packing: String(origLine.packing || '1x1'),
+          itemId,
+          variantId,
+          variantCode,
+          variantName,
+          inventoryId,
+          itemCode,
+          companyName,
+          itemName,
+          packing: packingStr,
           unitsPerPack,
-          stripsPerBox: parsed.stripsPerBox,
-          batchNumber: String(origLine.batch_number),
-          expiryDate: String(origLine.expiry_date),
-          soldPackQty: round2(Number(origLine.quantity || 0)),
-          soldBonusQty: round2(Number(origLine.bonus_quantity || 0)),
-          soldLooseQty: round2(Number(origLine.loose_quantity || 0)),
+          stripsPerBox,
+          unitsPerStrip,
+          batchNumber,
+          expiryDate,
+          soldPackQty: origLine ? round2(Number(origLine.quantity || 0)) : 0,
+          soldBonusQty: origLine ? round2(Number(origLine.bonus_quantity || 0)) : 0,
+          soldLooseQty: origLine ? round2(Number(origLine.loose_quantity || 0)) : 0,
           soldTotalUnits,
           returnPackQty,
           returnBonusQty,
@@ -4563,32 +5445,66 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
           returnedUnits,
           returnRate,
           looseReturnRate,
+          costPricePerUnit: round6(costPricePerUnit),
           discount1Percent,
           discount2Percent,
           netRate,
           discountPercent,
           discountAmount: lineDiscount,
+          taxMode: taxCfg.tax_mode,
+          taxType: taxCfg.tax_type,
+          taxValue: taxCfg.tax_value,
           taxPercent,
+          taxBaseAmount: retTaxBreakdown.taxBase,
+          furtherTaxPercent: taxCfg.further_tax_percent,
+          furtherTaxAmount: retTaxBreakdown.furtherTax,
           taxAmount: lineTax,
           lineTotal,
           reason: String(rItem.return_reason || returnReason),
+          restockStatus,
+          retailPriceRef: round2(Number(itemRow?.retail_price || returnRate)),
+          wholesalePriceRef: round2(Number(itemRow?.wholesale_price || returnRate)),
+          tradePriceRef: round2(Number(itemRow?.trade_price || returnRate)),
+          minStock: Number(itemRow?.minimum_stock || 0),
         });
       }
 
       if (processedItems.length === 0) {
-        throw new Error('Please enter a return quantity greater than 0 for at least one sold item.');
+        throw new Error('Please enter a return quantity greater than 0 for at least one item.');
       }
 
-      // Proportional invoice-level discount adjustment if original sale had an invoice discount
-      const origInvoiceDiscPercent = round2(Number(sale.invoice_discount_percent || 0));
-      if (origInvoiceDiscPercent > 0) {
-        const extraInvDisc = round2((taxableReturnAmount * origInvoiceDiscPercent) / 100);
+      // Optional / proportional invoice-level discount adjustment
+      const invDiscPercent =
+        body.invoice_discount_percent !== undefined
+          ? clampDiscountPercent(body.invoice_discount_percent)
+          : sale
+          ? round2(Number(sale.invoice_discount_percent || 0))
+          : 0;
+      const explicitExtraDisc = round2(Math.max(0, Number(body.extra_discount_amount || 0)));
+
+      if (invDiscPercent > 0) {
+        const extraInvDisc = round2((taxableReturnAmount * invDiscPercent) / 100);
         returnDiscountAmount = round2(returnDiscountAmount + extraInvDisc);
+        taxableReturnAmount = round2(Math.max(0, grossReturnAmount - returnDiscountAmount));
+      } else if (explicitExtraDisc > 0) {
+        returnDiscountAmount = round2(returnDiscountAmount + explicitExtraDisc);
         taxableReturnAmount = round2(Math.max(0, grossReturnAmount - returnDiscountAmount));
       }
 
-      // Proportional Advance Tax reversal if original sale had Advance Tax
-      const origAdvTaxRate = Number(sale.advance_tax_applicable) ? round2(Number(sale.advance_tax_rate || 0)) : 0;
+      // Advance Tax reversal if enabled on payload or original sale
+      const advTaxApplicable =
+        body.advance_tax_applicable !== undefined
+          ? Boolean(body.advance_tax_applicable)
+          : Boolean(sale?.advance_tax_applicable);
+      const advTaxRate = advTaxApplicable
+        ? round2(
+            Number(
+              body.advance_tax_rate !== undefined
+                ? body.advance_tax_rate
+                : sale?.advance_tax_rate || 0
+            )
+          )
+        : 0;
       const returnTaxSettings = db
         .prepare('SELECT calculation_basis FROM advance_tax_settings ORDER BY id DESC LIMIT 1')
         .get() as { calculation_basis?: string } | undefined;
@@ -4598,11 +5514,24 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
       else if (returnTaxBasis === 'gross_amount') advReturnBase = grossReturnAmount;
 
       const advanceTaxAdjustmentAmount =
-        origAdvTaxRate > 0 ? round2((advReturnBase * origAdvTaxRate) / 100) : 0;
+        advTaxRate > 0 ? round2((advReturnBase * advTaxRate) / 100) : 0;
 
-      const totalRefundAmount = round2(taxableReturnAmount + gstAdjustmentAmount + advanceTaxAdjustmentAmount);
+      const totalRefundAmount = round2(
+        Math.max(0, taxableReturnAmount + gstAdjustmentAmount + advanceTaxAdjustmentAmount)
+      );
 
-      const customerAccountId = Number(sale.customer_account_id || getSystemAccountId('CUS-1001'));
+      // Resolve customer account (Payload -> Original Sale -> Walk-in CUS-1001)
+      let customerAccountId = Number(body.customer_account_id || sale?.customer_account_id || 0);
+      if (customerAccountId <= 0) {
+        customerAccountId = getSystemAccountId('CUS-1001');
+      }
+      const customerAccount = db
+        .prepare('SELECT id, account_name FROM accounts WHERE id = ?')
+        .get(customerAccountId) as { id: number; account_name: string } | undefined;
+      const resolvedCustomerName = String(
+        body.customer_name || customerAccount?.account_name || sale?.customer_name || 'Walk-in Cash Customer'
+      ).trim();
+
       let refundAccountId: number | null = body.refund_account_id ? Number(body.refund_account_id) : null;
       if (refundMode === 'Cash Refund' && !refundAccountId) {
         refundAccountId = getSystemAccountId('FIN-1010');
@@ -4610,33 +5539,88 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
         refundAccountId = getSystemAccountId('FIN-1021');
       }
 
-      const srInsert = db.prepare(`
-        INSERT INTO sale_returns (
-          return_number, return_date, original_sale_id, original_invoice_number,
-          customer_account_id, customer_name, refund_mode, refund_account_id,
-          gross_return_amount, return_discount_amount, taxable_return_amount,
-          gst_adjustment_amount, advance_tax_adjustment_amount, total_refund_amount,
-          return_reason, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed')
-      `).run(
-        returnNumber,
-        returnDate,
-        originalSaleId,
-        String(sale.invoice_number),
-        customerAccountId,
-        String(sale.customer_name || 'Walk-in Cash Customer'),
-        refundMode,
-        refundAccountId,
-        grossReturnAmount,
-        returnDiscountAmount,
-        taxableReturnAmount,
-        gstAdjustmentAmount,
-        advanceTaxAdjustmentAmount,
-        totalRefundAmount,
-        returnReason
-      );
+      const origInvoiceNumberStr = sale
+        ? String(sale.invoice_number)
+        : String(body.original_invoice_number || '').trim();
 
-      const saleReturnId = Number(srInsert.lastInsertRowid);
+      let saleReturnId = existingReturnId ? Number(existingReturnId) : 0;
+      if (saleReturnId > 0) {
+        db.prepare(`
+          UPDATE sale_returns
+          SET return_number = ?,
+              return_date = ?,
+              original_sale_id = ?,
+              original_invoice_number = ?,
+              return_source = ?,
+              customer_account_id = ?,
+              customer_name = ?,
+              refund_mode = ?,
+              refund_account_id = ?,
+              gross_return_amount = ?,
+              return_discount_amount = ?,
+              taxable_return_amount = ?,
+              gst_adjustment_amount = ?,
+              advance_tax_adjustment_amount = ?,
+              total_refund_amount = ?,
+              return_reason = ?,
+              remarks = ?,
+              status = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(
+          returnNumber,
+          returnDate,
+          originalSaleId,
+          origInvoiceNumberStr,
+          returnSource,
+          customerAccountId,
+          resolvedCustomerName,
+          refundMode,
+          refundAccountId,
+          grossReturnAmount,
+          returnDiscountAmount,
+          taxableReturnAmount,
+          gstAdjustmentAmount,
+          advanceTaxAdjustmentAmount,
+          totalRefundAmount,
+          returnReason,
+          remarks,
+          targetStatus,
+          saleReturnId
+        );
+        db.prepare('DELETE FROM sale_return_items WHERE sale_return_id = ?').run(saleReturnId);
+      } else {
+        const srInsert = db.prepare(`
+          INSERT INTO sale_returns (
+            return_number, return_date, original_sale_id, original_invoice_number, return_source,
+            customer_account_id, customer_name, refund_mode, refund_account_id,
+            gross_return_amount, return_discount_amount, taxable_return_amount,
+            gst_adjustment_amount, advance_tax_adjustment_amount, total_refund_amount,
+            return_reason, remarks, status, created_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          returnNumber,
+          returnDate,
+          originalSaleId,
+          origInvoiceNumberStr,
+          returnSource,
+          customerAccountId,
+          resolvedCustomerName,
+          refundMode,
+          refundAccountId,
+          grossReturnAmount,
+          returnDiscountAmount,
+          taxableReturnAmount,
+          gstAdjustmentAmount,
+          advanceTaxAdjustmentAmount,
+          totalRefundAmount,
+          returnReason,
+          remarks,
+          targetStatus,
+          actor?.username || 'Super Admin'
+        );
+        saleReturnId = Number(srInsert.lastInsertRowid);
+      }
 
       const insertReturnItemStmt = db.prepare(`
         INSERT INTO sale_return_items (
@@ -4645,17 +5629,240 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
           item_code, company_name, item_name, packing, units_per_pack,
           batch_number, expiry_date, sold_pack_qty, sold_bonus_qty, sold_loose_qty, sold_total_units,
           return_pack_qty, return_bonus_qty, return_loose_qty, returned_units,
-          return_rate, loose_return_rate, discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount,
-          tax_percent, tax_amount, line_total, return_reason, restock_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'restocked')
+          return_rate, loose_return_rate, cost_price_per_unit,
+          discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount,
+          tax_mode, tax_type, tax_value, tax_percent, tax_base_amount, further_tax_percent, further_tax_amount, tax_amount, line_total, return_reason, restock_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
+      let totalCostReversed = 0;
+
       for (const pItem of processedItems) {
+        let resolvedInvId: number | null = pItem.inventoryId;
+
+        if (targetStatus === 'completed' && pItem.itemId && pItem.restockStatus === 'restocked') {
+          let invRow = pItem.inventoryId
+            ? (db.prepare('SELECT * FROM inventory WHERE id = ?').get(pItem.inventoryId) as
+                | Record<string, unknown>
+                | undefined)
+            : undefined;
+          if (!invRow) {
+            invRow = db
+              .prepare(
+                'SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND LOWER(batch_number) = LOWER(?)'
+              )
+              .get(pItem.itemId, pItem.variantId || 0, pItem.batchNumber) as
+              | Record<string, unknown>
+              | undefined;
+          }
+
+          const packRestored = round2(pItem.returnedUnits / pItem.unitsPerPack);
+
+          if (invRow) {
+            resolvedInvId = Number(invRow.id);
+            const newSoldQty = round2(Math.max(0, Number(invRow.sold_qty || 0) - packRestored));
+            const newSalesReturnQty = round2(Number(invRow.sales_return_qty || 0) + packRestored);
+            const newTotalUnits = round2(Number(invRow.total_stock_units || 0) + pItem.returnedUnits);
+            const newPackQty = round2(newTotalUnits / pItem.unitsPerPack);
+            const newStripQty = round2(newPackQty * pItem.stripsPerBox);
+            const newLooseQty = round2(newTotalUnits % pItem.unitsPerPack);
+            const invExpiry = pItem.expiryDate || String(invRow.expiry_date || '');
+            const batchStatus = computeBatchStatus(newPackQty, invExpiry, pItem.minStock);
+
+            db.prepare(`
+              UPDATE inventory
+              SET sold_qty = ?,
+                  sales_return_qty = ?,
+                  current_pack_qty = ?,
+                  current_strip_qty = ?,
+                  current_loose_qty = ?,
+                  total_stock_units = ?,
+                  status = ?,
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(
+              newSoldQty,
+              newSalesReturnQty,
+              newPackQty,
+              newStripQty,
+              newLooseQty,
+              newTotalUnits,
+              batchStatus,
+              resolvedInvId
+            );
+
+            recordBatchStockMovement({
+              movementDate: returnDate,
+              itemId: pItem.itemId,
+              variantId: pItem.variantId,
+              variantCode: pItem.variantCode,
+              variantName: pItem.variantName,
+              itemCode: pItem.itemCode,
+              itemName: pItem.itemName,
+              companyName: pItem.companyName,
+              inventoryId: resolvedInvId,
+              batchNumber: String(invRow.batch_number || pItem.batchNumber),
+              expiryDate: invExpiry,
+              purchaseDate: String(invRow.purchase_date || returnDate),
+              movementType: 'RETURN_IN_SALEABLE',
+              referenceType: 'SALE_RETURN',
+              referenceId: saleReturnId,
+              referenceNumber: returnNumber,
+              partyAccountId: customerAccountId,
+              partyName: resolvedCustomerName,
+              quantityPacks: packRestored,
+              bonusPacks: pItem.returnBonusQty,
+              totalUnits: pItem.returnedUnits,
+              balanceAfterPacks: newPackQty,
+              remarks:
+                returnSource === 'other_store'
+                  ? `Sales Return ${returnNumber} (Other Store)`
+                  : `Sales Return ${returnNumber}`,
+            });
+          } else {
+            // Batch doesn't exist in inventory (e.g., returned from another medical store): create batch
+            const newPackQty = round2(pItem.returnedUnits / pItem.unitsPerPack);
+            const newStripQty = round2(newPackQty * pItem.stripsPerBox);
+            const newLooseQty = round2(pItem.returnedUnits % pItem.unitsPerPack);
+            const fallbackExpiry = pItem.expiryDate || `${Number(returnDate.slice(0, 4)) + 2}${returnDate.slice(4)}`;
+            const packCostVal = round2(pItem.costPricePerUnit * pItem.unitsPerPack);
+            const batchStatus = computeBatchStatus(newPackQty, fallbackExpiry, pItem.minStock);
+
+            const invIns = db
+              .prepare(`
+                INSERT INTO inventory (
+                  item_id, variant_id, variant_key, batch_number, expiry_date,
+                  packing, strips_per_box, units_per_strip, units_per_pack,
+                  cost_price, trade_price, wholesale_price, retail_price,
+                  pack_cost, pack_retail,
+                  purchased_qty, bonus_qty, returned_qty, sold_qty, sales_return_qty,
+                  current_pack_qty, current_strip_qty, current_loose_qty, total_stock_units,
+                  supplier_name, purchase_date, purchase_invoice_number, status, batch_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active')
+              `)
+              .run(
+                pItem.itemId,
+                pItem.variantId || null,
+                pItem.variantId || 0,
+                pItem.batchNumber,
+                fallbackExpiry,
+                pItem.packing,
+                pItem.stripsPerBox,
+                pItem.unitsPerStrip,
+                pItem.unitsPerPack,
+                packCostVal,
+                pItem.tradePriceRef,
+                pItem.wholesalePriceRef,
+                pItem.retailPriceRef,
+                packCostVal,
+                pItem.retailPriceRef,
+                packRestored,
+                newPackQty,
+                newStripQty,
+                newLooseQty,
+                pItem.returnedUnits,
+                returnSource === 'other_store' ? 'Other Medical Store Return' : 'Direct Customer Return',
+                returnDate,
+                returnNumber,
+                batchStatus
+              );
+            resolvedInvId = Number(invIns.lastInsertRowid);
+
+            recordBatchStockMovement({
+              movementDate: returnDate,
+              itemId: pItem.itemId,
+              variantId: pItem.variantId,
+              variantCode: pItem.variantCode,
+              variantName: pItem.variantName,
+              itemCode: pItem.itemCode,
+              itemName: pItem.itemName,
+              companyName: pItem.companyName,
+              inventoryId: resolvedInvId,
+              batchNumber: pItem.batchNumber,
+              expiryDate: fallbackExpiry,
+              purchaseDate: returnDate,
+              movementType: 'RETURN_IN_SALEABLE',
+              referenceType: 'SALE_RETURN',
+              referenceId: saleReturnId,
+              referenceNumber: returnNumber,
+              partyAccountId: customerAccountId,
+              partyName: resolvedCustomerName,
+              quantityPacks: packRestored,
+              bonusPacks: pItem.returnBonusQty,
+              totalUnits: pItem.returnedUnits,
+              balanceAfterPacks: newPackQty,
+              remarks: `Other-Store / Direct Sales Return Batch Created (${returnNumber})`,
+            });
+          }
+
+          if (pItem.costPricePerUnit > 0) {
+            totalCostReversed = round2(totalCostReversed + pItem.returnedUnits * pItem.costPricePerUnit);
+          }
+        } else if (targetStatus === 'completed' && pItem.itemId && (pItem.restockStatus === 'quarantine_damaged' || pItem.restockStatus === 'expired_disposed')) {
+          let invRow = pItem.inventoryId
+            ? (db.prepare('SELECT * FROM inventory WHERE id = ?').get(pItem.inventoryId) as
+                | Record<string, unknown>
+                | undefined)
+            : undefined;
+          if (!invRow) {
+            invRow = db
+              .prepare(
+                'SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND LOWER(batch_number) = LOWER(?)'
+              )
+              .get(pItem.itemId, pItem.variantId || 0, pItem.batchNumber) as
+              | Record<string, unknown>
+              | undefined;
+          }
+
+          const packQuarantined = round2(pItem.returnedUnits / pItem.unitsPerPack);
+          if (invRow) {
+            resolvedInvId = Number(invRow.id);
+            const newSalesReturnQty = round2(Number(invRow.sales_return_qty || 0) + packQuarantined);
+            const newDamagedQty = round2(Number(invRow.damaged_pack_qty || 0) + packQuarantined);
+            db.prepare(`
+              UPDATE inventory
+              SET sales_return_qty = ?,
+                  damaged_pack_qty = ?,
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(newSalesReturnQty, newDamagedQty, resolvedInvId);
+
+            recordBatchStockMovement({
+              movementDate: returnDate,
+              itemId: pItem.itemId,
+              variantId: pItem.variantId,
+              variantCode: pItem.variantCode,
+              variantName: pItem.variantName,
+              itemCode: pItem.itemCode,
+              itemName: pItem.itemName,
+              companyName: pItem.companyName,
+              inventoryId: resolvedInvId,
+              batchNumber: String(invRow.batch_number || pItem.batchNumber),
+              expiryDate: pItem.expiryDate || String(invRow.expiry_date || ''),
+              purchaseDate: String(invRow.purchase_date || returnDate),
+              movementType: 'RETURN_DAMAGED',
+              referenceType: 'SALE_RETURN',
+              referenceId: saleReturnId,
+              referenceNumber: returnNumber,
+              partyAccountId: customerAccountId,
+              partyName: resolvedCustomerName,
+              quantityPacks: packQuarantined,
+              bonusPacks: pItem.returnBonusQty,
+              totalUnits: pItem.returnedUnits,
+              balanceAfterPacks: round2(Number(invRow.current_pack_qty || 0)),
+              remarks:
+                pItem.restockStatus === 'expired_disposed'
+                  ? `Expired Sales Return ${returnNumber} (Not Restocked to Saleable Stock)`
+                  : `Damaged Sales Return ${returnNumber} (Quarantined)`,
+            });
+          }
+        }
+
         insertReturnItemStmt.run(
           saleReturnId,
           pItem.originalSaleItemId,
           pItem.itemId,
-          pItem.inventoryId,
+          resolvedInvId,
           pItem.variantId || null,
           pItem.variantCode || null,
           pItem.variantName || null,
@@ -4676,124 +5883,48 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
           pItem.returnedUnits,
           pItem.returnRate,
           pItem.looseReturnRate,
+          pItem.costPricePerUnit,
           pItem.discount1Percent,
           pItem.discount2Percent,
           pItem.netRate,
           pItem.discountPercent,
           pItem.discountAmount,
+          pItem.taxMode,
+          pItem.taxType,
+          pItem.taxValue,
           pItem.taxPercent,
+          pItem.taxBaseAmount,
+          pItem.furtherTaxPercent,
+          pItem.furtherTaxAmount,
           pItem.taxAmount,
           pItem.lineTotal,
-          pItem.reason
+          pItem.reason,
+          pItem.restockStatus
         );
 
-        // Update returned counters on original sale_items row
-        db.prepare(`
-          UPDATE sale_items
-          SET returned_pack_qty = ROUND(returned_pack_qty + ?, 2),
-              returned_loose_qty = ROUND(returned_loose_qty + ?, 2),
-              returned_total_units = ROUND(returned_total_units + ?, 2)
-          WHERE id = ?
-        `).run(pItem.returnPackQty, pItem.returnLooseQty, pItem.returnedUnits, pItem.originalSaleItemId);
-
-        // Restore stock to the original batch in inventory (variant-isolated)
-        let invRow = pItem.inventoryId
-          ? (db.prepare('SELECT * FROM inventory WHERE id = ?').get(pItem.inventoryId) as Record<string, unknown> | undefined)
-          : undefined;
-        if (!invRow) {
-          invRow = db
-            .prepare('SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND batch_number = ?')
-            .get(pItem.itemId, pItem.variantId || 0, pItem.batchNumber) as Record<string, unknown> | undefined;
-        }
-
-        if (invRow) {
-          const packRestored = round2(pItem.returnedUnits / pItem.unitsPerPack);
-          const newSoldQty = round2(Math.max(0, Number(invRow.sold_qty || 0) - packRestored));
-          const newTotalUnits = round2(Number(invRow.total_stock_units || 0) + pItem.returnedUnits);
-          const newPackQty = round2(newTotalUnits / pItem.unitsPerPack);
-          const newStripQty = round2(newPackQty * pItem.stripsPerBox);
-          const newLooseQty = round2(newTotalUnits % pItem.unitsPerPack);
-
-          const itemMin = db
-            .prepare('SELECT minimum_stock FROM items WHERE id = ?')
-            .get(pItem.itemId) as { minimum_stock: number } | undefined;
-          const batchStatus = computeBatchStatus(
-            newPackQty,
-            pItem.expiryDate,
-            Number(itemMin?.minimum_stock || 0)
-          );
-
+        // Update returned counters only when return is posted/completed
+        if (targetStatus === 'completed' && pItem.originalSaleItemId) {
           db.prepare(`
-            UPDATE inventory
-            SET sold_qty = ?,
-                current_pack_qty = ?,
-                current_strip_qty = ?,
-                current_loose_qty = ?,
-                total_stock_units = ?,
-                status = ?,
-                updated_at = CURRENT_TIMESTAMP
+            UPDATE sale_items
+            SET returned_pack_qty = ROUND(returned_pack_qty + ?, 2),
+                returned_loose_qty = ROUND(returned_loose_qty + ?, 2),
+                returned_total_units = ROUND(returned_total_units + ?, 2)
             WHERE id = ?
           `).run(
-            newSoldQty,
-            newPackQty,
-            newStripQty,
-            newLooseQty,
-            newTotalUnits,
-            batchStatus,
-            Number(invRow.id)
+            pItem.returnPackQty,
+            pItem.returnLooseQty,
+            pItem.returnedUnits,
+            pItem.originalSaleItemId
           );
-
-          recordBatchStockMovement({
-            movementDate: returnDate,
-            itemId: pItem.itemId,
-            variantId: pItem.variantId,
-            variantCode: pItem.variantCode,
-            variantName: pItem.variantName,
-            itemCode: pItem.itemCode,
-            itemName: pItem.itemName,
-            companyName: pItem.companyName,
-            inventoryId: Number(invRow.id),
-            batchNumber: pItem.batchNumber,
-            expiryDate: pItem.expiryDate,
-            purchaseDate: String(invRow.purchase_date || ''),
-            movementType: 'RETURN_IN_SALEABLE',
-            referenceType: 'SALE_RETURN',
-            referenceId: saleReturnId,
-            referenceNumber: returnNumber,
-            partyAccountId: customerAccountId,
-            partyName: String(sale.customer_name || 'Walk-in Cash Customer'),
-            quantityPacks: packRestored,
-            bonusPacks: pItem.returnBonusQty,
-            totalUnits: pItem.returnedUnits,
-            balanceAfterPacks: newPackQty,
-            remarks: `Sales Return ${returnNumber}`,
-          });
         }
       }
 
-      // Post balanced Double-Entry Journal Entry for the Sales Return
+      // Post balanced Double-Entry Journal Entry only when status === 'completed'
       const salesReturnsAccountId = getSystemAccountId('SAL-4015');
       const gstPayableAccountId = getSystemAccountId('TAX-2045');
       const advTaxPayableAccountId = getSystemAccountId('TAX-2040');
       const cogsAccountId = getSystemAccountId('EXP-5005');
       const inventoryAssetAccountId = getSystemAccountId('INV-1030');
-
-      let totalCostReversed = 0;
-      for (const pItem of processedItems) {
-        const origLineCost = db
-          .prepare('SELECT cost_price_per_unit FROM sale_items WHERE id = ?')
-          .get(pItem.originalSaleItemId) as { cost_price_per_unit: number } | undefined;
-        let unitCost = Number(origLineCost?.cost_price_per_unit || 0);
-        if (unitCost <= 0 && pItem.inventoryId) {
-          const invCost = db
-            .prepare('SELECT pack_cost, units_per_pack FROM inventory WHERE id = ?')
-            .get(pItem.inventoryId) as { pack_cost: number; units_per_pack: number } | undefined;
-          if (invCost) {
-            unitCost = round2(Number(invCost.pack_cost || 0) / Math.max(1, Number(invCost.units_per_pack || 1)));
-          }
-        }
-        totalCostReversed = round2(totalCostReversed + pItem.returnedUnits * unitCost);
-      }
 
       const creditTargetAccountId =
         refundMode === 'Account Adjustment'
@@ -4802,136 +5933,386 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
 
       const jeTotalSide = round2(totalRefundAmount + totalCostReversed);
 
-      const jeNumber = getNextJournalNumber('JE-SRN');
-      const jeRes = db.prepare(`
-        INSERT INTO journal_entries (
-          entry_number, entry_date, reference_type, reference_id, description,
-          total_debit, total_credit, is_balanced, status
-        ) VALUES (?, ?, 'SALE_RETURN', ?, ?, ?, ?, 1, 'posted')
-      `).run(
-        jeNumber,
-        returnDate,
-        saleReturnId,
-        `Sales Return ${returnNumber} against Invoice ${sale.invoice_number} (${refundMode})`,
-        jeTotalSide,
-        jeTotalSide
-      );
+      if (targetStatus === 'completed' && jeTotalSide > 0) {
+        const jeNumber = getNextJournalNumber('JE-SRN');
+        const jeDesc = sale
+          ? `Sales Return ${returnNumber} against Invoice ${sale.invoice_number} (${refundMode})`
+          : `Direct Sales Return ${returnNumber}${returnSource === 'other_store' ? ' [Other Store]' : ''} (${refundMode})`;
 
-      const journalEntryId = Number(jeRes.lastInsertRowid);
-      const insertJeLine = db.prepare(`
-        INSERT INTO journal_entry_lines (
-          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-        ) VALUES (?, ?, ?, ?, ?, ?)
-      `);
-
-      // Debit Sales Returns Account
-      if (taxableReturnAmount > 0) {
-        insertJeLine.run(
-          journalEntryId,
-          salesReturnsAccountId,
-          'general',
-          taxableReturnAmount,
-          0,
-          `Medicine Sales Return ${returnNumber} against ${sale.invoice_number}`
+        const jeRes = db.prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id, description,
+            total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'SALE_RETURN', ?, ?, ?, ?, 1, 'posted')
+        `).run(
+          jeNumber,
+          returnDate,
+          saleReturnId,
+          jeDesc,
+          jeTotalSide,
+          jeTotalSide
         );
+
+        const journalEntryId = Number(jeRes.lastInsertRowid);
+        const insertJeLine = db.prepare(`
+          INSERT INTO journal_entry_lines (
+            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `);
+
+        if (taxableReturnAmount > 0) {
+          insertJeLine.run(
+            journalEntryId,
+            salesReturnsAccountId,
+            'general',
+            taxableReturnAmount,
+            0,
+            sale
+              ? `Medicine Sales Return ${returnNumber} against ${sale.invoice_number}`
+              : `Direct Medicine Sales Return ${returnNumber}`
+          );
+        }
+
+        if (gstAdjustmentAmount > 0) {
+          insertJeLine.run(
+            journalEntryId,
+            gstPayableAccountId,
+            'general',
+            gstAdjustmentAmount,
+            0,
+            `GST reversal on Sales Return ${returnNumber}`
+          );
+        }
+
+        if (advanceTaxAdjustmentAmount > 0) {
+          insertJeLine.run(
+            journalEntryId,
+            advTaxPayableAccountId,
+            'general',
+            advanceTaxAdjustmentAmount,
+            0,
+            `Advance Tax reversal on Sales Return ${returnNumber}`
+          );
+        }
+
+        if (totalRefundAmount > 0) {
+          insertJeLine.run(
+            journalEntryId,
+            creditTargetAccountId,
+            creditTargetAccountId === customerAccountId ? 'customer' : 'general',
+            0,
+            totalRefundAmount,
+            `Sales Return ${returnNumber} credit/refund (${refundMode})`
+          );
+        }
+
+        if (totalCostReversed > 0) {
+          insertJeLine.run(
+            journalEntryId,
+            inventoryAssetAccountId,
+            'general',
+            totalCostReversed,
+            0,
+            `Inventory Stock Restored on Sales Return ${returnNumber}`
+          );
+          insertJeLine.run(
+            journalEntryId,
+            cogsAccountId,
+            'general',
+            0,
+            totalCostReversed,
+            `Cost of Goods Sold Reversed on Sales Return ${returnNumber}`
+          );
+        }
+
+        db.prepare('UPDATE sale_returns SET journal_entry_id = ? WHERE id = ?').run(
+          journalEntryId,
+          saleReturnId
+        );
+
+        recalculateAccountBalance(salesReturnsAccountId);
+        if (gstAdjustmentAmount > 0) recalculateAccountBalance(gstPayableAccountId);
+        if (advanceTaxAdjustmentAmount > 0) recalculateAccountBalance(advTaxPayableAccountId);
+        if (totalCostReversed > 0) {
+          recalculateAccountBalance(inventoryAssetAccountId);
+          recalculateAccountBalance(cogsAccountId);
+        }
+        recalculateAccountBalance(creditTargetAccountId);
+        recalculateAccountBalance(customerAccountId);
       }
 
-      // Debit GST Payable if > 0
-      if (gstAdjustmentAmount > 0) {
-        insertJeLine.run(
-          journalEntryId,
-          gstPayableAccountId,
-          'general',
-          gstAdjustmentAmount,
-          0,
-          `GST reversal on Sales Return ${returnNumber}`
-        );
+      ensureSupplyRegisterSchema(db);
+
+      // Resolve supply linkage: from explicit payload, or inherited from original sales invoice
+      let targetSupplyId: number | null = body.supply_id ? Number(body.supply_id) : null;
+      let targetSupplyNum = String(body.supply_number || body.supply_no || '').trim();
+
+      if (!targetSupplyId && originalSaleId) {
+        const link = db.prepare(`
+          SELECT sil.supply_id, sm.supply_no
+          FROM supply_invoice_links sil
+          JOIN supply_master sm ON sm.id = sil.supply_id
+          WHERE sil.invoice_id = ? AND sil.is_active = 1 AND sm.status != 'Cancelled'
+        `).get(originalSaleId) as { supply_id: number; supply_no: string } | undefined;
+        if (link) {
+          targetSupplyId = link.supply_id;
+          if (!targetSupplyNum) targetSupplyNum = link.supply_no;
+        } else {
+          const sRow = db.prepare('SELECT supply_number FROM sales WHERE id = ?').get(originalSaleId) as { supply_number: string } | undefined;
+          if (sRow?.supply_number) {
+            if (!targetSupplyNum) targetSupplyNum = sRow.supply_number;
+            const sm = db.prepare("SELECT id, supply_no FROM supply_master WHERE LOWER(TRIM(supply_no)) = LOWER(TRIM(?)) AND status != 'Cancelled'").get(sRow.supply_number) as { id: number; supply_no: string } | undefined;
+            if (sm) targetSupplyId = sm.id;
+          }
+        }
       }
 
-      // Debit Advance Tax Collected if > 0
-      if (advanceTaxAdjustmentAmount > 0) {
-        insertJeLine.run(
-          journalEntryId,
-          advTaxPayableAccountId,
-          'general',
-          advanceTaxAdjustmentAmount,
-          0,
-          `Advance Tax reversal on Sales Return ${returnNumber}`
-        );
+      if (!targetSupplyId && targetSupplyNum) {
+        const sm = db.prepare("SELECT id, supply_no FROM supply_master WHERE LOWER(TRIM(supply_no)) = LOWER(TRIM(?)) AND status != 'Cancelled'").get(targetSupplyNum) as { id: number; supply_no: string } | undefined;
+        if (sm) targetSupplyId = sm.id;
       }
 
-      // Credit Customer Account (or Cash/Bank if refunded directly)
-      insertJeLine.run(
-        journalEntryId,
-        creditTargetAccountId,
-        creditTargetAccountId === customerAccountId ? 'customer' : 'general',
-        0,
-        totalRefundAmount,
-        `Sales Return ${returnNumber} credit/refund (${refundMode})`
-      );
+      if (targetSupplyId || targetSupplyNum) {
+        try {
+          const smId = body.salesman_id ? Number(body.salesman_id) : null;
+          const smName = String(body.salesman_name || '');
+          db.prepare(`
+            UPDATE sale_returns
+            SET supply_id = ?,
+                supply_number = ?,
+                salesman_id = COALESCE(?, salesman_id),
+                salesman_name = COALESCE(NULLIF(?, ''), salesman_name)
+            WHERE id = ?
+          `).run(targetSupplyId, targetSupplyNum, smId, smName, saleReturnId);
 
-      // Restore Inventory Asset (Debit INV-1030) and Reverse COGS (Credit EXP-5005)
-      if (totalCostReversed > 0) {
-        insertJeLine.run(
-          journalEntryId,
-          inventoryAssetAccountId,
-          'general',
-          totalCostReversed,
-          0,
-          `Inventory Stock Restored on Sales Return ${returnNumber}`
-        );
-        insertJeLine.run(
-          journalEntryId,
-          cogsAccountId,
-          'general',
-          0,
-          totalCostReversed,
-          `Cost of Goods Sold Reversed on Sales Return ${returnNumber}`
-        );
+          if (targetStatus === 'completed' && targetSupplyId && originalSaleId) {
+            const invRetSum = Number(
+              (
+                db.prepare(`
+                  SELECT COALESCE(SUM(total_refund_amount), 0) as s
+                  FROM sale_returns
+                  WHERE original_sale_id = ? AND LOWER(TRIM(COALESCE(status, 'completed'))) = 'completed'
+                `).get(originalSaleId) as { s: number } | undefined
+              )?.s || 0
+            );
+            db.prepare(`
+              UPDATE supply_invoice_links
+              SET returned_amount = ?,
+                  net_billed_amount = MAX(0, COALESCE((SELECT s.net_total FROM sales s WHERE s.id = supply_invoice_links.invoice_id), 0) - ?),
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE supply_id = ? AND invoice_id = ?
+            `).run(round2(invRetSum), round2(invRetSum), targetSupplyId, originalSaleId);
+          }
+
+          if (targetStatus === 'completed' && targetSupplyId) {
+            const smRow = db.prepare('SELECT supply_no FROM supply_master WHERE id = ?').get(targetSupplyId) as { supply_no: string } | undefined;
+            const supGross = Number(
+              (
+                db.prepare(`
+                  SELECT COALESCE(SUM(s.net_total), 0) as s
+                  FROM supply_invoice_links sil
+                  JOIN sales s ON s.id = sil.invoice_id
+                  WHERE sil.supply_id = ? AND sil.is_active = 1 AND LOWER(TRIM(COALESCE(s.status, 'completed'))) != 'cancelled'
+                `).get(targetSupplyId) as { s: number } | undefined
+              )?.s || 0
+            );
+            const supRet = Number(
+              (
+                db.prepare(`
+                  SELECT COALESCE(SUM(sr.total_refund_amount), 0) as s
+                  FROM sale_returns sr
+                  WHERE LOWER(TRIM(COALESCE(sr.status, 'completed'))) = 'completed'
+                    AND (
+                      sr.supply_id = ?
+                      OR (sr.supply_number IS NOT NULL AND LOWER(TRIM(sr.supply_number)) = LOWER(TRIM(?)))
+                      OR sr.original_sale_id IN (SELECT invoice_id FROM supply_invoice_links WHERE supply_id = ? AND is_active = 1)
+                    )
+                `).get(targetSupplyId, smRow?.supply_no || targetSupplyNum, targetSupplyId) as { s: number } | undefined
+              )?.s || 0
+            );
+            db.prepare(`
+              UPDATE supply_master
+              SET total_supply_amount = ?,
+                  total_return_amount = ?,
+                  net_final_amount = ?,
+                  updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(round2(supGross), round2(supRet), round2(Math.max(0, supGross - supRet)), targetSupplyId);
+          }
+        } catch (supErr) {
+          console.warn('Update return supply metrics error:', supErr);
+        }
       }
-
-      db.prepare('UPDATE sale_returns SET journal_entry_id = ? WHERE id = ?').run(
-        journalEntryId,
-        saleReturnId
-      );
-
-      recalculateAccountBalance(salesReturnsAccountId);
-      if (gstAdjustmentAmount > 0) recalculateAccountBalance(gstPayableAccountId);
-      if (advanceTaxAdjustmentAmount > 0) recalculateAccountBalance(advTaxPayableAccountId);
-      if (totalCostReversed > 0) {
-        recalculateAccountBalance(inventoryAssetAccountId);
-        recalculateAccountBalance(cogsAccountId);
-      }
-      recalculateAccountBalance(creditTargetAccountId);
-      recalculateAccountBalance(customerAccountId);
 
       return saleReturnId;
-    });
+    };
 
-    const newReturnId = tx();
-    const created = db.prepare('SELECT * FROM sale_returns WHERE id = ?').get(newReturnId) as Record<string, unknown>;
+    const saleReturnId = db.inTransaction ? runner() : db.transaction(runner)();
+    const returnRecord = db.prepare('SELECT * FROM sale_returns WHERE id = ?').get(saleReturnId) as Record<string, any>;
     const items = db
       .prepare('SELECT * FROM sale_return_items WHERE sale_return_id = ?')
-      .all(newReturnId);
+      .all(saleReturnId) as Array<Record<string, any>>;
 
-    flagAffectedSnapshotsForBackdatedDate(
-      String(created?.return_date || ''),
-      'Sales Return',
-      `Sale Return ${created?.return_number} (Rs. ${created?.total_refund_amount})`,
-      'sale_returns',
-      newReturnId,
-      Number(created?.total_refund_amount || 0),
-      req.user?.username || 'System'
-    );
+    return {
+      saleReturnId,
+      returnRecord,
+      items,
+    };
+}
+
+salesRouter.post('/returns', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const body = req.body || {};
+    const actor = {
+      userId: req.user?.id ? Number(req.user.id) : null,
+      username: req.user?.username || 'Super Admin',
+    };
+    const result = executeSaleReturn(db, body, actor);
+    const isDraft = String(result.returnRecord?.status || '').toLowerCase() === 'draft';
+
+    if (!isDraft) {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(result.returnRecord?.return_date || ''),
+        'Sales Return',
+        `Sale Return ${result.returnRecord?.return_number} (Rs. ${result.returnRecord?.total_refund_amount})`,
+        'sale_returns',
+        result.saleReturnId,
+        Number(result.returnRecord?.total_refund_amount || 0),
+        req.user?.username || 'System'
+      );
+    }
 
     res.status(201).json({
       success: true,
-      message: 'Sales Return recorded, batch stock restored, and accounting entries balanced.',
-      data: { ...(created as Record<string, unknown>), items },
+      message: isDraft
+        ? 'Sales Return saved as Draft. Stock and ledgers will only update when posted.'
+        : 'Sales Return recorded, stock updated, and accounting entries balanced.',
+      data: { ...(result.returnRecord as Record<string, unknown>), items: result.items },
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     res.status(400).json({ success: false, error: msg });
+  }
+});
+
+salesRouter.put('/returns/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const returnId = Number(req.params.id);
+    if (!Number.isFinite(returnId) || returnId <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Sales Return ID.' });
+    }
+    const actor = {
+      userId: req.user?.id ? Number(req.user.id) : null,
+      username: req.user?.username || 'Super Admin',
+    };
+    const result = executeSaleReturn(db, req.body || {}, actor, returnId);
+    const isDraft = String(result.returnRecord?.status || '').toLowerCase() === 'draft';
+
+    if (!isDraft) {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(result.returnRecord?.return_date || ''),
+        'Sales Return',
+        `Sale Return ${result.returnRecord?.return_number} (Rs. ${result.returnRecord?.total_refund_amount})`,
+        'sale_returns',
+        result.saleReturnId,
+        Number(result.returnRecord?.total_refund_amount || 0),
+        req.user?.username || 'System'
+      );
+    }
+
+    return res.json({
+      success: true,
+      message: isDraft
+        ? 'Sales Return draft updated.'
+        : 'Sales Return posted, stock updated, and accounting entries balanced.',
+      data: { ...(result.returnRecord as Record<string, unknown>), items: result.items },
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: msg });
+  }
+});
+
+salesRouter.post('/returns/:id/post', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const returnId = Number(req.params.id);
+    if (!Number.isFinite(returnId) || returnId <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Sales Return ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM sale_returns WHERE id = ?').get(returnId) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Sales Return not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Sales Returns can be posted.' });
+    }
+
+    const body = req.body && Array.isArray(req.body.items) && req.body.items.length > 0
+      ? { ...req.body, status: 'completed' }
+      : {
+          ...existing,
+          ...(req.body || {}),
+          status: 'completed',
+          items: db.prepare('SELECT * FROM sale_return_items WHERE sale_return_id = ? ORDER BY id ASC').all(returnId),
+        };
+
+    const actor = {
+      userId: req.user?.id ? Number(req.user.id) : null,
+      username: req.user?.username || 'Super Admin',
+    };
+    const result = executeSaleReturn(db, body, actor, returnId);
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(result.returnRecord?.return_date || ''),
+      'Sales Return',
+      `Sale Return ${result.returnRecord?.return_number} (Rs. ${result.returnRecord?.total_refund_amount})`,
+      'sale_returns',
+      result.saleReturnId,
+      Number(result.returnRecord?.total_refund_amount || 0),
+      req.user?.username || 'System'
+    );
+
+    return res.json({
+      success: true,
+      message: 'Sales Return posted, stock updated, and accounting entries balanced.',
+      data: { ...(result.returnRecord as Record<string, unknown>), items: result.items },
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: msg });
+  }
+});
+
+salesRouter.delete('/returns/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const returnId = Number(req.params.id);
+    if (!Number.isFinite(returnId) || returnId <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Sales Return ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM sale_returns WHERE id = ?').get(returnId) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Sales Return not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Sales Returns can be deleted.' });
+    }
+
+    db.transaction(() => {
+      db.prepare('DELETE FROM sale_return_items WHERE sale_return_id = ?').run(returnId);
+      db.prepare('DELETE FROM sale_returns WHERE id = ?').run(returnId);
+    })();
+
+    return res.json({
+      success: true,
+      message: `Sales Return draft ${existing.return_number} deleted.`,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: msg });
   }
 });
 
@@ -4942,7 +6323,7 @@ salesRouter.post('/returns', (req: Request, res: Response) => {
 salesRouter.get('/payments', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
-    const { voucherType, partyId, startDate, endDate, q } = req.query;
+    const { voucherType, partyId, startDate, endDate, q, status } = req.query;
 
     let sql = `
       SELECT
@@ -4964,6 +6345,10 @@ salesRouter.get('/payments', (req: Request, res: Response) => {
     if (voucherType && voucherType !== 'All') {
       sql += ' AND pv.voucher_type = ? ';
       params.push(String(voucherType));
+    }
+    if (status && status !== 'All' && status !== 'all') {
+      sql += ' AND LOWER(TRIM(COALESCE(pv.status, \'posted\'))) = LOWER(TRIM(?)) ';
+      params.push(String(status));
     }
     if (partyId && partyId !== 'All') {
       sql += ' AND pv.party_account_id = ? ';
@@ -4997,68 +6382,89 @@ salesRouter.get('/payments', (req: Request, res: Response) => {
   }
 });
 
-/**
- * POST /api/sales/payments
- * Create a Payment or Receipt Voucher with balanced Double-Entry posting
- */
-salesRouter.post('/payments', (req: Request, res: Response) => {
-  try {
-    const db = getDatabase();
-    const body = req.body || {};
+function executePaymentVoucherSave(
+  db: ReturnType<typeof getDatabase>,
+  body: Record<string, any>,
+  existingId?: number
+): {
+  voucherId: number;
+  record: Record<string, unknown>;
+  status: 'draft' | 'posted';
+} {
+  const tx = db.transaction(() => {
+    const requestedStatus = String(body.status || 'posted').trim().toLowerCase();
+    const targetStatus: 'draft' | 'posted' = requestedStatus === 'draft' ? 'draft' : 'posted';
 
-    const tx = db.transaction(() => {
-      const voucherType = String(body.voucher_type || 'receive_payment');
-      if (!['receive_payment', 'customer_receipt', 'cash_payment', 'bank_payment'].includes(voucherType)) {
-        throw new Error('Invalid voucher type.');
+    let existingRow: Record<string, unknown> | undefined;
+    if (existingId && existingId > 0) {
+      existingRow = db.prepare('SELECT * FROM payment_vouchers WHERE id = ?').get(existingId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existingRow) {
+        throw new Error('Payment voucher not found.');
       }
-
-      const partyAccountId = Number(body.party_account_id || 0);
-      if (!partyAccountId) {
-        throw new Error('Please select a Customer / Supplier / Party Account.');
+      if (String(existingRow.status || '').toLowerCase() !== 'draft') {
+        throw new Error('Only unposted Draft Payment Vouchers can be edited or posted.');
       }
+    }
 
-      let financialAccountId = Number(body.financial_account_id || 0);
-      if (!financialAccountId) {
-        financialAccountId =
-          voucherType === 'bank_payment' || String(body.payment_method) === 'Bank Transfer'
-            ? getSystemAccountId('FIN-1021')
-            : getSystemAccountId('FIN-1010');
-      }
+    const voucherType = String(body.voucher_type || existingRow?.voucher_type || 'receive_payment');
+    if (!['receive_payment', 'customer_receipt', 'cash_payment', 'bank_payment'].includes(voucherType)) {
+      throw new Error('Invalid voucher type.');
+    }
 
-      const amount = round2(Number(body.amount || 0));
-      if (amount <= 0) {
-        throw new Error('Payment amount must be greater than 0.');
-      }
+    const partyAccountId = Number(body.party_account_id ?? existingRow?.party_account_id ?? 0);
+    if (!partyAccountId) {
+      throw new Error('Please select a Customer / Supplier / Party Account.');
+    }
 
-      const voucherNumber = String(body.voucher_number || '').trim() || getNextVoucherNumber();
-      const voucherDate = String(body.voucher_date || getPakistanDateISO()).trim();
-      assertPeriodOpen(voucherDate, 'record a payment or receipt voucher');
-      const paymentMethod = ['Cash', 'Bank Transfer', 'Cheque', 'Online'].includes(String(body.payment_method))
-        ? String(body.payment_method)
-        : voucherType === 'bank_payment'
-        ? 'Bank Transfer'
-        : 'Cash';
-      const referenceNumber = String(body.reference_number || '').trim();
+    let financialAccountId = Number(body.financial_account_id ?? existingRow?.financial_account_id ?? 0);
+    if (!financialAccountId) {
+      financialAccountId =
+        voucherType === 'bank_payment' || String(body.payment_method) === 'Bank Transfer'
+          ? getSystemAccountId('FIN-1021')
+          : getSystemAccountId('FIN-1010');
+    }
 
-      const partyAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(partyAccountId) as Record<
-        string,
-        unknown
-      >;
-      const finAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(financialAccountId) as Record<
-        string,
-        unknown
-      >;
+    const amount = round2(Number(body.amount ?? existingRow?.amount ?? 0));
+    if (amount <= 0) {
+      throw new Error('Payment amount must be greater than 0.');
+    }
 
-      if (!partyAcc || !finAcc) {
-        throw new Error('Selected accounts could not be found.');
-      }
+    const voucherNumber =
+      String(body.voucher_number || existingRow?.voucher_number || '').trim() || getNextVoucherNumber();
+    const voucherDate = String(body.voucher_date || existingRow?.voucher_date || getPakistanDateISO()).trim();
+    assertPeriodOpen(voucherDate, 'record a payment or receipt voucher');
 
-      const isReceipt = voucherType === 'receive_payment' || voucherType === 'customer_receipt';
-      const defaultDesc = isReceipt
-        ? `Payment received from ${partyAcc.account_name} into ${finAcc.account_name}`
-        : `Payment made to ${partyAcc.account_name} from ${finAcc.account_name}`;
-      const description = String(body.description || defaultDesc).trim();
+    const rawPayMethod = String(body.payment_method ?? existingRow?.payment_method ?? '');
+    const paymentMethod = ['Cash', 'Bank Transfer', 'Cheque', 'Online'].includes(rawPayMethod)
+      ? rawPayMethod
+      : voucherType === 'bank_payment'
+      ? 'Bank Transfer'
+      : 'Cash';
+    const referenceNumber = String(body.reference_number ?? existingRow?.reference_number ?? '').trim();
 
+    const partyAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(partyAccountId) as Record<
+      string,
+      unknown
+    >;
+    const finAcc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(financialAccountId) as Record<
+      string,
+      unknown
+    >;
+
+    if (!partyAcc || !finAcc) {
+      throw new Error('Selected accounts could not be found.');
+    }
+
+    const isReceipt = voucherType === 'receive_payment' || voucherType === 'customer_receipt';
+    const defaultDesc = isReceipt
+      ? `Payment received from ${partyAcc.account_name} into ${finAcc.account_name}`
+      : `Payment made to ${partyAcc.account_name} from ${finAcc.account_name}`;
+    const description = String(body.description ?? existingRow?.description ?? defaultDesc).trim() || defaultDesc;
+
+    let journalEntryId: number | null = null;
+    if (targetStatus === 'posted') {
       const jeNumber = getNextJournalNumber(isReceipt ? 'JE-RCV' : 'JE-PAY');
       const jeRes = db.prepare(`
         INSERT INTO journal_entries (
@@ -5072,31 +6478,47 @@ salesRouter.post('/payments', (req: Request, res: Response) => {
         amount,
         amount
       );
-      const journalEntryId = Number(jeRes.lastInsertRowid);
+      journalEntryId = Number(jeRes.lastInsertRowid);
 
       const insertJeLine = db.prepare(`
         INSERT INTO journal_entry_lines (
-          journal_entry_id, account_id, debit_amount, credit_amount, narration
-        ) VALUES (?, ?, ?, ?, ?)
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, ?, ?, ?, ?)
       `);
 
-      if (isReceipt) {
-        // Debit Cash/Bank, Credit Customer/Party
-        insertJeLine.run(journalEntryId, financialAccountId, amount, 0, description);
-        insertJeLine.run(journalEntryId, partyAccountId, 0, amount, description);
-      } else {
-        // Debit Supplier/Party/Expense, Credit Cash/Bank
-        insertJeLine.run(journalEntryId, partyAccountId, amount, 0, description);
-        insertJeLine.run(journalEntryId, financialAccountId, 0, amount, description);
-      }
+      const partyLedgerType: 'general' | 'customer' | 'supplier' =
+        partyAcc.account_group === 'Customer'
+          ? 'customer'
+          : partyAcc.account_group === 'Supplier'
+          ? 'supplier'
+          : 'general';
 
-      const vchRes = db.prepare(`
-        INSERT INTO payment_vouchers (
-          voucher_number, voucher_date, voucher_type,
-          party_account_id, financial_account_id, amount,
-          payment_method, reference_number, description,
-          journal_entry_id, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'posted')
+      if (isReceipt) {
+        insertJeLine.run(journalEntryId, financialAccountId, 'general', amount, 0, description);
+        insertJeLine.run(journalEntryId, partyAccountId, partyLedgerType, 0, amount, description);
+      } else {
+        insertJeLine.run(journalEntryId, partyAccountId, partyLedgerType, amount, 0, description);
+        insertJeLine.run(journalEntryId, financialAccountId, 'general', 0, amount, description);
+      }
+    }
+
+    let voucherId = existingId ? Number(existingId) : 0;
+    if (voucherId > 0) {
+      db.prepare(`
+        UPDATE payment_vouchers
+        SET voucher_number = ?,
+            voucher_date = ?,
+            voucher_type = ?,
+            party_account_id = ?,
+            financial_account_id = ?,
+            amount = ?,
+            payment_method = ?,
+            reference_number = ?,
+            description = ?,
+            journal_entry_id = ?,
+            status = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
       `).run(
         voucherNumber,
         voucherDate,
@@ -5107,47 +6529,190 @@ salesRouter.post('/payments', (req: Request, res: Response) => {
         paymentMethod,
         referenceNumber,
         description,
-        journalEntryId
+        journalEntryId,
+        targetStatus,
+        voucherId
       );
+    } else {
+      const vchRes = db.prepare(`
+        INSERT INTO payment_vouchers (
+          voucher_number, voucher_date, voucher_type,
+          party_account_id, financial_account_id, amount,
+          payment_method, reference_number, description,
+          journal_entry_id, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        voucherNumber,
+        voucherDate,
+        voucherType,
+        partyAccountId,
+        financialAccountId,
+        amount,
+        paymentMethod,
+        referenceNumber,
+        description,
+        journalEntryId,
+        targetStatus
+      );
+      voucherId = Number(vchRes.lastInsertRowid);
+    }
 
-      const voucherId = Number(vchRes.lastInsertRowid);
+    if (targetStatus === 'posted' && journalEntryId) {
       db.prepare('UPDATE journal_entries SET reference_id = ? WHERE id = ?').run(voucherId, journalEntryId);
-
       recalculateAccountBalance(partyAccountId);
       recalculateAccountBalance(financialAccountId);
+    }
 
-      return voucherId;
-    });
+    return { voucherId, targetStatus };
+  });
 
-    const newVoucherId = tx();
-    const created = db
-      .prepare(`
-        SELECT pv.*, pa.account_name as party_name, fa.account_name as financial_name
-        FROM payment_vouchers pv
-        JOIN accounts pa ON pv.party_account_id = pa.id
-        JOIN accounts fa ON pv.financial_account_id = fa.id
-        WHERE pv.id = ?
-      `)
-      .get(newVoucherId) as Record<string, unknown>;
+  const { voucherId, targetStatus } = tx();
+  const record = db
+    .prepare(`
+      SELECT pv.*,
+             pa.account_code as party_code,
+             pa.account_name as party_name,
+             pa.account_group as party_group,
+             fa.account_code as financial_code,
+             fa.account_name as financial_name,
+             je.entry_number as journal_entry_number
+      FROM payment_vouchers pv
+      JOIN accounts pa ON pv.party_account_id = pa.id
+      JOIN accounts fa ON pv.financial_account_id = fa.id
+      LEFT JOIN journal_entries je ON pv.journal_entry_id = je.id
+      WHERE pv.id = ?
+    `)
+    .get(voucherId) as Record<string, unknown>;
 
-    flagAffectedSnapshotsForBackdatedDate(
-      String(created?.voucher_date || ''),
-      'Party Payment Voucher',
-      `Voucher ${created?.voucher_number} (${created?.party_name}, Rs. ${created?.amount})`,
-      'payment_vouchers',
-      newVoucherId,
-      Number(created?.amount || 0),
-      req.user?.username || 'System'
-    );
+  return { voucherId, record, status: targetStatus };
+}
+
+/**
+ * POST /api/sales/payments
+ * Create a Payment or Receipt Voucher (Draft or Posted)
+ */
+salesRouter.post('/payments', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const body = req.body || {};
+    const { voucherId, record, status } = executePaymentVoucherSave(db, body);
+
+    if (status === 'posted') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(record?.voucher_date || ''),
+        'Party Payment Voucher',
+        `Voucher ${record?.voucher_number} (${record?.party_name}, Rs. ${record?.amount})`,
+        'payment_vouchers',
+        voucherId,
+        Number(record?.amount || 0),
+        req.user?.username || 'System'
+      );
+    }
 
     res.status(201).json({
       success: true,
-      message: 'Payment voucher posted and account ledgers updated.',
-      data: created,
+      message:
+        status === 'draft'
+          ? 'Payment voucher saved as Draft. Ledgers will only update when posted.'
+          : 'Payment voucher posted and account ledgers updated.',
+      data: record,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     res.status(400).json({ success: false, error: msg });
+  }
+});
+
+salesRouter.put('/payments/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const voucherId = Number(req.params.id);
+    if (!Number.isFinite(voucherId) || voucherId <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid voucher ID.' });
+    }
+    const { record, status } = executePaymentVoucherSave(db, req.body || {}, voucherId);
+
+    if (status === 'posted') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(record?.voucher_date || ''),
+        'Party Payment Voucher',
+        `Voucher ${record?.voucher_number} (${record?.party_name}, Rs. ${record?.amount})`,
+        'payment_vouchers',
+        voucherId,
+        Number(record?.amount || 0),
+        req.user?.username || 'System'
+      );
+    }
+
+    return res.json({
+      success: true,
+      message:
+        status === 'draft'
+          ? 'Payment voucher draft updated.'
+          : 'Payment voucher posted and account ledgers updated.',
+      data: record,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: msg });
+  }
+});
+
+salesRouter.post('/payments/:id/post', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const voucherId = Number(req.params.id);
+    if (!Number.isFinite(voucherId) || voucherId <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid voucher ID.' });
+    }
+    const { record } = executePaymentVoucherSave(db, { ...(req.body || {}), status: 'posted' }, voucherId);
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(record?.voucher_date || ''),
+      'Party Payment Voucher',
+      `Voucher ${record?.voucher_number} (${record?.party_name}, Rs. ${record?.amount})`,
+      'payment_vouchers',
+      voucherId,
+      Number(record?.amount || 0),
+      req.user?.username || 'System'
+    );
+
+    return res.json({
+      success: true,
+      message: 'Payment voucher posted and account ledgers updated.',
+      data: record,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: msg });
+  }
+});
+
+salesRouter.delete('/payments/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const voucherId = Number(req.params.id);
+    if (!Number.isFinite(voucherId) || voucherId <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid voucher ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM payment_vouchers WHERE id = ?').get(voucherId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Payment voucher not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft vouchers can be deleted.' });
+    }
+
+    db.prepare('DELETE FROM payment_vouchers WHERE id = ?').run(voucherId);
+    return res.json({
+      success: true,
+      message: `Draft payment voucher ${existing.voucher_number} deleted.`,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(400).json({ success: false, error: msg });
   }
 });
 
@@ -8946,21 +10511,19 @@ function validateAndBuildSalesImportPreview(rawInvoices: Array<Record<string, un
     const rawInvoiceNumber = String(rawInv.invoice_number ?? '').trim();
     const willAutoAllocateNumber = !rawInvoiceNumber;
 
-    // 1. Duplicate Invoice Number Check (Database + In-File)
+    // 1. Duplicate Invoice Number Notification Check (Database + In-File)
     if (rawInvoiceNumber) {
       const upperInv = rawInvoiceNumber.toUpperCase();
       const firstFileIdx = seenInvoiceNumbersInFile.get(upperInv);
       if (firstFileIdx !== undefined) {
-        isDuplicate = true;
-        duplicateReason = `Duplicate invoice number "${rawInvoiceNumber}" appears multiple times in this Excel file (first seen at Invoice #${firstFileIdx + 1}).`;
+        invoiceWarnings.push(`Notice: Invoice number "${rawInvoiceNumber}" appears multiple times in this Excel file. A new invoice will be created for each occurrence without replacing existing records.`);
       } else {
         seenInvoiceNumbersInFile.set(upperInv, i);
         const existingInDb = db
           .prepare('SELECT id, invoice_number, invoice_date, customer_name FROM sales WHERE UPPER(TRIM(invoice_number)) = ? LIMIT 1')
           .get(upperInv) as { id: number; invoice_number: string; invoice_date: string; customer_name: string } | undefined;
         if (existingInDb) {
-          isDuplicate = true;
-          duplicateReason = `Invoice "${existingInDb.invoice_number}" already exists in the database (Date: ${existingInDb.invoice_date}, Customer: ${existingInDb.customer_name}).`;
+          invoiceWarnings.push(`Notice: Invoice number "${rawInvoiceNumber}" already exists in the database (Date: ${existingInDb.invoice_date}). It will be created as a new invoice on the importing date without replacing the old invoice.`);
         }
       }
     }
@@ -9317,6 +10880,7 @@ function validateAndBuildSalesImportPreview(rawInvoices: Array<Record<string, un
       const baseTaxCfg = matchedItemRow
         ? useVarCustom
           ? resolveItemTaxConfig({
+              tax_mode: (matchedVariantRow?.tax_mode ?? matchedItemRow.tax_mode) as string | undefined,
               tax_type: (matchedVariantRow?.tax_type ?? matchedItemRow.tax_type) as string | undefined,
               tax_value: (matchedVariantRow?.tax_value ??
                 matchedVariantRow?.tax_percent ??
@@ -9324,14 +10888,18 @@ function validateAndBuildSalesImportPreview(rawInvoices: Array<Record<string, un
                 matchedItemRow.tax_percent ??
                 0) as number,
               tax_percent: (matchedVariantRow?.tax_percent ?? matchedItemRow.tax_percent ?? 0) as number,
+              further_tax_percent: (matchedVariantRow?.further_tax_percent ?? matchedItemRow.further_tax_percent ?? 0) as number,
             })
           : resolveItemTaxConfig({
+              tax_mode: matchedItemRow.tax_mode as string | undefined,
               tax_type: matchedItemRow.tax_type as string | undefined,
               tax_value: (matchedItemRow.tax_value ?? matchedItemRow.tax_percent ?? 0) as number,
               tax_percent: (matchedItemRow.tax_percent ?? 0) as number,
+              further_tax_percent: (matchedItemRow.further_tax_percent ?? 0) as number,
             })
-        : { tax_type: 'percentage' as ItemTaxType, tax_value: 0, tax_percent: 0 };
+        : { tax_mode: 'qty' as ItemTaxMode, tax_type: 'percentage' as ItemTaxType, tax_value: 0, tax_percent: 0, further_tax_percent: 0 };
 
+      let taxMode: ItemTaxMode = baseTaxCfg.tax_mode;
       let taxType: ItemTaxType = baseTaxCfg.tax_type;
       let taxValue = baseTaxCfg.tax_value;
       let taxPercent = baseTaxCfg.tax_percent;
@@ -9346,6 +10914,7 @@ function validateAndBuildSalesImportPreview(rawInvoices: Array<Record<string, un
         taxValue = grossAmount > 0 ? round2((Math.max(0, taxAmtRaw) / grossAmount) * 100) : 0;
         taxPercent = taxValue;
       } else if (rawLine.use_item_default_tax !== true) {
+        taxMode = 'qty';
         taxType = 'percentage';
         taxValue = 0;
         taxPercent = 0;
@@ -9354,8 +10923,14 @@ function validateAndBuildSalesImportPreview(rawInvoices: Array<Record<string, un
       let taxAmount = calculateLineTax({
         grossAmount,
         quantity,
+        bonusQuantity,
         looseQuantity,
         unitsPerPack: parsedPacking.unitsPerPack,
+        discountAmount,
+        retailPrice: Number(matchedVariantRow?.retail_price || matchedItemRow?.retail_price || 0),
+        tradePrice: Number(matchedVariantRow?.trade_price || matchedItemRow?.trade_price || 0),
+        purchasePrice: Number(matchedVariantRow?.purchase_price || matchedItemRow?.purchase_price || 0),
+        taxMode,
         taxType,
         taxValue,
         taxPercent,
@@ -9943,6 +11518,2580 @@ salesRouter.post('/import-excel/commit', (req: Request, res: Response) => {
       username: req.user?.username,
     });
     res.status(400).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * GET /api/sales/hand-carry
+ * Returns all hand carry sales with settlement status and balances.
+ */
+salesRouter.get('/hand-carry', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const { personType, personId, status, q } = req.query;
+
+    let query = `
+      SELECT s.*, 
+             COALESCE(SUM(CASE WHEN hs.settlement_type IN ('Cash', 'Bank') THEN hs.amount_settled ELSE 0 END), 0) as total_cash_settled,
+             COALESCE(SUM(CASE WHEN hs.settlement_type = 'Return' THEN hs.amount_settled ELSE 0 END), 0) as total_return_settled
+      FROM sales s
+      LEFT JOIN hand_carry_settlements hs ON hs.hand_carry_sale_id = s.id
+      WHERE s.is_hand_carry = 1 AND s.status != 'cancelled'
+    `;
+    const params: any[] = [];
+
+    if (personType && personType !== 'All') {
+      query += ` AND s.hand_carry_person_type = ?`;
+      params.push(personType);
+    }
+    if (personId && personId !== 'All') {
+      query += ` AND s.hand_carry_person_id = ?`;
+      params.push(Number(personId));
+    }
+    if (q) {
+      query += ` AND (s.invoice_number LIKE ? OR s.customer_name LIKE ? OR s.hand_carry_person_name LIKE ?)`;
+      const qLike = `%${q}%`;
+      params.push(qLike, qLike, qLike);
+    }
+
+    query += ` GROUP BY s.id ORDER BY s.invoice_date DESC, s.id DESC`;
+
+    const rows = db.prepare(query).all(...params) as Array<any>;
+
+    const today = getPakistanDateISO();
+    const formatted = rows.map((r) => {
+      const netTotal = Number(r.net_total || 0);
+      const cashSettled = Number(r.total_cash_settled || 0);
+      const returnSettled = Number(r.total_return_settled || 0);
+      const remainingBalance = Math.max(0, round2(netTotal - cashSettled - returnSettled));
+
+      let settlementStatus = 'Pending';
+      if (remainingBalance <= 0) {
+        settlementStatus = 'Settled';
+      } else if (cashSettled > 0 || returnSettled > 0) {
+        settlementStatus = 'Partially Settled';
+      } else {
+        const invDate = new Date(r.invoice_date);
+        const curDate = new Date(today);
+        const diffDays = Math.floor((curDate.getTime() - invDate.getTime()) / (1000 * 3600 * 24));
+        if (diffDays > 7) {
+          settlementStatus = 'Overdue';
+        }
+      }
+
+      if (status && status !== 'All' && settlementStatus !== status) {
+        return null;
+      }
+
+      return {
+        ...r,
+        total_cash_settled: cashSettled,
+        total_return_settled: returnSettled,
+        remaining_balance: remainingBalance,
+        settlement_status: settlementStatus,
+      };
+    }).filter(Boolean);
+
+    res.json({ success: true, data: formatted });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+/**
+ * POST /api/sales/hand-carry/:id/settle
+ * Record a settlement (Cash, Bank, or Return) against a Hand Carry invoice.
+ */
+salesRouter.post('/hand-carry/:id/settle', (req: Request, res: Response) => {
+  try {
+    const saleId = Number(req.params.id);
+    const { settlement_date, settlement_type, amount_settled, sale_return_id, remarks } = req.body || {};
+    const db = getDatabase();
+
+    const sale = db.prepare('SELECT id, invoice_number, net_total, is_hand_carry FROM sales WHERE id = ?').get(saleId) as any;
+    if (!sale || Number(sale.is_hand_carry) !== 1) {
+      return res.status(404).json({ success: false, error: 'Hand Carry sales invoice not found.' });
+    }
+
+    const sDate = String(settlement_date || getPakistanDateISO()).trim();
+    const sType = String(settlement_type || 'Cash').trim();
+    const amount = Number(amount_settled || 0);
+
+    if (!['Cash', 'Bank', 'Return'].includes(sType)) {
+      return res.status(400).json({ success: false, error: 'Invalid settlement type. Must be Cash, Bank, or Return.' });
+    }
+    if (amount <= 0) {
+      return res.status(400).json({ success: false, error: 'Settlement amount must be greater than zero.' });
+    }
+
+    const actorName = req.user?.full_name || req.user?.username || 'Super Admin';
+
+    db.prepare(`
+      INSERT INTO hand_carry_settlements (
+        hand_carry_sale_id, settlement_date, settlement_type, amount_settled, sale_return_id, remarks, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      saleId,
+      sDate,
+      sType,
+      amount,
+      sale_return_id ? Number(sale_return_id) : null,
+      remarks ? String(remarks) : `Settlement against invoice ${sale.invoice_number}`,
+      actorName
+    );
+
+    res.json({ success: true, message: `Settlement of Rs. ${amount} recorded successfully for invoice ${sale.invoice_number}.` });
+  } catch (err: unknown) {
+    res.status(400).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+/**
+ * GET /api/sales/hand-carry/reports
+ * Hand carry person ledger & summary report.
+ */
+salesRouter.get('/hand-carry/reports', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const { personType, personId } = req.query;
+
+    let query = `
+      SELECT s.hand_carry_person_type, s.hand_carry_person_id, s.hand_carry_person_name,
+             COUNT(s.id) as total_invoices,
+             COALESCE(SUM(s.net_total), 0) as total_assigned_amount,
+             COALESCE(SUM(hs_cash.amt), 0) as total_cash_deposited,
+             COALESCE(SUM(hs_ret.amt), 0) as total_medicines_returned
+      FROM sales s
+      LEFT JOIN (
+        SELECT hand_carry_sale_id, SUM(amount_settled) as amt
+        FROM hand_carry_settlements WHERE settlement_type IN ('Cash', 'Bank')
+        GROUP BY hand_carry_sale_id
+      ) hs_cash ON hs_cash.hand_carry_sale_id = s.id
+      LEFT JOIN (
+        SELECT hand_carry_sale_id, SUM(amount_settled) as amt
+        FROM hand_carry_settlements WHERE settlement_type = 'Return'
+        GROUP BY hand_carry_sale_id
+      ) hs_ret ON hs_ret.hand_carry_sale_id = s.id
+      WHERE s.is_hand_carry = 1 AND s.status != 'cancelled'
+    `;
+    const params: any[] = [];
+    if (personType && personType !== 'All') {
+      query += ` AND s.hand_carry_person_type = ?`;
+      params.push(personType);
+    }
+    if (personId && personId !== 'All') {
+      query += ` AND s.hand_carry_person_id = ?`;
+      params.push(Number(personId));
+    }
+
+    query += ` GROUP BY s.hand_carry_person_type, s.hand_carry_person_id, s.hand_carry_person_name ORDER BY s.hand_carry_person_name ASC`;
+
+    const summary = db.prepare(query).all(...params) as Array<any>;
+
+    const formattedSummary = summary.map((r) => {
+      const assigned = Number(r.total_assigned_amount || 0);
+      const cash = Number(r.total_cash_deposited || 0);
+      const ret = Number(r.total_medicines_returned || 0);
+      const outstanding = Math.max(0, round2(assigned - cash - ret));
+      return {
+        ...r,
+        total_assigned_amount: assigned,
+        total_cash_deposited: cash,
+        total_medicines_returned: ret,
+        outstanding_amount: outstanding,
+      };
+    });
+
+    res.json({ success: true, summary: formattedSummary });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ============================================================================
+// ITEM AVAILABILITY (STORES / PARTIES) MODULE INSIDE SALES
+// ============================================================================
+
+function ensureItemAvailabilitySchema(db: ReturnType<typeof getDatabase>) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS item_party_availability (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id INTEGER NOT NULL,
+      party_account_id INTEGER NOT NULL,
+      availability_status TEXT NOT NULL DEFAULT 'available' CHECK(availability_status IN ('available', 'unavailable')),
+      notes TEXT DEFAULT '',
+      updated_by TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      record_uuid TEXT,
+      UNIQUE(item_id, party_account_id),
+      FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE,
+      FOREIGN KEY (party_account_id) REFERENCES accounts (id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS item_availability_settings (
+      item_id INTEGER PRIMARY KEY,
+      mode TEXT NOT NULL DEFAULT 'all' CHECK(mode IN ('all', 'restricted')),
+      updated_by TEXT DEFAULT '',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_item_party_avail_item ON item_party_availability(item_id);
+    CREATE INDEX IF NOT EXISTS idx_item_party_avail_party ON item_party_availability(party_account_id);
+  `);
+}
+
+function parsePositiveIdList(raw: unknown): number[] {
+  const values: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const v of raw) {
+      values.push(...String(v ?? '').split(','));
+    }
+  } else if (typeof raw === 'string') {
+    values.push(...raw.split(','));
+  } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+    values.push(String(raw));
+  }
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const s of values) {
+    const n = Number(s.trim());
+    if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+function computeStockStatus(totalUnits: number, availablePacks: number, minimumStock: number): 'in_stock' | 'low_stock' | 'out_of_stock' {
+  if (totalUnits <= 0) return 'out_of_stock';
+  const minThreshold = Number(minimumStock || 0);
+  if (minThreshold > 0 && availablePacks <= minThreshold) return 'low_stock';
+  if (minThreshold <= 0 && availablePacks <= 2) return 'low_stock';
+  return 'in_stock';
+}
+
+salesRouter.get('/availability/options', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureItemAvailabilitySchema(db);
+
+    const companies = (
+      db
+        .prepare(
+          `SELECT DISTINCT company_name FROM items WHERE status = 'Active' AND TRIM(COALESCE(company_name, '')) != '' ORDER BY company_name ASC`
+        )
+        .all() as Array<{ company_name: string }>
+    ).map((r) => r.company_name);
+
+    const items = db
+      .prepare(
+        `SELECT
+           i.id,
+           i.item_code,
+           i.item_name,
+           i.company_name,
+           i.generic_name,
+           i.packing,
+           i.units_per_pack,
+           i.trade_price,
+           i.wholesale_price,
+           i.retail_price,
+           i.minimum_stock,
+           COALESCE(ias.mode, 'all') AS availability_mode,
+           COALESCE(inv.total_units, 0) AS total_units,
+           COALESCE(inv.total_packs, 0) AS available_packs,
+           COALESCE(inv.total_loose, 0) AS available_loose_units,
+           inv.nearest_expiry,
+           COALESCE(rc.rule_count, 0) AS rule_count
+         FROM items i
+         LEFT JOIN item_availability_settings ias ON ias.item_id = i.id
+         LEFT JOIN (
+           SELECT
+             item_id,
+             SUM(COALESCE(total_stock_units, 0)) AS total_units,
+             SUM(COALESCE(current_pack_qty, 0)) AS total_packs,
+             SUM(COALESCE(current_loose_qty, 0)) AS total_loose,
+             MIN(CASE WHEN COALESCE(total_stock_units, 0) > 0 AND TRIM(COALESCE(expiry_date, '')) != '' THEN expiry_date ELSE NULL END) AS nearest_expiry
+           FROM inventory
+           GROUP BY item_id
+         ) inv ON inv.item_id = i.id
+         LEFT JOIN (
+           SELECT item_id, COUNT(*) AS rule_count
+           FROM item_party_availability
+           GROUP BY item_id
+         ) rc ON rc.item_id = i.id
+         WHERE i.status = 'Active'
+         ORDER BY i.item_name ASC`
+      )
+      .all() as Array<any>;
+
+    const formattedItems = items.map((r) => {
+      const totalUnits = Number(r.total_units || 0);
+      const availablePacks = Number(r.available_packs || 0);
+      const availableLoose = Number(r.available_loose_units || 0);
+      return {
+        ...r,
+        total_units: round2(totalUnits),
+        available_packs: round2(availablePacks),
+        available_loose_units: round2(availableLoose),
+        trade_price: round2(Number(r.trade_price || 0)),
+        wholesale_price: round2(Number(r.wholesale_price || 0)),
+        retail_price: round2(Number(r.retail_price || 0)),
+        minimum_stock: Number(r.minimum_stock || 0),
+        stock_status: computeStockStatus(totalUnits, availablePacks, Number(r.minimum_stock || 0)),
+      };
+    });
+
+    const parties = db
+      .prepare(
+        `SELECT id, account_code, account_name, account_group, COALESCE(city, '') AS city, COALESCE(phone, '') AS phone, COALESCE(address, '') AS address
+         FROM accounts
+         WHERE status = 'Active'
+           AND account_group IN ('Customer', 'Customer & Supplier')
+         ORDER BY account_name ASC`
+      )
+      .all() as Array<any>;
+
+    res.json({
+      success: true,
+      companies,
+      items: formattedItems,
+      parties,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.get('/availability/matrix', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureItemAvailabilitySchema(db);
+
+    const itemIds = parsePositiveIdList(req.query.itemIds);
+    const partyIds = parsePositiveIdList(req.query.partyIds);
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const company = String(req.query.company || '').trim();
+    const stockFilter = String(req.query.stockFilter || 'all').trim();
+    const onlyWithRules = String(req.query.onlyWithRules || '0') === '1';
+
+    let itemSql = `
+      SELECT
+        i.id,
+        i.item_code,
+        i.item_name,
+        i.company_name,
+        i.generic_name,
+        i.packing,
+        i.units_per_pack,
+        i.trade_price,
+        i.wholesale_price,
+        i.retail_price,
+        i.minimum_stock,
+        COALESCE(ias.mode, 'all') AS availability_mode,
+        COALESCE(inv.total_units, 0) AS total_units,
+        COALESCE(inv.total_packs, 0) AS available_packs,
+        COALESCE(inv.total_loose, 0) AS available_loose_units,
+        inv.nearest_expiry,
+        COALESCE(rc.rule_count, 0) AS rule_count
+      FROM items i
+      LEFT JOIN item_availability_settings ias ON ias.item_id = i.id
+      LEFT JOIN (
+        SELECT
+          item_id,
+          SUM(COALESCE(total_stock_units, 0)) AS total_units,
+          SUM(COALESCE(current_pack_qty, 0)) AS total_packs,
+          SUM(COALESCE(current_loose_qty, 0)) AS total_loose,
+          MIN(CASE WHEN COALESCE(total_stock_units, 0) > 0 AND TRIM(COALESCE(expiry_date, '')) != '' THEN expiry_date ELSE NULL END) AS nearest_expiry
+        FROM inventory
+        GROUP BY item_id
+      ) inv ON inv.item_id = i.id
+      LEFT JOIN (
+        SELECT item_id, COUNT(*) AS rule_count
+        FROM item_party_availability
+        GROUP BY item_id
+      ) rc ON rc.item_id = i.id
+      WHERE i.status = 'Active'
+    `;
+    const itemParams: any[] = [];
+
+    if (itemIds.length > 0) {
+      itemSql += ` AND i.id IN (${itemIds.map(() => '?').join(',')})`;
+      itemParams.push(...itemIds);
+    }
+    if (company && company !== 'All') {
+      itemSql += ` AND i.company_name = ?`;
+      itemParams.push(company);
+    }
+    if (q) {
+      itemSql += ` AND (LOWER(i.item_name) LIKE ? OR LOWER(i.item_code) LIKE ? OR LOWER(COALESCE(i.company_name, '')) LIKE ? OR LOWER(COALESCE(i.generic_name, '')) LIKE ?)`;
+      const like = `%${q}%`;
+      itemParams.push(like, like, like, like);
+    }
+    if (onlyWithRules) {
+      itemSql += ` AND (COALESCE(rc.rule_count, 0) > 0 OR COALESCE(ias.mode, 'all') = 'restricted')`;
+    }
+
+    itemSql += ` ORDER BY i.item_name ASC`;
+    if (itemIds.length === 0) {
+      itemSql += ` LIMIT 150`;
+    }
+
+    let rawItems = db.prepare(itemSql).all(...itemParams) as Array<any>;
+    let enrichedItems = rawItems
+      .map((r) => {
+        const totalUnits = Number(r.total_units || 0);
+        const availablePacks = Number(r.available_packs || 0);
+        const availableLoose = Number(r.available_loose_units || 0);
+        const stockStatus = computeStockStatus(totalUnits, availablePacks, Number(r.minimum_stock || 0));
+        return {
+          ...r,
+          total_units: round2(totalUnits),
+          available_packs: round2(availablePacks),
+          available_loose_units: round2(availableLoose),
+          trade_price: round2(Number(r.trade_price || 0)),
+          wholesale_price: round2(Number(r.wholesale_price || 0)),
+          retail_price: round2(Number(r.retail_price || 0)),
+          minimum_stock: Number(r.minimum_stock || 0),
+          stock_status: stockStatus,
+        };
+      })
+      .filter((r) => stockFilter === 'all' || r.stock_status === stockFilter);
+
+    let parties: Array<any> = [];
+    if (partyIds.length > 0) {
+      parties = db
+        .prepare(
+          `SELECT id, account_code, account_name, account_group, COALESCE(city, '') AS city, COALESCE(phone, '') AS phone
+           FROM accounts
+           WHERE id IN (${partyIds.map(() => '?').join(',')})
+           ORDER BY account_name ASC`
+        )
+        .all(...partyIds) as Array<any>;
+    }
+
+    const cells: Record<string, any> = {};
+    const fetchedItemIds = enrichedItems.map((i) => Number(i.id));
+    const fetchedPartyIds = parties.map((p) => Number(p.id));
+
+    let availablePairs = 0;
+    let unavailablePairs = 0;
+
+    if (fetchedItemIds.length > 0 && fetchedPartyIds.length > 0) {
+      const ruleRows = db
+        .prepare(
+          `SELECT id, item_id, party_account_id, availability_status, COALESCE(notes, '') AS notes, COALESCE(updated_by, '') AS updated_by, updated_at
+           FROM item_party_availability
+           WHERE item_id IN (${fetchedItemIds.map(() => '?').join(',')})
+             AND party_account_id IN (${fetchedPartyIds.map(() => '?').join(',')})`
+        )
+        .all(...fetchedItemIds, ...fetchedPartyIds) as Array<any>;
+
+      const ruleMap = new Map<string, any>();
+      for (const rr of ruleRows) {
+        ruleMap.set(`${rr.item_id}_${rr.party_account_id}`, rr);
+      }
+
+      const histRows = db
+        .prepare(
+          `SELECT
+             si.item_id,
+             s.customer_account_id AS party_account_id,
+             MAX(s.invoice_date) AS last_sold_date,
+             SUM(COALESCE(si.quantity, 0)) AS total_sold_packs,
+             SUM(COALESCE(si.total_units, 0)) AS total_sold_units
+           FROM sale_items si
+           INNER JOIN sales s ON s.id = si.sale_id
+           WHERE s.status = 'completed'
+             AND s.customer_account_id IN (${fetchedPartyIds.map(() => '?').join(',')})
+             AND si.item_id IN (${fetchedItemIds.map(() => '?').join(',')})
+           GROUP BY si.item_id, s.customer_account_id`
+        )
+        .all(...fetchedPartyIds, ...fetchedItemIds) as Array<any>;
+
+      const histMap = new Map<string, any>();
+      for (const hr of histRows) {
+        histMap.set(`${hr.item_id}_${hr.party_account_id}`, hr);
+      }
+
+      const lastRateRows = db
+        .prepare(
+          `SELECT si.item_id, s.customer_account_id AS party_account_id, si.unit_price, si.net_rate, s.invoice_date
+           FROM sale_items si
+           INNER JOIN sales s ON s.id = si.sale_id
+           WHERE s.status = 'completed'
+             AND s.customer_account_id IN (${fetchedPartyIds.map(() => '?').join(',')})
+             AND si.item_id IN (${fetchedItemIds.map(() => '?').join(',')})
+           ORDER BY s.invoice_date DESC, s.id DESC, si.id DESC`
+        )
+        .all(...fetchedPartyIds, ...fetchedItemIds) as Array<any>;
+
+      const lastRateMap = new Map<string, number>();
+      for (const lr of lastRateRows) {
+        const key = `${lr.item_id}_${lr.party_account_id}`;
+        if (!lastRateMap.has(key)) {
+          lastRateMap.set(key, round2(Number(lr.net_rate || lr.unit_price || 0)));
+        }
+      }
+
+      for (const item of enrichedItems) {
+        const isRestrictedMode = item.availability_mode === 'restricted';
+        for (const party of parties) {
+          const key = `${item.id}_${party.id}`;
+          const rule = ruleMap.get(key);
+          const hist = histMap.get(key);
+          const ruleStatus: 'available' | 'unavailable' | null = rule
+            ? rule.availability_status === 'unavailable'
+              ? 'unavailable'
+              : 'available'
+            : null;
+          const effectiveStatus: 'available' | 'unavailable' =
+            ruleStatus !== null ? ruleStatus : isRestrictedMode ? 'unavailable' : 'available';
+
+          if (effectiveStatus === 'available') availablePairs += 1;
+          else unavailablePairs += 1;
+
+          cells[key] = {
+            rule_id: rule?.id ?? null,
+            item_id: item.id,
+            party_account_id: party.id,
+            rule_status: ruleStatus,
+            effective_status: effectiveStatus,
+            notes: rule?.notes || '',
+            updated_by: rule?.updated_by || '',
+            updated_at: rule?.updated_at || null,
+            last_sold_date: hist?.last_sold_date || null,
+            last_sold_rate: lastRateMap.get(key) ?? null,
+            total_sold_packs: round2(Number(hist?.total_sold_packs || 0)),
+            total_sold_units: round2(Number(hist?.total_sold_units || 0)),
+          };
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      items: enrichedItems,
+      parties,
+      cells,
+      summary: {
+        totalItems: enrichedItems.length,
+        totalParties: parties.length,
+        availablePairs,
+        unavailablePairs,
+        outOfStockItems: enrichedItems.filter((i) => i.stock_status === 'out_of_stock').length,
+        restrictedItems: enrichedItems.filter((i) => i.availability_mode === 'restricted').length,
+      },
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.post('/availability/bulk-set', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureItemAvailabilitySchema(db);
+
+    const body = req.body || {};
+    const action = String(body.action || '').trim();
+    const itemIds = parsePositiveIdList(body.itemIds);
+    const partyIds = parsePositiveIdList(body.partyIds);
+    const notes = String(body.notes ?? '').trim().slice(0, 500);
+    const mode = body.mode === 'restricted' ? 'restricted' : 'all';
+    const resetModeToAll = Boolean(body.resetModeToAll);
+    const actor = String((req as any).user?.full_name || (req as any).user?.username || 'System');
+
+    if (itemIds.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please select at least one item.' });
+    }
+    if (!['available', 'unavailable', 'clear', 'exclusive', 'set_mode'].includes(action)) {
+      return res.status(400).json({ success: false, error: 'Invalid availability action.' });
+    }
+    if (['available', 'unavailable', 'exclusive'].includes(action) && partyIds.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please select at least one store or party.' });
+    }
+
+    let affectedCount = 0;
+
+    const tx = db.transaction(() => {
+      const upsertRule = db.prepare(`
+        INSERT INTO item_party_availability (item_id, party_account_id, availability_status, notes, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(item_id, party_account_id) DO UPDATE SET
+          availability_status = excluded.availability_status,
+          notes = excluded.notes,
+          updated_by = excluded.updated_by,
+          updated_at = CURRENT_TIMESTAMP
+      `);
+      const deleteRule = db.prepare(`
+        DELETE FROM item_party_availability WHERE item_id = ? AND party_account_id = ?
+      `);
+      const deleteAllForItem = db.prepare(`
+        DELETE FROM item_party_availability WHERE item_id = ?
+      `);
+      const upsertMode = db.prepare(`
+        INSERT INTO item_availability_settings (item_id, mode, updated_by, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(item_id) DO UPDATE SET
+          mode = excluded.mode,
+          updated_by = excluded.updated_by,
+          updated_at = CURRENT_TIMESTAMP
+      `);
+
+      if (action === 'set_mode') {
+        for (const itemId of itemIds) {
+          upsertMode.run(itemId, mode, actor);
+          affectedCount += 1;
+        }
+        return;
+      }
+
+      if (action === 'exclusive') {
+        for (const itemId of itemIds) {
+          upsertMode.run(itemId, 'restricted', actor);
+          for (const partyId of partyIds) {
+            upsertRule.run(itemId, partyId, 'available', notes, actor);
+            affectedCount += 1;
+          }
+        }
+        return;
+      }
+
+      if (action === 'clear') {
+        for (const itemId of itemIds) {
+          if (partyIds.length > 0) {
+            for (const partyId of partyIds) {
+              const info = deleteRule.run(itemId, partyId);
+              affectedCount += info.changes;
+            }
+            if (resetModeToAll) {
+              upsertMode.run(itemId, 'all', actor);
+            }
+          } else {
+            const info = deleteAllForItem.run(itemId);
+            affectedCount += info.changes;
+            upsertMode.run(itemId, 'all', actor);
+          }
+        }
+        return;
+      }
+
+      // action === 'available' | 'unavailable'
+      for (const itemId of itemIds) {
+        for (const partyId of partyIds) {
+          upsertRule.run(itemId, partyId, action, notes, actor);
+          affectedCount += 1;
+        }
+      }
+    });
+
+    tx();
+
+    res.json({
+      success: true,
+      affectedCount,
+      message:
+        action === 'exclusive'
+          ? `Restricted ${itemIds.length} item(s) to ${partyIds.length} selected store(s)/party(ies).`
+          : action === 'clear'
+            ? `Cleared availability rule(s) (${affectedCount} updated).`
+            : action === 'set_mode'
+              ? `Updated ${itemIds.length} item(s) mode to ${mode === 'restricted' ? 'Restricted to Selected Parties' : 'Open to All Parties'}.`
+              : `Updated ${affectedCount} item–party availability rule(s) as ${action === 'available' ? 'Available' : 'Unavailable'}.`,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.get('/availability/rules', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureItemAvailabilitySchema(db);
+
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const status = String(req.query.status || 'all').trim();
+
+    let sql = `
+      SELECT
+        r.id,
+        r.item_id,
+        i.item_code,
+        i.item_name,
+        i.company_name,
+        i.packing,
+        COALESCE(ias.mode, 'all') AS availability_mode,
+        r.party_account_id,
+        a.account_code AS party_code,
+        a.account_name AS party_name,
+        COALESCE(a.city, '') AS party_city,
+        r.availability_status,
+        COALESCE(r.notes, '') AS notes,
+        COALESCE(r.updated_by, '') AS updated_by,
+        r.updated_at
+      FROM item_party_availability r
+      INNER JOIN items i ON i.id = r.item_id
+      INNER JOIN accounts a ON a.id = r.party_account_id
+      LEFT JOIN item_availability_settings ias ON ias.item_id = r.item_id
+      WHERE 1 = 1
+    `;
+    const params: any[] = [];
+
+    if (status === 'available' || status === 'unavailable') {
+      sql += ` AND r.availability_status = ?`;
+      params.push(status);
+    } else if (status === 'restricted_mode') {
+      sql += ` AND COALESCE(ias.mode, 'all') = 'restricted'`;
+    }
+
+    if (q) {
+      sql += ` AND (LOWER(i.item_name) LIKE ? OR LOWER(i.item_code) LIKE ? OR LOWER(a.account_name) LIKE ? OR LOWER(a.account_code) LIKE ? OR LOWER(COALESCE(r.notes, '')) LIKE ?)`;
+      const like = `%${q}%`;
+      params.push(like, like, like, like, like);
+    }
+
+    sql += ` ORDER BY r.updated_at DESC, i.item_name ASC, a.account_name ASC`;
+
+    const rules = db.prepare(sql).all(...params) as Array<any>;
+
+    const restrictedItems = db
+      .prepare(
+        `SELECT
+           i.id AS item_id,
+           i.item_code,
+           i.item_name,
+           i.company_name,
+           i.packing,
+           ias.updated_by,
+           ias.updated_at,
+           SUM(CASE WHEN r.availability_status = 'available' THEN 1 ELSE 0 END) AS allowed_party_count,
+           SUM(CASE WHEN r.availability_status = 'unavailable' THEN 1 ELSE 0 END) AS blocked_party_count
+         FROM item_availability_settings ias
+         INNER JOIN items i ON i.id = ias.item_id
+         LEFT JOIN item_party_availability r ON r.item_id = i.id
+         WHERE ias.mode = 'restricted'
+         GROUP BY i.id
+         ORDER BY i.item_name ASC`
+      )
+      .all() as Array<any>;
+
+    res.json({ success: true, rules, restrictedItems });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.delete('/availability/rules/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureItemAvailabilitySchema(db);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid rule ID.' });
+    }
+    const info = db.prepare(`DELETE FROM item_party_availability WHERE id = ?`).run(id);
+    if (info.changes === 0) {
+      return res.status(404).json({ success: false, error: 'Availability rule not found.' });
+    }
+    res.json({ success: true, message: 'Availability rule removed.' });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.get('/availability/party-restrictions', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureItemAvailabilitySchema(db);
+    const partyId = Number(req.query.partyId || 0);
+    if (!Number.isInteger(partyId) || partyId <= 0) {
+      return res.json({ success: true, unavailableItemIds: [], notesByItemId: {} });
+    }
+
+    const explicitUnavailable = db
+      .prepare(
+        `SELECT item_id, COALESCE(notes, '') AS notes
+         FROM item_party_availability
+         WHERE party_account_id = ? AND availability_status = 'unavailable'`
+      )
+      .all(partyId) as Array<{ item_id: number; notes: string }>;
+
+    const restrictedWithoutAllow = db
+      .prepare(
+        `SELECT ias.item_id
+         FROM item_availability_settings ias
+         LEFT JOIN item_party_availability ipa
+           ON ipa.item_id = ias.item_id AND ipa.party_account_id = ? AND ipa.availability_status = 'available'
+         WHERE ias.mode = 'restricted' AND ipa.id IS NULL`
+      )
+      .all(partyId) as Array<{ item_id: number }>;
+
+    const unavailableSet = new Set<number>();
+    const notesByItemId: Record<number, string> = {};
+
+    for (const row of restrictedWithoutAllow) {
+      unavailableSet.add(Number(row.item_id));
+      notesByItemId[Number(row.item_id)] = 'Restricted to selected stores/parties only';
+    }
+    for (const row of explicitUnavailable) {
+      unavailableSet.add(Number(row.item_id));
+      notesByItemId[Number(row.item_id)] = row.notes || 'Marked unavailable for this store/party';
+    }
+
+    res.json({
+      success: true,
+      unavailableItemIds: Array.from(unavailableSet),
+      notesByItemId,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// ============================================================================
+// AVAILABILITY INVOICES (PROMOTIONAL PLACEMENT — NON-LEDGER UNTIL CONVERTED)
+// ============================================================================
+
+function ensureAvailabilityInvoiceSchema(db: ReturnType<typeof getDatabase>) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS availability_invoices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      availability_number TEXT NOT NULL UNIQUE,
+      invoice_date TEXT NOT NULL,
+      due_date TEXT,
+      customer_account_id INTEGER,
+      customer_name TEXT NOT NULL,
+      customer_city TEXT DEFAULT '',
+      customer_phone TEXT DEFAULT '',
+      buyer_name TEXT DEFAULT '',
+      salesman_id INTEGER,
+      salesman_name TEXT DEFAULT 'Counter Pharmacist',
+      company_name TEXT DEFAULT '',
+      invoice_type TEXT NOT NULL DEFAULT 'Wholesale' CHECK(invoice_type IN ('Retail', 'Wholesale')),
+      gross_total REAL NOT NULL DEFAULT 0.0,
+      discount_amount REAL NOT NULL DEFAULT 0.0,
+      tax_amount REAL NOT NULL DEFAULT 0.0,
+      net_total REAL NOT NULL DEFAULT 0.0,
+      returned_amount REAL NOT NULL DEFAULT 0.0,
+      converted_amount REAL NOT NULL DEFAULT 0.0,
+      amount_received REAL NOT NULL DEFAULT 0.0,
+      remaining_amount REAL NOT NULL DEFAULT 0.0,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'partially_settled', 'converted', 'returned', 'settled', 'cancelled')),
+      remarks TEXT DEFAULT '',
+      created_by TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      record_uuid TEXT,
+      FOREIGN KEY (customer_account_id) REFERENCES accounts (id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS availability_invoice_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      availability_id INTEGER NOT NULL,
+      item_id INTEGER NOT NULL,
+      inventory_id INTEGER,
+      item_code TEXT NOT NULL,
+      company_name TEXT DEFAULT '',
+      item_name TEXT NOT NULL,
+      packing TEXT DEFAULT '1x1',
+      units_per_pack INTEGER NOT NULL DEFAULT 1,
+      batch_number TEXT DEFAULT 'DEFAULT-BATCH',
+      expiry_date TEXT DEFAULT '',
+      quantity REAL NOT NULL DEFAULT 0.0,
+      bonus_quantity REAL NOT NULL DEFAULT 0.0,
+      loose_quantity REAL NOT NULL DEFAULT 0.0,
+      total_units REAL NOT NULL DEFAULT 0.0,
+      unit_price REAL NOT NULL DEFAULT 0.0,
+      discount_percent REAL NOT NULL DEFAULT 0.0,
+      discount_amount REAL NOT NULL DEFAULT 0.0,
+      net_rate REAL NOT NULL DEFAULT 0.0,
+      loose_rate REAL NOT NULL DEFAULT 0.0,
+      tax_percent REAL NOT NULL DEFAULT 0.0,
+      tax_amount REAL NOT NULL DEFAULT 0.0,
+      line_total REAL NOT NULL DEFAULT 0.0,
+      cost_price_per_unit REAL NOT NULL DEFAULT 0.0,
+      returned_pack_qty REAL NOT NULL DEFAULT 0.0,
+      returned_loose_qty REAL NOT NULL DEFAULT 0.0,
+      returned_total_units REAL NOT NULL DEFAULT 0.0,
+      converted_pack_qty REAL NOT NULL DEFAULT 0.0,
+      converted_loose_qty REAL NOT NULL DEFAULT 0.0,
+      converted_total_units REAL NOT NULL DEFAULT 0.0,
+      fifo_batches_json TEXT DEFAULT '[]',
+      remarks TEXT DEFAULT '',
+      FOREIGN KEY (availability_id) REFERENCES availability_invoices (id) ON DELETE CASCADE,
+      FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE RESTRICT
+    );
+
+    CREATE TABLE IF NOT EXISTS availability_invoice_settlements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      availability_id INTEGER NOT NULL,
+      settlement_date TEXT NOT NULL,
+      settlement_type TEXT NOT NULL CHECK(settlement_type IN ('return', 'convert_to_sale')),
+      amount REAL NOT NULL DEFAULT 0.0,
+      received_amount REAL NOT NULL DEFAULT 0.0,
+      payment_mode TEXT DEFAULT '',
+      payment_account_id INTEGER,
+      converted_sale_id INTEGER,
+      converted_invoice_number TEXT DEFAULT '',
+      items_json TEXT DEFAULT '[]',
+      remarks TEXT DEFAULT '',
+      created_by TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (availability_id) REFERENCES availability_invoices (id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_avail_inv_date ON availability_invoices(invoice_date);
+    CREATE INDEX IF NOT EXISTS idx_avail_inv_customer ON availability_invoices(customer_account_id);
+    CREATE INDEX IF NOT EXISTS idx_avail_inv_salesman ON availability_invoices(salesman_id);
+    CREATE INDEX IF NOT EXISTS idx_avail_inv_status ON availability_invoices(status);
+    CREATE INDEX IF NOT EXISTS idx_avail_items_parent ON availability_invoice_items(availability_id);
+    CREATE INDEX IF NOT EXISTS idx_avail_settle_parent ON availability_invoice_settlements(availability_id);
+  `);
+
+  const salesCols = db.prepare('PRAGMA table_info(sales)').all() as Array<{ name: string }>;
+  if (!salesCols.some((c) => c.name === 'source_availability_id')) {
+    db.exec('ALTER TABLE sales ADD COLUMN source_availability_id INTEGER;');
+  }
+}
+
+function getNextAvailabilityNumber(db: ReturnType<typeof getDatabase>): string {
+  const row = db
+    .prepare(
+      `SELECT availability_number FROM availability_invoices ORDER BY id DESC LIMIT 1`
+    )
+    .get() as { availability_number?: string } | undefined;
+  let seq = 1;
+  if (row?.availability_number) {
+    const m = String(row.availability_number).match(/(\d+)/);
+    if (m) seq = Number(m[1]) + 1;
+  }
+  while (
+    db
+      .prepare('SELECT id FROM availability_invoices WHERE availability_number = ?')
+      .get(`AV-${String(seq).padStart(4, '0')}`)
+  ) {
+    seq += 1;
+  }
+  return `AV-${String(seq).padStart(4, '0')}`;
+}
+
+function recalculateAvailabilityHeader(db: ReturnType<typeof getDatabase>, availabilityId: number) {
+  const av = db
+    .prepare('SELECT * FROM availability_invoices WHERE id = ?')
+    .get(availabilityId) as Record<string, any> | undefined;
+  if (!av || av.status === 'cancelled') return;
+
+  const items = db
+    .prepare('SELECT * FROM availability_invoice_items WHERE availability_id = ?')
+    .all(availabilityId) as Array<Record<string, any>>;
+
+  const settleAgg = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN settlement_type = 'return' THEN amount ELSE 0 END), 0) AS ret_amt,
+         COALESCE(SUM(CASE WHEN settlement_type = 'convert_to_sale' THEN amount ELSE 0 END), 0) AS conv_amt,
+         COALESCE(SUM(received_amount), 0) AS recv_amt
+       FROM availability_invoice_settlements
+       WHERE availability_id = ?`
+    )
+    .get(availabilityId) as { ret_amt: number; conv_amt: number; recv_amt: number };
+
+  const netTotal = round2(Number(av.net_total || 0));
+  const returnedAmount = round2(Number(settleAgg?.ret_amt || 0));
+  const convertedAmount = round2(Number(settleAgg?.conv_amt || 0));
+  const amountReceived = round2(Number(settleAgg?.recv_amt || 0));
+  const remainingAmount = Math.max(0, round2(netTotal - returnedAmount - convertedAmount));
+
+  let remainingUnitsTotal = 0;
+  for (const it of items) {
+    const orig = Number(it.total_units || 0);
+    const done = Number(it.returned_total_units || 0) + Number(it.converted_total_units || 0);
+    remainingUnitsTotal += Math.max(0, orig - done);
+  }
+
+  let status: string = 'pending';
+  if (remainingUnitsTotal <= 0.001 || remainingAmount <= 0.01) {
+    if (convertedAmount > 0 && returnedAmount > 0) status = 'settled';
+    else if (convertedAmount > 0) status = 'converted';
+    else if (returnedAmount > 0) status = 'returned';
+    else status = 'settled';
+  } else if (returnedAmount > 0 || convertedAmount > 0) {
+    status = 'partially_settled';
+  }
+
+  db.prepare(`
+    UPDATE availability_invoices
+    SET returned_amount = ?,
+        converted_amount = ?,
+        amount_received = ?,
+        remaining_amount = ?,
+        status = ?,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(returnedAmount, convertedAmount, amountReceived, remainingAmount, status, availabilityId);
+}
+
+function adjustInventoryUnits(
+  db: ReturnType<typeof getDatabase>,
+  opts: {
+    inventoryId: number | null;
+    itemId: number;
+    batchNumber?: string;
+    unitsDelta: number; // positive = restore stock, negative = deduct stock
+    movementDate: string;
+    movementType: 'DISPATCH_OUT' | 'RETURN_IN_SALEABLE';
+    referenceType: string;
+    referenceId: number;
+    referenceNumber: string;
+    partyAccountId: number | null;
+    partyName: string;
+    salesmanId: number | null;
+    salesmanName: string;
+    itemCode: string;
+    itemName: string;
+    companyName: string;
+    unitsPerPack: number;
+    tradePrice: number;
+    remarks: string;
+    performedBy: string;
+  }
+): { inventoryId: number | null; batchNumber: string; expiryDate: string; costPricePerUnit: number } {
+  const upp = Math.max(1, Number(opts.unitsPerPack || 1));
+  let bRow: Record<string, any> | undefined;
+
+  if (opts.inventoryId && opts.inventoryId > 0) {
+    bRow = db.prepare('SELECT * FROM inventory WHERE id = ?').get(opts.inventoryId) as Record<string, any> | undefined;
+  }
+  if (!bRow && opts.batchNumber) {
+    bRow = db
+      .prepare('SELECT * FROM inventory WHERE item_id = ? AND batch_number = ? LIMIT 1')
+      .get(opts.itemId, opts.batchNumber) as Record<string, any> | undefined;
+  }
+  if (!bRow) {
+    bRow = db
+      .prepare(
+        `SELECT * FROM inventory
+         WHERE item_id = ?
+         ORDER BY CASE WHEN total_stock_units > 0 THEN 0 ELSE 1 END, expiry_date ASC, id ASC
+         LIMIT 1`
+      )
+      .get(opts.itemId) as Record<string, any> | undefined;
+  }
+
+  if (!bRow) {
+    return {
+      inventoryId: null,
+      batchNumber: opts.batchNumber || 'DEFAULT-BATCH',
+      expiryDate: '',
+      costPricePerUnit: 0,
+    };
+  }
+
+  const bId = Number(bRow.id);
+  const batchUpp = Math.max(1, Number(bRow.units_per_pack || upp));
+  const stripsPerBox = Math.max(1, Number(bRow.strips_per_box || 1));
+  const unitsPerStrip = Math.max(1, Number(bRow.units_per_strip || 1));
+  const prevTotalUnits = Number(bRow.total_stock_units || 0);
+  const newTotalUnits = round2(prevTotalUnits + opts.unitsDelta);
+  const newPackQty = round2(newTotalUnits / batchUpp);
+  const absUnits = Math.abs(newTotalUnits);
+  const remAfterPacks = Math.max(0, absUnits - Math.floor(absUnits / batchUpp) * batchUpp);
+  const newStripQty = unitsPerStrip > 0 ? Math.floor(remAfterPacks / unitsPerStrip) : 0;
+  const newLooseQty =
+    newTotalUnits >= 0 ? round2(absUnits % batchUpp) : -round2(absUnits % batchUpp);
+
+  const packDelta = round2(opts.unitsDelta / batchUpp);
+  // Availability dispatch is NOT a sale yet: only adjust dispatched_pack_qty, leave sold_qty intact
+  const newDispatchedQty = round2(Math.max(0, Number(bRow.dispatched_pack_qty || 0) - packDelta));
+  const status = newTotalUnits <= 0 ? 'out_of_stock' : newPackQty <= 2 ? 'low_stock' : 'in_stock';
+
+  db.prepare(`
+    UPDATE inventory
+    SET total_stock_units = ?,
+        current_pack_qty = ?,
+        current_strip_qty = ?,
+        current_loose_qty = ?,
+        dispatched_pack_qty = ?,
+        status = ?,
+        batch_status = ?,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(
+    newTotalUnits,
+    newPackQty,
+    newStripQty,
+    newLooseQty,
+    newDispatchedQty,
+    status,
+    newPackQty <= 0 ? 'Out of Stock' : 'Active',
+    bId
+  );
+
+  const costPerUnit = Number(bRow.cost_price || 0) > 0
+    ? Number(bRow.cost_price || 0)
+    : Number(bRow.pack_cost || 0) > 0
+      ? Number(bRow.pack_cost || 0) / batchUpp
+      : 0;
+
+  try {
+    recordBatchStockMovement({
+      movementDate: opts.movementDate,
+      itemId: opts.itemId,
+      itemCode: opts.itemCode,
+      itemName: opts.itemName,
+      companyName: opts.companyName,
+      inventoryId: bId,
+      batchNumber: String(bRow.batch_number || opts.batchNumber || 'DEFAULT-BATCH'),
+      expiryDate: String(bRow.expiry_date || ''),
+      purchaseDate: String(bRow.purchase_date || ''),
+      movementType: opts.movementType,
+      referenceType: opts.referenceType,
+      referenceId: opts.referenceId,
+      referenceNumber: opts.referenceNumber,
+      partyAccountId: opts.partyAccountId || undefined,
+      partyName: opts.partyName,
+      salesmanId: opts.salesmanId || undefined,
+      salesmanName: opts.salesmanName,
+      townName: '',
+      quantityPacks: Math.abs(packDelta),
+      bonusPacks: 0,
+      totalUnits: Math.abs(opts.unitsDelta),
+      purchaseRate: Number(bRow.pack_cost || bRow.cost_price || 0),
+      tradePrice: opts.tradePrice,
+      balanceAfterPacks: newPackQty,
+      remarks: opts.remarks,
+      performedBy: opts.performedBy,
+    });
+  } catch {
+    // Stock movement log failure should not block transaction
+  }
+
+  return {
+    inventoryId: bId,
+    batchNumber: String(bRow.batch_number || opts.batchNumber || 'DEFAULT-BATCH'),
+    expiryDate: String(bRow.expiry_date || ''),
+    costPricePerUnit: round2(costPerUnit),
+  };
+}
+
+salesRouter.get('/availability-invoices', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const status = String(req.query.status || 'All').trim();
+    const salesmanId = String(req.query.salesmanId || '').trim();
+    const customerId = String(req.query.customerId || '').trim();
+    const company = String(req.query.company || '').trim();
+    const startDate = String(req.query.startDate || '').trim();
+    const endDate = String(req.query.endDate || '').trim();
+
+    let sql = `
+      SELECT av.*,
+             (SELECT COUNT(*) FROM availability_invoice_items WHERE availability_id = av.id) AS item_count
+      FROM availability_invoices av
+      WHERE 1 = 1
+    `;
+    const params: any[] = [];
+
+    if (status && status !== 'All') {
+      if (status === 'open') {
+        sql += ` AND av.status IN ('pending', 'partially_settled')`;
+      } else {
+        sql += ` AND av.status = ?`;
+        params.push(status);
+      }
+    }
+    if (salesmanId && salesmanId !== 'All') {
+      sql += ` AND av.salesman_id = ?`;
+      params.push(Number(salesmanId));
+    }
+    if (customerId && customerId !== 'All') {
+      sql += ` AND av.customer_account_id = ?`;
+      params.push(Number(customerId));
+    }
+    if (company && company !== 'All') {
+      sql += ` AND LOWER(COALESCE(av.company_name, '')) = LOWER(?)`;
+      params.push(company);
+    }
+    if (startDate) {
+      sql += ` AND av.invoice_date >= ?`;
+      params.push(startDate);
+    }
+    if (endDate) {
+      sql += ` AND av.invoice_date <= ?`;
+      params.push(endDate);
+    }
+    if (q) {
+      sql += ` AND (LOWER(av.availability_number) LIKE ? OR LOWER(av.customer_name) LIKE ? OR LOWER(COALESCE(av.salesman_name, '')) LIKE ? OR LOWER(COALESCE(av.company_name, '')) LIKE ? OR LOWER(COALESCE(av.remarks, '')) LIKE ?)`;
+      const like = `%${q}%`;
+      params.push(like, like, like, like, like);
+    }
+
+    sql += ` ORDER BY av.invoice_date DESC, av.id DESC`;
+
+    const rows = db.prepare(sql).all(...params) as Array<any>;
+
+    const activeRows = rows.filter((r) => r.status !== 'cancelled');
+    const summary = {
+      billCount: activeRows.length,
+      pendingCount: activeRows.filter((r) => r.status === 'pending' || r.status === 'partially_settled').length,
+      totalPlaced: round2(activeRows.reduce((s, r) => s + Number(r.net_total || 0), 0)),
+      totalConverted: round2(activeRows.reduce((s, r) => s + Number(r.converted_amount || 0), 0)),
+      totalReturned: round2(activeRows.reduce((s, r) => s + Number(r.returned_amount || 0), 0)),
+      totalReceived: round2(activeRows.reduce((s, r) => s + Number(r.amount_received || 0), 0)),
+      totalPending: round2(activeRows.reduce((s, r) => s + Number(r.remaining_amount || 0), 0)),
+    };
+
+    res.json({ success: true, data: rows, summary });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.get('/availability-invoices/salesman-summary', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const rows = db
+      .prepare(
+        `SELECT
+           COALESCE(salesman_id, 0) AS salesman_id,
+           COALESCE(NULLIF(TRIM(salesman_name), ''), 'Unassigned') AS salesman_name,
+           COUNT(*) AS total_bills,
+           SUM(CASE WHEN status IN ('pending', 'partially_settled') THEN 1 ELSE 0 END) AS pending_bills,
+           COALESCE(SUM(net_total), 0) AS total_placed,
+           COALESCE(SUM(converted_amount), 0) AS total_converted,
+           COALESCE(SUM(returned_amount), 0) AS total_returned,
+           COALESCE(SUM(amount_received), 0) AS total_received,
+           COALESCE(SUM(remaining_amount), 0) AS total_pending
+         FROM availability_invoices
+         WHERE status != 'cancelled'
+         GROUP BY COALESCE(salesman_id, 0), COALESCE(NULLIF(TRIM(salesman_name), ''), 'Unassigned')
+         ORDER BY total_pending DESC, salesman_name ASC`
+      )
+      .all() as Array<any>;
+
+    res.json({
+      success: true,
+      summary: rows.map((r) => ({
+        ...r,
+        total_placed: round2(Number(r.total_placed || 0)),
+        total_converted: round2(Number(r.total_converted || 0)),
+        total_returned: round2(Number(r.total_returned || 0)),
+        total_received: round2(Number(r.total_received || 0)),
+        total_pending: round2(Number(r.total_pending || 0)),
+      })),
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Clean single-request options for Availability Bills module
+salesRouter.get('/availability-invoices/options', (_req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const companies = (
+      db
+        .prepare(
+          `SELECT DISTINCT company_name FROM items WHERE status = 'Active' AND TRIM(COALESCE(company_name, '')) != '' ORDER BY company_name ASC`
+        )
+        .all() as Array<{ company_name: string }>
+    ).map((r) => r.company_name);
+
+    const items = db
+      .prepare(
+        `SELECT
+           i.id,
+           i.item_code,
+           i.item_name,
+           COALESCE(i.company_name, '') AS company_name,
+           COALESCE(i.packing, '1x1') AS packing,
+           COALESCE(NULLIF(i.units_per_pack, 0), 1) AS units_per_pack,
+           COALESCE(i.trade_price, 0) AS trade_price,
+           COALESCE(i.wholesale_price, 0) AS wholesale_price,
+           COALESCE(i.retail_price, 0) AS retail_price,
+           COALESCE(inv.total_packs, 0) AS available_packs,
+           COALESCE(inv.total_loose, 0) AS available_loose_units
+         FROM items i
+         LEFT JOIN (
+           SELECT
+             item_id,
+             SUM(COALESCE(current_pack_qty, 0)) AS total_packs,
+             SUM(COALESCE(current_loose_qty, 0)) AS total_loose
+           FROM inventory
+           GROUP BY item_id
+         ) inv ON inv.item_id = i.id
+         WHERE i.status = 'Active'
+         ORDER BY i.item_name ASC`
+      )
+      .all() as Array<any>;
+
+    const customers = db
+      .prepare(
+        `SELECT id, account_code, account_name, account_group,
+                COALESCE(city, '') AS city, COALESCE(phone, '') AS phone
+         FROM accounts
+         WHERE status = 'Active'
+           AND (account_group IN ('Customer', 'Customer & Supplier')
+             OR account_type IN ('Customer', 'Customer & Supplier'))
+         ORDER BY account_name ASC`
+      )
+      .all() as Array<any>;
+
+    let salesmen: Array<any> = [];
+    try {
+      salesmen = db
+        .prepare(
+          `SELECT id, COALESCE(name, '') AS name, COALESCE(salesman_code, '') AS salesman_code
+           FROM salesmen
+           WHERE status = 'Active'
+           ORDER BY name ASC`
+        )
+        .all() as Array<any>;
+    } catch {
+      salesmen = [];
+    }
+
+    const financialAccounts = db
+      .prepare(
+        `SELECT id, account_code, account_name, account_group
+         FROM accounts
+         WHERE status = 'Active'
+           AND main_group = 'FINANCIAL ACCOUNTS'
+           AND (account_group IN ('Cash in Hand', 'Bank')
+             OR LOWER(account_name) LIKE '%cash%'
+             OR LOWER(account_name) LIKE '%bank%')
+         ORDER BY CASE WHEN account_code = 'CSH-1010' THEN 0 WHEN account_group = 'Cash in Hand' THEN 1 ELSE 2 END, account_name ASC`
+      )
+      .all() as Array<any>;
+
+    res.json({
+      success: true,
+      companies,
+      items: items.map((r) => ({
+        ...r,
+        units_per_pack: Math.max(1, Number(r.units_per_pack || 1)),
+        trade_price: round2(Number(r.trade_price || 0)),
+        wholesale_price: round2(Number(r.wholesale_price || 0)),
+        retail_price: round2(Number(r.retail_price || 0)),
+        available_packs: round2(Number(r.available_packs || 0)),
+        available_loose_units: round2(Number(r.available_loose_units || 0)),
+      })),
+      customers,
+      salesmen,
+      financialAccounts,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Fetch multiple full availability bills (header + items + settlements) for separate-page batch printing
+salesRouter.post('/availability-invoices/batch-details', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+    const ids = parsePositiveIdList(req.body?.ids);
+    if (ids.length === 0) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const results: Array<any> = [];
+    for (const id of ids) {
+      const invoice = db
+        .prepare('SELECT * FROM availability_invoices WHERE id = ?')
+        .get(id) as Record<string, any> | undefined;
+      if (!invoice) continue;
+
+      const rawItems = db
+        .prepare('SELECT * FROM availability_invoice_items WHERE availability_id = ? ORDER BY id ASC')
+        .all(id) as Array<Record<string, any>>;
+
+      const items = rawItems.map((it) => {
+        const upp = Math.max(1, Number(it.units_per_pack || 1));
+        const origUnits = Number(it.total_units || 0);
+        const retUnits = Number(it.returned_total_units || 0);
+        const convUnits = Number(it.converted_total_units || 0);
+        const remUnits = Math.max(0, round2(origUnits - retUnits - convUnits));
+        const ratio = origUnits > 0 ? remUnits / origUnits : 0;
+        return {
+          ...it,
+          remaining_total_units: remUnits,
+          remaining_pack_qty: Math.floor(remUnits / upp),
+          remaining_loose_qty: round2(remUnits % upp),
+          remaining_line_total: round2(Number(it.line_total || 0) * ratio),
+        };
+      });
+
+      const settlements = db
+        .prepare('SELECT * FROM availability_invoice_settlements WHERE availability_id = ? ORDER BY settlement_date DESC, id DESC')
+        .all(id) as Array<Record<string, any>>;
+
+      results.push({ ...invoice, items, settlements });
+    }
+
+    res.json({ success: true, data: results });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Bulk-create separate Availability Bills for multiple customers from a single set of promotional item(s)
+salesRouter.post('/availability-invoices/bulk-create', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const body = req.body || {};
+    const invoiceDate = String(body.invoice_date || getPakistanDateISO()).trim();
+    const dueDate = String(body.due_date || '').trim() || null;
+    const invoiceType: 'Wholesale' | 'Retail' = body.invoice_type === 'Retail' ? 'Retail' : 'Wholesale';
+    const defaultSalesmanId = body.salesman_id ? Number(body.salesman_id) : null;
+    const defaultSalesmanName = String(body.salesman_name || 'Counter Pharmacist').trim();
+    const companyName = String(body.company_name || '').trim();
+    const remarks = String(body.remarks || '').trim();
+    const actor = String((req as any).user?.full_name || (req as any).user?.username || 'System');
+    const sharedItems = Array.isArray(body.items) ? body.items : [];
+    const customersInput = Array.isArray(body.customers) ? body.customers : [];
+
+    if (sharedItems.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please add at least one promotional item.' });
+    }
+    if (customersInput.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please select at least one customer / store.' });
+    }
+
+    const itemCache = new Map<number, Record<string, any>>();
+    for (const si of sharedItems) {
+      const iid = Number(si.item_id || 0);
+      if (!iid || itemCache.has(iid)) continue;
+      const row = db.prepare('SELECT * FROM items WHERE id = ?').get(iid) as Record<string, any> | undefined;
+      if (row) itemCache.set(iid, row);
+    }
+
+    const createdBills: Array<{ id: number; availability_number: string; customer_name: string; net_total: number }> = [];
+
+    const tx = db.transaction(() => {
+      const insertHeader = db.prepare(`
+        INSERT INTO availability_invoices (
+          availability_number, invoice_date, due_date, customer_account_id, customer_name,
+          customer_city, customer_phone, buyer_name, salesman_id, salesman_name, company_name,
+          invoice_type, gross_total, discount_amount, tax_amount, net_total,
+          returned_amount, converted_amount, amount_received, remaining_amount,
+          status, remarks, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'pending', ?, ?)
+      `);
+
+      const insertItem = db.prepare(`
+        INSERT INTO availability_invoice_items (
+          availability_id, item_id, inventory_id, item_code, company_name, item_name,
+          packing, units_per_pack, batch_number, expiry_date,
+          quantity, bonus_quantity, loose_quantity, total_units,
+          unit_price, discount_percent, discount_amount, net_rate, loose_rate,
+          tax_percent, tax_amount, line_total, cost_price_per_unit,
+          fifo_batches_json, remarks
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const cIn of customersInput) {
+        const custId = Number(cIn.customer_account_id || cIn.id || 0);
+        if (!custId) continue;
+
+        const cust = db
+          .prepare(`SELECT id, account_name, COALESCE(city, '') AS city, COALESCE(phone, '') AS phone FROM accounts WHERE id = ?`)
+          .get(custId) as { id: number; account_name: string; city: string; phone: string } | undefined;
+        if (!cust) continue;
+
+        const custSalesmanId = cIn.salesman_id ? Number(cIn.salesman_id) : defaultSalesmanId;
+        const custSalesmanName = String(cIn.salesman_name || defaultSalesmanName || 'Counter Pharmacist').trim();
+        const custRemarks = String(cIn.remarks || remarks || '').trim();
+        const qtyOverrides: Record<string, { quantity?: number; bonus_quantity?: number; loose_quantity?: number }> =
+          cIn.item_quantities && typeof cIn.item_quantities === 'object' ? cIn.item_quantities : {};
+
+        const lines: Array<any> = [];
+        let grossTotal = 0;
+        let discountTotal = 0;
+        let taxTotal = 0;
+        let netTotal = 0;
+
+        for (const si of sharedItems) {
+          const itemId = Number(si.item_id || 0);
+          const itemRow = itemCache.get(itemId);
+          if (!itemRow) continue;
+
+          const ov = qtyOverrides[String(itemId)] || {};
+          const upp = Math.max(1, Number(si.units_per_pack || itemRow.units_per_pack || 1));
+          const qtyPacks = Math.max(0, Number(ov.quantity ?? si.quantity ?? 0));
+          const bonusQty = Math.max(0, Number(ov.bonus_quantity ?? si.bonus_quantity ?? 0));
+          const looseQty = Math.max(0, Number(ov.loose_quantity ?? si.loose_quantity ?? 0));
+          const totalUnits = round2((qtyPacks + bonusQty) * upp + looseQty);
+          if (totalUnits <= 0) continue;
+
+          const unitPrice = Math.max(
+            0,
+            Number(si.unit_price ?? (invoiceType === 'Retail' ? itemRow.retail_price : itemRow.trade_price) ?? 0)
+          );
+          const looseRate = unitPrice / upp;
+          const lineGross = round2(qtyPacks * unitPrice + looseQty * looseRate);
+          const discPct = Math.max(0, Math.min(100, Number(si.discount_percent || 0)));
+          const discAmt = round2(lineGross * (discPct / 100));
+          const afterDisc = round2(lineGross - discAmt);
+          const taxPct = Math.max(0, Number(si.tax_percent || 0));
+          const taxAmt = round2(afterDisc * (taxPct / 100));
+          const lineTotal = round2(afterDisc + taxAmt);
+          const netRate = qtyPacks > 0 ? round2(afterDisc / qtyPacks) : unitPrice;
+
+          grossTotal = round2(grossTotal + lineGross);
+          discountTotal = round2(discountTotal + discAmt);
+          taxTotal = round2(taxTotal + taxAmt);
+          netTotal = round2(netTotal + lineTotal);
+
+          lines.push({
+            itemId,
+            itemCode: String(itemRow.item_code || ''),
+            companyName: String(itemRow.company_name || ''),
+            itemName: String(itemRow.item_name || ''),
+            packing: String(itemRow.packing || '1x1'),
+            unitsPerPack: upp,
+            qtyPacks,
+            bonusQty,
+            looseQty,
+            totalUnits,
+            unitPrice,
+            discPct,
+            discAmt,
+            netRate,
+            looseRate: round2(looseRate),
+            taxPct,
+            taxAmt,
+            lineTotal,
+          });
+        }
+
+        if (lines.length === 0) continue;
+
+        const avNum = getNextAvailabilityNumber(db);
+        const hdrRes = insertHeader.run(
+          avNum,
+          invoiceDate,
+          dueDate,
+          cust.id,
+          cust.account_name,
+          cust.city || '',
+          cust.phone || '',
+          custSalesmanId,
+          custSalesmanName,
+          companyName || lines[0]?.companyName || '',
+          invoiceType,
+          grossTotal,
+          discountTotal,
+          taxTotal,
+          netTotal,
+          netTotal,
+          custRemarks,
+          actor
+        );
+        const createdId = Number(hdrRes.lastInsertRowid);
+
+        for (const pl of lines) {
+          const invAdj = adjustInventoryUnits(db, {
+            inventoryId: null,
+            itemId: pl.itemId,
+            unitsDelta: -pl.totalUnits,
+            movementDate: invoiceDate,
+            movementType: 'DISPATCH_OUT',
+            referenceType: 'AVAILABILITY_INVOICE',
+            referenceId: createdId,
+            referenceNumber: avNum,
+            partyAccountId: cust.id,
+            partyName: cust.account_name,
+            salesmanId: custSalesmanId,
+            salesmanName: custSalesmanName,
+            itemCode: pl.itemCode,
+            itemName: pl.itemName,
+            companyName: pl.companyName,
+            unitsPerPack: pl.unitsPerPack,
+            tradePrice: pl.unitPrice,
+            remarks: `Availability ${avNum} placed with ${cust.account_name}`,
+            performedBy: actor,
+          });
+
+          insertItem.run(
+            createdId,
+            pl.itemId,
+            invAdj.inventoryId,
+            pl.itemCode,
+            pl.companyName,
+            pl.itemName,
+            pl.packing,
+            pl.unitsPerPack,
+            invAdj.batchNumber || 'DEFAULT-BATCH',
+            invAdj.expiryDate || '',
+            pl.qtyPacks,
+            pl.bonusQty,
+            pl.looseQty,
+            pl.totalUnits,
+            pl.unitPrice,
+            pl.discPct,
+            pl.discAmt,
+            pl.netRate,
+            pl.looseRate,
+            pl.taxPct,
+            pl.taxAmt,
+            pl.lineTotal,
+            invAdj.costPricePerUnit,
+            JSON.stringify(
+              invAdj.inventoryId
+                ? [
+                    {
+                      inventory_id: invAdj.inventoryId,
+                      batch_number: invAdj.batchNumber,
+                      expiry_date: invAdj.expiryDate,
+                      allocated_packs: round2(pl.totalUnits / pl.unitsPerPack),
+                      allocated_units: pl.totalUnits,
+                    },
+                  ]
+                : []
+            ),
+            ''
+          );
+        }
+
+        createdBills.push({
+          id: createdId,
+          availability_number: avNum,
+          customer_name: cust.account_name,
+          net_total: netTotal,
+        });
+      }
+
+      if (createdBills.length === 0) {
+        throw new Error('No bills were created. Make sure at least one customer has item quantity greater than 0.');
+      }
+    });
+
+    tx();
+
+    res.json({
+      success: true,
+      count: createdBills.length,
+      ids: createdBills.map((b) => b.id),
+      bills: createdBills,
+      message: `Issued ${createdBills.length} separate Availability Bill(s). Stock deducted; NOT posted to customer ledgers.`,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.get('/availability-invoices/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid availability invoice ID.' });
+    }
+
+    const invoice = db
+      .prepare('SELECT * FROM availability_invoices WHERE id = ?')
+      .get(id) as Record<string, any> | undefined;
+    if (!invoice) {
+      return res.status(404).json({ success: false, error: 'Availability invoice not found.' });
+    }
+
+    const rawItems = db
+      .prepare('SELECT * FROM availability_invoice_items WHERE availability_id = ? ORDER BY id ASC')
+      .all(id) as Array<Record<string, any>>;
+
+    const items = rawItems.map((it) => {
+      const upp = Math.max(1, Number(it.units_per_pack || 1));
+      const origUnits = Number(it.total_units || 0);
+      const retUnits = Number(it.returned_total_units || 0);
+      const convUnits = Number(it.converted_total_units || 0);
+      const remUnits = Math.max(0, round2(origUnits - retUnits - convUnits));
+      const remPacks = Math.floor(remUnits / upp);
+      const remLoose = round2(remUnits % upp);
+      const ratio = origUnits > 0 ? remUnits / origUnits : 0;
+      return {
+        ...it,
+        remaining_total_units: remUnits,
+        remaining_pack_qty: remPacks,
+        remaining_loose_qty: remLoose,
+        remaining_line_total: round2(Number(it.line_total || 0) * ratio),
+      };
+    });
+
+    const settlements = db
+      .prepare('SELECT * FROM availability_invoice_settlements WHERE availability_id = ? ORDER BY settlement_date DESC, id DESC')
+      .all(id) as Array<Record<string, any>>;
+
+    res.json({ success: true, data: { ...invoice, items, settlements } });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.post('/availability-invoices', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const body = req.body || {};
+    const customerAccountId = Number(body.customer_account_id || 0);
+    const invoiceDate = String(body.invoice_date || getPakistanDateISO()).trim();
+    const dueDate = String(body.due_date || '').trim() || null;
+    const invoiceType: 'Wholesale' | 'Retail' = body.invoice_type === 'Retail' ? 'Retail' : 'Wholesale';
+    const salesmanId = body.salesman_id ? Number(body.salesman_id) : null;
+    const salesmanName = String(body.salesman_name || 'Counter Pharmacist').trim();
+    const companyName = String(body.company_name || '').trim();
+    const buyerName = String(body.buyer_name || '').trim();
+    const remarks = String(body.remarks || '').trim();
+    const actor = String((req as any).user?.full_name || (req as any).user?.username || 'System');
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+
+    if (!customerAccountId || customerAccountId <= 0) {
+      return res.status(400).json({ success: false, error: 'Please select a customer / store.' });
+    }
+    if (rawItems.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please add at least one item.' });
+    }
+
+    const customer = db
+      .prepare('SELECT id, account_name, COALESCE(city, \'\') AS city, COALESCE(phone, \'\') AS phone FROM accounts WHERE id = ?')
+      .get(customerAccountId) as { id: number; account_name: string; city: string; phone: string } | undefined;
+    if (!customer) {
+      return res.status(404).json({ success: false, error: 'Selected customer account not found.' });
+    }
+
+    let createdId = 0;
+    let availabilityNumber = '';
+
+    const tx = db.transaction(() => {
+      availabilityNumber = getNextAvailabilityNumber(db);
+
+      const processedLines: Array<any> = [];
+      let grossTotal = 0;
+      let discountTotal = 0;
+      let taxTotal = 0;
+      let netTotal = 0;
+
+      for (const row of rawItems) {
+        const itemId = Number(row.item_id || 0);
+        if (!itemId) continue;
+        const itemRow = db
+          .prepare('SELECT * FROM items WHERE id = ?')
+          .get(itemId) as Record<string, any> | undefined;
+        if (!itemRow) continue;
+
+        const upp = Math.max(1, Number(row.units_per_pack || itemRow.units_per_pack || 1));
+        const qtyPacks = Math.max(0, Number(row.quantity || 0));
+        const bonusQty = Math.max(0, Number(row.bonus_quantity || 0));
+        const looseQty = Math.max(0, Number(row.loose_quantity || 0));
+        const totalUnits = round2((qtyPacks + bonusQty) * upp + looseQty);
+        if (totalUnits <= 0) continue;
+
+        const unitPrice = Math.max(0, Number(row.unit_price ?? (invoiceType === 'Retail' ? itemRow.retail_price : itemRow.trade_price) ?? 0));
+        const looseRate = Math.max(0, Number(row.loose_rate ?? (unitPrice / upp)));
+        const lineGross = round2(qtyPacks * unitPrice + looseQty * looseRate);
+        const discPct = Math.max(0, Math.min(100, Number(row.discount_percent || 0)));
+        const discAmt = round2(lineGross * (discPct / 100));
+        const afterDisc = round2(lineGross - discAmt);
+        const taxPct = Math.max(0, Number(row.tax_percent || 0));
+        const taxAmt = round2(afterDisc * (taxPct / 100));
+        const lineTotal = round2(afterDisc + taxAmt);
+        const netRate = qtyPacks > 0 ? round2(afterDisc / qtyPacks) : unitPrice;
+
+        grossTotal = round2(grossTotal + lineGross);
+        discountTotal = round2(discountTotal + discAmt);
+        taxTotal = round2(taxTotal + taxAmt);
+        netTotal = round2(netTotal + lineTotal);
+
+        processedLines.push({
+          itemId,
+          inventoryId: row.inventory_id ? Number(row.inventory_id) : null,
+          itemCode: String(itemRow.item_code || ''),
+          companyName: String(itemRow.company_name || ''),
+          itemName: String(itemRow.item_name || ''),
+          packing: String(itemRow.packing || '1x1'),
+          unitsPerPack: upp,
+          batchNumber: String(row.batch_number || '').trim(),
+          expiryDate: String(row.expiry_date || '').trim(),
+          qtyPacks,
+          bonusQty,
+          looseQty,
+          totalUnits,
+          unitPrice,
+          discPct,
+          discAmt,
+          netRate,
+          looseRate,
+          taxPct,
+          taxAmt,
+          lineTotal,
+          remarks: String(row.remarks || '').trim(),
+        });
+      }
+
+      if (processedLines.length === 0) {
+        throw new Error('No valid items with quantity greater than 0.');
+      }
+
+      const hdrRes = db.prepare(`
+        INSERT INTO availability_invoices (
+          availability_number, invoice_date, due_date, customer_account_id, customer_name,
+          customer_city, customer_phone, buyer_name, salesman_id, salesman_name, company_name,
+          invoice_type, gross_total, discount_amount, tax_amount, net_total,
+          returned_amount, converted_amount, amount_received, remaining_amount,
+          status, remarks, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'pending', ?, ?)
+      `).run(
+        availabilityNumber,
+        invoiceDate,
+        dueDate,
+        customer.id,
+        customer.account_name,
+        customer.city || '',
+        customer.phone || '',
+        buyerName,
+        salesmanId,
+        salesmanName,
+        companyName || processedLines[0]?.companyName || '',
+        invoiceType,
+        grossTotal,
+        discountTotal,
+        taxTotal,
+        netTotal,
+        netTotal,
+        remarks,
+        actor
+      );
+      createdId = Number(hdrRes.lastInsertRowid);
+
+      const insertItem = db.prepare(`
+        INSERT INTO availability_invoice_items (
+          availability_id, item_id, inventory_id, item_code, company_name, item_name,
+          packing, units_per_pack, batch_number, expiry_date,
+          quantity, bonus_quantity, loose_quantity, total_units,
+          unit_price, discount_percent, discount_amount, net_rate, loose_rate,
+          tax_percent, tax_amount, line_total, cost_price_per_unit,
+          fifo_batches_json, remarks
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const pl of processedLines) {
+        // Deduct physical stock from inventory immediately (NO customer ledger entry!)
+        const invAdj = adjustInventoryUnits(db, {
+          inventoryId: pl.inventoryId,
+          itemId: pl.itemId,
+          batchNumber: pl.batchNumber,
+          unitsDelta: -pl.totalUnits,
+          movementDate: invoiceDate,
+          movementType: 'DISPATCH_OUT',
+          referenceType: 'AVAILABILITY_INVOICE',
+          referenceId: createdId,
+          referenceNumber: availabilityNumber,
+          partyAccountId: customer.id,
+          partyName: customer.account_name,
+          salesmanId,
+          salesmanName,
+          itemCode: pl.itemCode,
+          itemName: pl.itemName,
+          companyName: pl.companyName,
+          unitsPerPack: pl.unitsPerPack,
+          tradePrice: pl.unitPrice,
+          remarks: `Promotional Availability ${availabilityNumber} placed with ${customer.account_name}`,
+          performedBy: actor,
+        });
+
+        const fifoJson = JSON.stringify(
+          invAdj.inventoryId
+            ? [
+                {
+                  inventory_id: invAdj.inventoryId,
+                  batch_number: invAdj.batchNumber,
+                  expiry_date: invAdj.expiryDate,
+                  allocated_packs: round2(pl.totalUnits / pl.unitsPerPack),
+                  allocated_units: pl.totalUnits,
+                },
+              ]
+            : []
+        );
+
+        insertItem.run(
+          createdId,
+          pl.itemId,
+          invAdj.inventoryId,
+          pl.itemCode,
+          pl.companyName,
+          pl.itemName,
+          pl.packing,
+          pl.unitsPerPack,
+          invAdj.batchNumber || pl.batchNumber || 'DEFAULT-BATCH',
+          invAdj.expiryDate || pl.expiryDate || '',
+          pl.qtyPacks,
+          pl.bonusQty,
+          pl.looseQty,
+          pl.totalUnits,
+          pl.unitPrice,
+          pl.discPct,
+          pl.discAmt,
+          pl.netRate,
+          pl.looseRate,
+          pl.taxPct,
+          pl.taxAmt,
+          pl.lineTotal,
+          invAdj.costPricePerUnit,
+          fifoJson,
+          pl.remarks
+        );
+      }
+    });
+
+    tx();
+
+    const created = db.prepare('SELECT * FROM availability_invoices WHERE id = ?').get(createdId);
+    res.json({
+      success: true,
+      id: createdId,
+      availability_number: availabilityNumber,
+      data: created,
+      message: `Availability bill ${availabilityNumber} created. Stock deducted; NOT posted to customer ledger until converted to Sales.`,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Option 1: Return Availability Items (restores stock, NO customer ledger impact)
+salesRouter.post('/availability-invoices/:id/return', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const avId = Number(req.params.id);
+    const body = req.body || {};
+    const settlementDate = String(body.settlement_date || getPakistanDateISO()).trim();
+    const remarks = String(body.remarks || '').trim();
+    const returnAll = Boolean(body.return_all);
+    const requestedItems = Array.isArray(body.items) ? body.items : [];
+    const actor = String((req as any).user?.full_name || (req as any).user?.username || 'System');
+
+    const av = db.prepare('SELECT * FROM availability_invoices WHERE id = ?').get(avId) as Record<string, any> | undefined;
+    if (!av) return res.status(404).json({ success: false, error: 'Availability invoice not found.' });
+    if (av.status === 'cancelled') return res.status(400).json({ success: false, error: 'Cannot return items on a cancelled availability bill.' });
+
+    const avItems = db
+      .prepare('SELECT * FROM availability_invoice_items WHERE availability_id = ?')
+      .all(avId) as Array<Record<string, any>>;
+
+    const reqMap = new Map<number, { packs: number; loose: number }>();
+    for (const ri of requestedItems) {
+      reqMap.set(Number(ri.availability_item_id || ri.id), {
+        packs: Math.max(0, Number(ri.return_packs || 0)),
+        loose: Math.max(0, Number(ri.return_loose || 0)),
+      });
+    }
+
+    let returnedTotalAmount = 0;
+    const returnedBreakdown: Array<any> = [];
+
+    const tx = db.transaction(() => {
+      for (const it of avItems) {
+        const upp = Math.max(1, Number(it.units_per_pack || 1));
+        const origUnits = Number(it.total_units || 0);
+        const alreadyDone = Number(it.returned_total_units || 0) + Number(it.converted_total_units || 0);
+        const remUnits = Math.max(0, round2(origUnits - alreadyDone));
+        if (remUnits <= 0) continue;
+
+        let retUnits = 0;
+        let retPacks = 0;
+        let retLoose = 0;
+
+        if (returnAll) {
+          retUnits = remUnits;
+          retPacks = Math.floor(remUnits / upp);
+          retLoose = round2(remUnits % upp);
+        } else {
+          const reqQty = reqMap.get(Number(it.id));
+          if (!reqQty) continue;
+          retPacks = reqQty.packs;
+          retLoose = reqQty.loose;
+          retUnits = round2(retPacks * upp + retLoose);
+        }
+
+        if (retUnits <= 0) continue;
+        if (retUnits > remUnits + 0.001) {
+          throw new Error(`Return quantity for ${it.item_name} exceeds remaining availability quantity.`);
+        }
+        retUnits = Math.min(retUnits, remUnits);
+
+        const proportion = origUnits > 0 ? retUnits / origUnits : 0;
+        const retAmount = round2(Number(it.line_total || 0) * proportion);
+        returnedTotalAmount = round2(returnedTotalAmount + retAmount);
+
+        adjustInventoryUnits(db, {
+          inventoryId: it.inventory_id ? Number(it.inventory_id) : null,
+          itemId: Number(it.item_id),
+          batchNumber: String(it.batch_number || ''),
+          unitsDelta: retUnits,
+          movementDate: settlementDate,
+          movementType: 'RETURN_IN_SALEABLE',
+          referenceType: 'AVAILABILITY_RETURN',
+          referenceId: avId,
+          referenceNumber: String(av.availability_number),
+          partyAccountId: av.customer_account_id ? Number(av.customer_account_id) : null,
+          partyName: String(av.customer_name || ''),
+          salesmanId: av.salesman_id ? Number(av.salesman_id) : null,
+          salesmanName: String(av.salesman_name || ''),
+          itemCode: String(it.item_code || ''),
+          itemName: String(it.item_name || ''),
+          companyName: String(it.company_name || ''),
+          unitsPerPack: upp,
+          tradePrice: Number(it.unit_price || 0),
+          remarks: `Availability Return on ${av.availability_number}${remarks ? ` — ${remarks}` : ''}`,
+          performedBy: actor,
+        });
+
+        db.prepare(`
+          UPDATE availability_invoice_items
+          SET returned_pack_qty = returned_pack_qty + ?,
+              returned_loose_qty = returned_loose_qty + ?,
+              returned_total_units = returned_total_units + ?
+          WHERE id = ?
+        `).run(retPacks, retLoose, retUnits, Number(it.id));
+
+        returnedBreakdown.push({
+          availability_item_id: it.id,
+          item_id: it.item_id,
+          item_name: it.item_name,
+          return_packs: retPacks,
+          return_loose: retLoose,
+          return_units: retUnits,
+          amount: retAmount,
+        });
+      }
+
+      if (returnedBreakdown.length === 0) {
+        throw new Error('Please specify at least one item quantity to return.');
+      }
+
+      db.prepare(`
+        INSERT INTO availability_invoice_settlements (
+          availability_id, settlement_date, settlement_type, amount, received_amount,
+          payment_mode, items_json, remarks, created_by
+        ) VALUES (?, ?, 'return', ?, 0, '', ?, ?, ?)
+      `).run(
+        avId,
+        settlementDate,
+        returnedTotalAmount,
+        JSON.stringify(returnedBreakdown),
+        remarks || 'Unsold availability items returned to stock',
+        actor
+      );
+
+      recalculateAvailabilityHeader(db, avId);
+    });
+
+    tx();
+
+    const updated = db.prepare('SELECT * FROM availability_invoices WHERE id = ?').get(avId);
+    res.json({
+      success: true,
+      returnedAmount: returnedTotalAmount,
+      data: updated,
+      message: `Returned ${returnedBreakdown.length} item(s) worth ${returnedTotalAmount.toFixed(2)} back into stock.`,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Option 2: Convert Sold Availability Items to REAL Sales Invoice (+ optional Cash/Bank Receipt)
+salesRouter.post('/availability-invoices/:id/convert-to-sale', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const avId = Number(req.params.id);
+    const body = req.body || {};
+    const saleDate = String(body.settlement_date || getPakistanDateISO()).trim();
+    const convertAll = Boolean(body.convert_all);
+    const paymentMode: 'Cash' | 'Credit' | 'Partial' | 'Bank' =
+      body.payment_mode === 'Cash' || body.payment_mode === 'Bank' || body.payment_mode === 'Partial'
+        ? body.payment_mode
+        : 'Credit';
+    const paymentAccountId = body.payment_account_id ? Number(body.payment_account_id) : null;
+    const requestedReceived = Math.max(0, round2(Number(body.received_amount || 0)));
+    const remarks = String(body.remarks || '').trim();
+    const requestedItems = Array.isArray(body.items) ? body.items : [];
+    const actor = String((req as any).user?.full_name || (req as any).user?.username || 'System');
+
+    const av = db.prepare('SELECT * FROM availability_invoices WHERE id = ?').get(avId) as Record<string, any> | undefined;
+    if (!av) return res.status(404).json({ success: false, error: 'Availability invoice not found.' });
+    if (av.status === 'cancelled') return res.status(400).json({ success: false, error: 'Cannot convert a cancelled availability bill.' });
+
+    const customerAccountId = Number(av.customer_account_id || 0);
+    if (!customerAccountId) {
+      return res.status(400).json({ success: false, error: 'Customer account is missing on this availability bill.' });
+    }
+
+    const avItems = db
+      .prepare('SELECT * FROM availability_invoice_items WHERE availability_id = ?')
+      .all(avId) as Array<Record<string, any>>;
+
+    const reqMap = new Map<number, { packs: number; loose: number }>();
+    for (const ri of requestedItems) {
+      reqMap.set(Number(ri.availability_item_id || ri.id), {
+        packs: Math.max(0, Number(ri.convert_packs || 0)),
+        loose: Math.max(0, Number(ri.convert_loose || 0)),
+      });
+    }
+
+    let createdSaleId = 0;
+    let saleInvoiceNumber = '';
+    let netTotal = 0;
+    let actualPaidAmount = 0;
+
+    const tx = db.transaction(() => {
+      const linesToConvert: Array<any> = [];
+      let grossTotal = 0;
+      let totalDiscountAmount = 0;
+      let totalTaxAmount = 0;
+      let totalCostOfGoodsSold = 0;
+
+      for (const it of avItems) {
+        const upp = Math.max(1, Number(it.units_per_pack || 1));
+        const origUnits = Number(it.total_units || 0);
+        const alreadyDone = Number(it.returned_total_units || 0) + Number(it.converted_total_units || 0);
+        const remUnits = Math.max(0, round2(origUnits - alreadyDone));
+        if (remUnits <= 0) continue;
+
+        let convUnits = 0;
+        let convPacks = 0;
+        let convLoose = 0;
+
+        if (convertAll) {
+          convUnits = remUnits;
+          convPacks = Math.floor(remUnits / upp);
+          convLoose = round2(remUnits % upp);
+        } else {
+          const reqQty = reqMap.get(Number(it.id));
+          if (!reqQty) continue;
+          convPacks = reqQty.packs;
+          convLoose = reqQty.loose;
+          convUnits = round2(convPacks * upp + convLoose);
+        }
+
+        if (convUnits <= 0) continue;
+        if (convUnits > remUnits + 0.001) {
+          throw new Error(`Convert quantity for ${it.item_name} exceeds remaining availability quantity.`);
+        }
+        convUnits = Math.min(convUnits, remUnits);
+
+        const ratio = origUnits > 0 ? convUnits / origUnits : 0;
+        const effectiveLooseRate =
+          Number(it.loose_rate || 0) > 0
+            ? Number(it.loose_rate)
+            : Number(it.unit_price || 0) / upp;
+        const lineGross = round2(convPacks * Number(it.unit_price || 0) + convLoose * effectiveLooseRate);
+        const lineDisc = round2(Number(it.discount_amount || 0) * ratio);
+        const lineTax = round2(Number(it.tax_amount || 0) * ratio);
+        const lineTotal = round2(Number(it.line_total || 0) * ratio);
+        const lineCogs = round2(convUnits * Number(it.cost_price_per_unit || 0));
+
+        grossTotal = round2(grossTotal + lineGross);
+        totalDiscountAmount = round2(totalDiscountAmount + lineDisc);
+        totalTaxAmount = round2(totalTaxAmount + lineTax);
+        netTotal = round2(netTotal + lineTotal);
+        totalCostOfGoodsSold = round2(totalCostOfGoodsSold + lineCogs);
+
+        linesToConvert.push({
+          avItem: it,
+          convPacks,
+          convLoose,
+          convUnits,
+          lineGross,
+          lineDisc,
+          lineTax,
+          lineTotal,
+        });
+      }
+
+      if (linesToConvert.length === 0) {
+        throw new Error('Please select at least one item quantity to convert to Sales.');
+      }
+
+      const taxableAmount = round2(grossTotal - totalDiscountAmount);
+
+      let resolvedPaymentAccountId = paymentAccountId;
+      if (paymentMode === 'Cash') {
+        actualPaidAmount = requestedReceived > 0 ? Math.min(requestedReceived, netTotal) : netTotal;
+      } else if (paymentMode === 'Bank' || paymentMode === 'Partial') {
+        actualPaidAmount = Math.min(requestedReceived, netTotal);
+      } else {
+        actualPaidAmount = 0;
+      }
+
+      if (actualPaidAmount > 0 && !resolvedPaymentAccountId) {
+        const cashAcc = db
+          .prepare(
+            `SELECT id FROM accounts WHERE status = 'Active' AND (account_code = 'CSH-1010' OR LOWER(account_name) LIKE '%cash%') ORDER BY CASE WHEN account_code = 'CSH-1010' THEN 0 ELSE 1 END LIMIT 1`
+          )
+          .get() as { id: number } | undefined;
+        resolvedPaymentAccountId = cashAcc?.id || null;
+      }
+
+      const balanceAmount = Math.max(0, round2(netTotal - actualPaidAmount));
+      saleInvoiceNumber = allocateNextInvoiceNumber('SALE', saleDate);
+
+      const saleRes = db.prepare(`
+        INSERT INTO sales (
+          invoice_number, invoice_date, customer_account_id, customer_name, buyer_name,
+          customer_filer_status, salesman, salesman_id, invoice_type, payment_mode, payment_account_id,
+          gross_total, item_discount_amount, invoice_discount_percent, invoice_discount_amount,
+          discount_amount, taxable_amount, gst_amount, tax_amount, net_total,
+          total_receivable, paid_amount, balance_amount, status, remarks, source_availability_id
+        ) VALUES (?, ?, ?, ?, ?, 'Non-Filer', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)
+      `).run(
+        saleInvoiceNumber,
+        saleDate,
+        customerAccountId,
+        String(av.customer_name || ''),
+        String(av.buyer_name || ''),
+        String(av.salesman_name || 'Counter Pharmacist'),
+        av.salesman_id ? Number(av.salesman_id) : null,
+        av.invoice_type === 'Retail' ? 'Retail' : 'Wholesale',
+        paymentMode,
+        actualPaidAmount > 0 ? resolvedPaymentAccountId : null,
+        grossTotal,
+        totalDiscountAmount,
+        totalDiscountAmount,
+        taxableAmount,
+        totalTaxAmount,
+        totalTaxAmount,
+        netTotal,
+        netTotal,
+        actualPaidAmount,
+        balanceAmount,
+        `Converted from Availability ${av.availability_number}${remarks ? ` — ${remarks}` : ''}`,
+        avId
+      );
+      createdSaleId = Number(saleRes.lastInsertRowid);
+      bindInvoiceNumberRecordId(saleInvoiceNumber, 'SALE', createdSaleId);
+
+      const insertSaleItem = db.prepare(`
+        INSERT INTO sale_items (
+          sale_id, item_id, inventory_id, item_code, company_name, item_name,
+          packing, units_per_pack, batch_number, expiry_date,
+          quantity, bonus_quantity, unit_price, net_rate,
+          discount_percent, discount_amount, loose_quantity, loose_rate, total_units,
+          cost_price_per_unit, gross_amount, taxable_amount, tax_percent, tax_amount,
+          line_total, remarks
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      const breakdown: Array<any> = [];
+      for (const lc of linesToConvert) {
+        const it = lc.avItem;
+        insertSaleItem.run(
+          createdSaleId,
+          Number(it.item_id),
+          it.inventory_id ? Number(it.inventory_id) : null,
+          String(it.item_code || ''),
+          String(it.company_name || ''),
+          String(it.item_name || ''),
+          String(it.packing || '1x1'),
+          Number(it.units_per_pack || 1),
+          String(it.batch_number || 'DEFAULT-BATCH'),
+          String(it.expiry_date || '2028-12-31'),
+          lc.convPacks,
+          Number(it.unit_price || 0),
+          Number(it.net_rate || 0),
+          Number(it.discount_percent || 0),
+          lc.lineDisc,
+          lc.convLoose,
+          Number(it.loose_rate || 0),
+          lc.convUnits,
+          Number(it.cost_price_per_unit || 0),
+          lc.lineGross,
+          round2(lc.lineGross - lc.lineDisc),
+          Number(it.tax_percent || 0),
+          lc.lineTax,
+          lc.lineTotal,
+          `From ${av.availability_number}`
+        );
+
+        // Mark converted qty on availability item (NO second stock deduction!)
+        db.prepare(`
+          UPDATE availability_invoice_items
+          SET converted_pack_qty = converted_pack_qty + ?,
+              converted_loose_qty = converted_loose_qty + ?,
+              converted_total_units = converted_total_units + ?
+          WHERE id = ?
+        `).run(lc.convPacks, lc.convLoose, lc.convUnits, Number(it.id));
+
+        breakdown.push({
+          availability_item_id: it.id,
+          item_id: it.item_id,
+          item_name: it.item_name,
+          convert_packs: lc.convPacks,
+          convert_loose: lc.convLoose,
+          convert_units: lc.convUnits,
+          amount: lc.lineTotal,
+        });
+      }
+
+      // Post normal double-entry Accounting Journal Entry to Customer Ledger & Sales Accounts
+      const salesIncomeAccountId = getSystemAccountId('INC-4010');
+      const salesDiscountAccountId = getSystemAccountId('DIS-5015');
+      const gstPayableAccountId = getSystemAccountId('TAX-2045');
+      const cogsAccountId = getSystemAccountId('EXP-5005');
+      const inventoryAssetAccountId = getSystemAccountId('INV-1030');
+
+      const pendingLines: Array<{ accountId: number; ledgerType: string; debit: number; credit: number; narration: string }> = [];
+      if (netTotal > 0) {
+        pendingLines.push({
+          accountId: customerAccountId,
+          ledgerType: 'customer',
+          debit: netTotal,
+          credit: 0,
+          narration: `Sales Invoice ${saleInvoiceNumber} (from Availability ${av.availability_number}) receivable from ${av.customer_name}`,
+        });
+      }
+      if (totalDiscountAmount > 0) {
+        pendingLines.push({
+          accountId: salesDiscountAccountId,
+          ledgerType: 'general',
+          debit: totalDiscountAmount,
+          credit: 0,
+          narration: `Discount allowed on ${saleInvoiceNumber}`,
+        });
+      }
+      const salesRevBase = round2(netTotal + totalDiscountAmount - totalTaxAmount);
+      if (salesRevBase > 0) {
+        pendingLines.push({
+          accountId: salesIncomeAccountId,
+          ledgerType: 'general',
+          debit: 0,
+          credit: salesRevBase,
+          narration: `Medicine Sales Income on ${saleInvoiceNumber} (from ${av.availability_number})`,
+        });
+      }
+      if (totalTaxAmount > 0) {
+        pendingLines.push({
+          accountId: gstPayableAccountId,
+          ledgerType: 'general',
+          debit: 0,
+          credit: totalTaxAmount,
+          narration: `Output GST collected on ${saleInvoiceNumber}`,
+        });
+      }
+      if (totalCostOfGoodsSold > 0) {
+        pendingLines.push({
+          accountId: cogsAccountId,
+          ledgerType: 'general',
+          debit: totalCostOfGoodsSold,
+          credit: 0,
+          narration: `Cost of Goods Sold on ${saleInvoiceNumber}`,
+        });
+        pendingLines.push({
+          accountId: inventoryAssetAccountId,
+          ledgerType: 'general',
+          debit: 0,
+          credit: totalCostOfGoodsSold,
+          narration: `Inventory Asset recognized for ${saleInvoiceNumber} (dispatched on ${av.availability_number})`,
+        });
+      }
+
+      const insertJeLine = db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `);
+
+      const affectedAccounts = new Set<number>([customerAccountId]);
+      let journalEntryId: number | null = null;
+      if (pendingLines.length > 0) {
+        const jeDebit = round2(pendingLines.reduce((s, l) => s + l.debit, 0));
+        const jeCredit = round2(pendingLines.reduce((s, l) => s + l.credit, 0));
+        const jeNumber = getNextJournalNumber('JE-SAL');
+        const jeRes = db.prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id, description,
+            total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'SALE', ?, ?, ?, ?, 1, 'posted')
+        `).run(
+          jeNumber,
+          saleDate,
+          createdSaleId,
+          `Sales Invoice ${saleInvoiceNumber} (Converted from Availability ${av.availability_number})`,
+          jeDebit,
+          jeCredit
+        );
+        journalEntryId = Number(jeRes.lastInsertRowid);
+        for (const pl of pendingLines) {
+          insertJeLine.run(journalEntryId, pl.accountId, pl.ledgerType, pl.debit, pl.credit, pl.narration);
+          affectedAccounts.add(pl.accountId);
+        }
+      }
+
+      let paymentJournalEntryId: number | null = null;
+      if (actualPaidAmount > 0 && resolvedPaymentAccountId) {
+        const payJeNumber = getNextJournalNumber('JE-SRC');
+        const payJeRes = db.prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id, description,
+            total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'SALE', ?, ?, ?, ?, 1, 'posted')
+        `).run(
+          payJeNumber,
+          saleDate,
+          createdSaleId,
+          `Receipt against ${saleInvoiceNumber} (Availability ${av.availability_number} — ${paymentMode})`,
+          actualPaidAmount,
+          actualPaidAmount
+        );
+        paymentJournalEntryId = Number(payJeRes.lastInsertRowid);
+        insertJeLine.run(
+          paymentJournalEntryId,
+          resolvedPaymentAccountId,
+          'general',
+          actualPaidAmount,
+          0,
+          `Payment received against ${saleInvoiceNumber}`
+        );
+        insertJeLine.run(
+          paymentJournalEntryId,
+          customerAccountId,
+          'customer',
+          0,
+          actualPaidAmount,
+          `Payment received from ${av.customer_name} against ${saleInvoiceNumber}`
+        );
+        affectedAccounts.add(resolvedPaymentAccountId);
+      }
+
+      db.prepare(`
+        UPDATE sales SET journal_entry_id = ?, payment_journal_entry_id = ? WHERE id = ?
+      `).run(journalEntryId, paymentJournalEntryId, createdSaleId);
+
+      for (const accId of affectedAccounts) {
+        recalculateAccountBalance(accId);
+      }
+
+      db.prepare(`
+        INSERT INTO availability_invoice_settlements (
+          availability_id, settlement_date, settlement_type, amount, received_amount,
+          payment_mode, payment_account_id, converted_sale_id, converted_invoice_number,
+          items_json, remarks, created_by
+        ) VALUES (?, ?, 'convert_to_sale', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        avId,
+        saleDate,
+        netTotal,
+        actualPaidAmount,
+        paymentMode,
+        resolvedPaymentAccountId,
+        createdSaleId,
+        saleInvoiceNumber,
+        JSON.stringify(breakdown),
+        remarks || `Converted to Sales Invoice ${saleInvoiceNumber}`,
+        actor
+      );
+
+      recalculateAvailabilityHeader(db, avId);
+    });
+
+    tx();
+
+    const updated = db.prepare('SELECT * FROM availability_invoices WHERE id = ?').get(avId);
+    res.json({
+      success: true,
+      convertedSaleId: createdSaleId,
+      convertedInvoiceNumber: saleInvoiceNumber,
+      convertedAmount: netTotal,
+      receivedAmount: actualPaidAmount,
+      data: updated,
+      message: `Converted to Sales Invoice ${saleInvoiceNumber} (${netTotal.toFixed(2)}) and posted to Customer Ledger.`,
+    });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+salesRouter.post('/availability-invoices/:id/cancel', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureAvailabilityInvoiceSchema(db);
+
+    const avId = Number(req.params.id);
+    const actor = String((req as any).user?.full_name || (req as any).user?.username || 'System');
+    const av = db.prepare('SELECT * FROM availability_invoices WHERE id = ?').get(avId) as Record<string, any> | undefined;
+    if (!av) return res.status(404).json({ success: false, error: 'Availability invoice not found.' });
+    if (av.status === 'cancelled') return res.status(400).json({ success: false, error: 'Already cancelled.' });
+    if (Number(av.returned_amount || 0) > 0 || Number(av.converted_amount || 0) > 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Cannot cancel an availability bill that already has returns or sales conversions.',
+      });
+    }
+
+    const avItems = db
+      .prepare('SELECT * FROM availability_invoice_items WHERE availability_id = ?')
+      .all(avId) as Array<Record<string, any>>;
+
+    const tx = db.transaction(() => {
+      for (const it of avItems) {
+        const units = Number(it.total_units || 0);
+        if (units <= 0) continue;
+        adjustInventoryUnits(db, {
+          inventoryId: it.inventory_id ? Number(it.inventory_id) : null,
+          itemId: Number(it.item_id),
+          batchNumber: String(it.batch_number || ''),
+          unitsDelta: units,
+          movementDate: getPakistanDateISO(),
+          movementType: 'RETURN_IN_SALEABLE',
+          referenceType: 'AVAILABILITY_CANCEL',
+          referenceId: avId,
+          referenceNumber: String(av.availability_number),
+          partyAccountId: av.customer_account_id ? Number(av.customer_account_id) : null,
+          partyName: String(av.customer_name || ''),
+          salesmanId: av.salesman_id ? Number(av.salesman_id) : null,
+          salesmanName: String(av.salesman_name || ''),
+          itemCode: String(it.item_code || ''),
+          itemName: String(it.item_name || ''),
+          companyName: String(it.company_name || ''),
+          unitsPerPack: Number(it.units_per_pack || 1),
+          tradePrice: Number(it.unit_price || 0),
+          remarks: `Availability Bill ${av.availability_number} Cancelled — Stock restored`,
+          performedBy: actor,
+        });
+      }
+
+      db.prepare(`
+        UPDATE availability_invoices
+        SET status = 'cancelled', remaining_amount = 0, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(avId);
+    });
+
+    tx();
+
+    res.json({ success: true, message: `Availability bill ${av.availability_number} cancelled and stock restored.` });
+  } catch (err: unknown) {
+    res.status(500).json({ success: false, error: err instanceof Error ? err.message : String(err) });
   }
 });
 

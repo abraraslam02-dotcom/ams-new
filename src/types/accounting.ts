@@ -100,6 +100,7 @@ export type FinancialReportKey =
   | 'day-book'
   | 'account-summary'
   | 'customer-outstanding'
+  | 'customer-recovery-sheet'
   | 'supplier-outstanding'
   | 'expense-summary'
   | 'income-summary'

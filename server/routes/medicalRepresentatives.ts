@@ -9,6 +9,8 @@ import {
   buildMRAssignmentResolver,
   loadItemPrincipalGroupCatalog,
   generateDailyWhatsAppMessage,
+  buildManagerHierarchyMaps,
+  inferManagerHierarchyLevel,
 } from '../services/mrCalculationService.ts';
 
 export const medicalRepresentativesRouter = Router();
@@ -50,12 +52,14 @@ medicalRepresentativesRouter.get('/dashboard', (req: Request, res: Response) => 
     const date = (req.query.date as string) || getPakistanDateISO().slice(0, 10);
     const mrId = req.query.mrId ? parseInt(req.query.mrId as string, 10) : null;
     const principalId = req.query.principalId ? parseInt(req.query.principalId as string, 10) : null;
+    const managerId = req.query.managerId ? parseInt(req.query.managerId as string, 10) : null;
 
     const perf = calculateMRPerformance({
       monthStr: month,
       asOfDate: date,
       mrId,
       principalId,
+      managerId,
     });
 
     // 1. Daily trend for the current month
@@ -139,11 +143,18 @@ medicalRepresentativesRouter.get('/representatives', (req: Request, res: Respons
     const db = getDatabase();
     const search = req.query.search ? String(req.query.search).trim() : '';
     const status = req.query.status ? String(req.query.status).trim() : '';
+    const managerIdParam = req.query.managerId ? String(req.query.managerId).trim() : '';
+
+    const hierarchy = buildManagerHierarchyMaps();
 
     let sql = `
       SELECT 
         r.*,
         c.company_name as default_principal_name,
+        mgr.manager_code as manager_code,
+        mgr.manager_name as manager_name,
+        mgr.designation as manager_designation,
+        mgr.territory as manager_territory,
         (
           SELECT COUNT(*) 
           FROM mr_assignments a 
@@ -151,21 +162,36 @@ medicalRepresentativesRouter.get('/representatives', (req: Request, res: Respons
         ) as active_assignments_count
       FROM mr_representatives r
       LEFT JOIN item_companies c ON c.id = r.principal_id
+      LEFT JOIN mr_managers mgr ON mgr.id = r.manager_id
       WHERE 1=1
     `;
     const params: any[] = [];
 
     if (search) {
-      sql += ` AND (r.mr_code LIKE ? OR r.mr_name LIKE ? OR r.mobile_number LIKE ?)`;
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      sql += ` AND (r.mr_code LIKE ? OR r.mr_name LIKE ? OR r.mobile_number LIKE ? OR COALESCE(mgr.manager_name, '') LIKE ?)`;
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
     }
     if (status && status !== 'all') {
       sql += ` AND r.status = ?`;
       params.push(status);
     }
+    if (managerIdParam === 'unassigned') {
+      sql += ` AND r.manager_id IS NULL`;
+    } else if (managerIdParam && managerIdParam !== 'all') {
+      const mId = parseInt(managerIdParam, 10);
+      if (Number.isFinite(mId) && mId > 0) {
+        const teamIds = hierarchy.getDescendantIds(mId, true);
+        const ph = Array.from(teamIds).map(() => '?').join(',');
+        sql += ` AND r.manager_id IN (${ph})`;
+        params.push(...Array.from(teamIds));
+      }
+    }
 
     sql += ` ORDER BY r.mr_code ASC`;
-    const rows = db.prepare(sql).all(...params);
+    const rows = (db.prepare(sql).all(...params) as any[]).map((r) => ({
+      ...r,
+      manager_chain: r.manager_id ? hierarchy.getChainString(r.manager_id) : null,
+    }));
     return res.json({ success: true, representatives: rows });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
@@ -175,7 +201,7 @@ medicalRepresentativesRouter.get('/representatives', (req: Request, res: Respons
 medicalRepresentativesRouter.post('/representatives', (req: Request, res: Response) => {
   try {
     const db = getDatabase();
-    const { mr_name, mobile_number, whatsapp_number, principal_id, joining_date, status, remarks } =
+    const { mr_name, mobile_number, whatsapp_number, principal_id, manager_id, joining_date, status, remarks } =
       req.body;
 
     if (!mr_name || !String(mr_name).trim()) {
@@ -183,6 +209,14 @@ medicalRepresentativesRouter.post('/representatives', (req: Request, res: Respon
     }
     if (!mobile_number || !String(mobile_number).trim()) {
       return res.status(400).json({ success: false, error: 'Mobile number is required.' });
+    }
+
+    const parsedManagerId = manager_id ? parseInt(manager_id, 10) : null;
+    if (parsedManagerId) {
+      const mgrExists = db.prepare('SELECT id FROM mr_managers WHERE id = ?').get(parsedManagerId);
+      if (!mgrExists) {
+        return res.status(400).json({ success: false, error: 'Selected reporting manager not found.' });
+      }
     }
 
     // Auto-generate MR Code (MR-001, MR-002...)
@@ -206,9 +240,9 @@ medicalRepresentativesRouter.post('/representatives', (req: Request, res: Respon
     const insertResult = db
       .prepare(`
         INSERT INTO mr_representatives (
-          mr_code, mr_name, mobile_number, whatsapp_number, principal_id, joining_date,
+          mr_code, mr_name, mobile_number, whatsapp_number, principal_id, manager_id, joining_date,
           status, remarks, created_at, updated_at, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'), ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'), ?)
       `)
       .run(
         autoCode,
@@ -216,6 +250,7 @@ medicalRepresentativesRouter.post('/representatives', (req: Request, res: Respon
         String(mobile_number).trim(),
         whatsapp_number ? String(whatsapp_number).trim() : null,
         principal_id ? parseInt(principal_id, 10) : null,
+        parsedManagerId,
         cleanDate,
         cleanStatus,
         remarks ? String(remarks).trim() : null,
@@ -229,7 +264,7 @@ medicalRepresentativesRouter.post('/representatives', (req: Request, res: Respon
       action: 'CREATE_MR',
       entityType: 'mr_representatives',
       entityId: newId,
-      details: { mrCode: autoCode, mrName: mr_name, mobile: mobile_number },
+      details: { mrCode: autoCode, mrName: mr_name, mobile: mobile_number, managerId: parsedManagerId },
       ipAddress: req.ip,
     });
 
@@ -244,35 +279,54 @@ medicalRepresentativesRouter.put('/representatives/:id', (req: Request, res: Res
   try {
     const db = getDatabase();
     const id = parseInt(req.params.id, 10);
-    const { mr_name, mobile_number, whatsapp_number, principal_id, joining_date, status, remarks } =
-      req.body;
+    const body = req.body || {};
 
-    const existing = db.prepare('SELECT * FROM mr_representatives WHERE id = ?').get(id);
+    const existing = db.prepare('SELECT * FROM mr_representatives WHERE id = ?').get(id) as any;
     if (!existing) {
       return res.status(404).json({ success: false, error: 'Representative not found.' });
+    }
+
+    const hasWhatsapp = Object.prototype.hasOwnProperty.call(body, 'whatsapp_number');
+    const hasPrincipal = Object.prototype.hasOwnProperty.call(body, 'principal_id');
+    const hasManager = Object.prototype.hasOwnProperty.call(body, 'manager_id');
+    const hasRemarks = Object.prototype.hasOwnProperty.call(body, 'remarks');
+
+    const nextManagerId = hasManager
+      ? body.manager_id
+        ? parseInt(body.manager_id, 10)
+        : null
+      : existing.manager_id;
+
+    if (nextManagerId) {
+      const mgrExists = db.prepare('SELECT id FROM mr_managers WHERE id = ?').get(nextManagerId);
+      if (!mgrExists) {
+        return res.status(400).json({ success: false, error: 'Selected reporting manager not found.' });
+      }
     }
 
     db.prepare(`
       UPDATE mr_representatives
       SET 
-        mr_name = COALESCE(?, mr_name),
-        mobile_number = COALESCE(?, mobile_number),
+        mr_name = ?,
+        mobile_number = ?,
         whatsapp_number = ?,
         principal_id = ?,
-        joining_date = COALESCE(?, joining_date),
-        status = COALESCE(?, status),
+        manager_id = ?,
+        joining_date = ?,
+        status = ?,
         remarks = ?,
         updated_at = datetime('now', 'localtime'),
         updated_by = ?
       WHERE id = ?
     `).run(
-      mr_name ? String(mr_name).trim() : null,
-      mobile_number ? String(mobile_number).trim() : null,
-      whatsapp_number ? String(whatsapp_number).trim() : null,
-      principal_id ? parseInt(principal_id, 10) : null,
-      joining_date ? String(joining_date).trim() : null,
-      status || null,
-      remarks ? String(remarks).trim() : null,
+      body.mr_name ? String(body.mr_name).trim() : existing.mr_name,
+      body.mobile_number ? String(body.mobile_number).trim() : existing.mobile_number,
+      hasWhatsapp ? (body.whatsapp_number ? String(body.whatsapp_number).trim() : null) : existing.whatsapp_number,
+      hasPrincipal ? (body.principal_id ? parseInt(body.principal_id, 10) : null) : existing.principal_id,
+      nextManagerId,
+      body.joining_date ? String(body.joining_date).trim() : existing.joining_date,
+      body.status || existing.status,
+      hasRemarks ? (body.remarks ? String(body.remarks).trim() : null) : existing.remarks,
       (req as any).user?.username || 'admin',
       id
     );
@@ -283,7 +337,7 @@ medicalRepresentativesRouter.put('/representatives/:id', (req: Request, res: Res
       action: 'UPDATE_MR',
       entityType: 'mr_representatives',
       entityId: id,
-      details: { old: existing, updated: req.body },
+      details: { old: existing, updated: body },
       ipAddress: req.ip,
     });
 
@@ -960,12 +1014,14 @@ medicalRepresentativesRouter.get('/reports/daily', (req: Request, res: Response)
     const month = date.slice(0, 7);
     const mrId = req.query.mrId ? parseInt(req.query.mrId as string, 10) : null;
     const principalId = req.query.principalId ? parseInt(req.query.principalId as string, 10) : null;
+    const managerId = req.query.managerId ? parseInt(req.query.managerId as string, 10) : null;
 
     const perf = calculateMRPerformance({
       monthStr: month,
       asOfDate: date,
       mrId,
       principalId,
+      managerId,
     });
 
     return res.json({
@@ -985,11 +1041,13 @@ medicalRepresentativesRouter.get('/reports/monthly', (req: Request, res: Respons
     const month = (req.query.month as string) || getPakistanDateISO().slice(0, 7);
     const mrId = req.query.mrId ? parseInt(req.query.mrId as string, 10) : null;
     const principalId = req.query.principalId ? parseInt(req.query.principalId as string, 10) : null;
+    const managerId = req.query.managerId ? parseInt(req.query.managerId as string, 10) : null;
 
     const perf = calculateMRPerformance({
       monthStr: month,
       mrId,
       principalId,
+      managerId,
     });
 
     return res.json({
@@ -1300,8 +1358,9 @@ medicalRepresentativesRouter.get('/reports/rankings', (req: Request, res: Respon
   try {
     const month = (req.query.month as string) || getPakistanDateISO().slice(0, 7);
     const sortBy = (req.query.sortBy as string) || 'val_percent'; // 'val_percent' | 'qty_percent' | 'sales_val' | 'qty'
+    const managerId = req.query.managerId ? parseInt(req.query.managerId as string, 10) : null;
 
-    const perf = calculateMRPerformance({ monthStr: month });
+    const perf = calculateMRPerformance({ monthStr: month, managerId });
     const records = [...perf.records];
 
     records.sort((a, b) => {
@@ -1684,6 +1743,649 @@ medicalRepresentativesRouter.get('/audit-logs', (req: Request, res: Response) =>
       .prepare('SELECT * FROM mr_audit_logs ORDER BY id DESC LIMIT ?')
       .all(limit);
     return res.json({ success: true, logs: rows });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// =========================================================================
+// 16. MR MANAGERS & MULTI-LEVEL HIERARCHY
+// =========================================================================
+medicalRepresentativesRouter.get('/managers', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const search = req.query.search ? String(req.query.search).trim().toLowerCase() : '';
+    const status = req.query.status ? String(req.query.status).trim() : '';
+    const designation = req.query.designation ? String(req.query.designation).trim() : '';
+    const principalId = req.query.principalId ? parseInt(req.query.principalId as string, 10) : null;
+
+    const hierarchy = buildManagerHierarchyMaps();
+    const allMRs = db
+      .prepare('SELECT id, mr_code, mr_name, status, manager_id FROM mr_representatives')
+      .all() as Array<{ id: number; mr_code: string; mr_name: string; status: string; manager_id: number | null }>;
+
+    const directMRCount = new Map<number, number>();
+    const activeDirectMRCount = new Map<number, number>();
+    for (const mr of allMRs) {
+      if (mr.manager_id) {
+        directMRCount.set(mr.manager_id, (directMRCount.get(mr.manager_id) || 0) + 1);
+        if (mr.status === 'Active') {
+          activeDirectMRCount.set(mr.manager_id, (activeDirectMRCount.get(mr.manager_id) || 0) + 1);
+        }
+      }
+    }
+
+    let rows = hierarchy.managers.map((m) => {
+      const parent = m.parent_manager_id ? hierarchy.byId.get(m.parent_manager_id) : undefined;
+      const descendantIds = hierarchy.getDescendantIds(m.id, true);
+      const subManagerIds = hierarchy.getDescendantIds(m.id, false);
+      const directSubManagers = hierarchy.childrenMap.get(m.id) || [];
+
+      let totalTeamMRs = 0;
+      let activeTeamMRs = 0;
+      for (const mid of descendantIds) {
+        totalTeamMRs += directMRCount.get(mid) || 0;
+        activeTeamMRs += activeDirectMRCount.get(mid) || 0;
+      }
+
+      return {
+        ...m,
+        parent_manager_name: parent?.manager_name || null,
+        parent_manager_code: parent?.manager_code || null,
+        parent_manager_designation: parent?.designation || null,
+        manager_chain: hierarchy.getChainString(m.id),
+        direct_sub_managers_count: directSubManagers.length,
+        total_sub_managers_count: subManagerIds.size,
+        direct_mrs_count: directMRCount.get(m.id) || 0,
+        active_direct_mrs_count: activeDirectMRCount.get(m.id) || 0,
+        total_team_mrs_count: totalTeamMRs,
+        active_team_mrs_count: activeTeamMRs,
+      };
+    });
+
+    if (search) {
+      rows = rows.filter(
+        (m) =>
+          m.manager_name.toLowerCase().includes(search) ||
+          m.manager_code.toLowerCase().includes(search) ||
+          (m.designation || '').toLowerCase().includes(search) ||
+          (m.mobile_number || '').toLowerCase().includes(search) ||
+          (m.territory || '').toLowerCase().includes(search)
+      );
+    }
+    if (status && status !== 'all') {
+      rows = rows.filter((m) => m.status === status);
+    }
+    if (designation && designation !== 'all') {
+      rows = rows.filter((m) => m.designation.toLowerCase() === designation.toLowerCase());
+    }
+    if (principalId) {
+      rows = rows.filter((m) => m.principal_id === principalId);
+    }
+
+    const totalMRs = allMRs.filter((r) => r.status === 'Active').length;
+    const assignedActiveMRs = allMRs.filter((r) => r.status === 'Active' && r.manager_id).length;
+    const designations = Array.from(new Set(hierarchy.managers.map((m) => m.designation).filter(Boolean))).sort();
+
+    return res.json({
+      success: true,
+      managers: rows,
+      designations,
+      summary: {
+        totalManagers: hierarchy.managers.length,
+        activeManagers: hierarchy.managers.filter((m) => m.status === 'Active').length,
+        topLevelManagers: hierarchy.managers.filter((m) => m.status === 'Active' && !m.parent_manager_id).length,
+        totalActiveMRs: totalMRs,
+        assignedActiveMRs,
+        unassignedActiveMRs: Math.max(0, totalMRs - assignedActiveMRs),
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+medicalRepresentativesRouter.get('/managers/hierarchy', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const month = (req.query.month as string) || getPakistanDateISO().slice(0, 7);
+    const date = (req.query.date as string) || getPakistanDateISO().slice(0, 10);
+
+    const hierarchy = buildManagerHierarchyMaps();
+    const perf = calculateMRPerformance({ monthStr: month, asOfDate: date });
+
+    const perfByMrId = new Map<number, (typeof perf.records)[number]>();
+    for (const r of perf.records) {
+      perfByMrId.set(r.mrId, r);
+    }
+
+    const allMRs = db
+      .prepare(`
+        SELECT r.*, c.company_name as default_principal_name
+        FROM mr_representatives r
+        LEFT JOIN item_companies c ON c.id = r.principal_id
+        ORDER BY r.mr_code ASC
+      `)
+      .all() as any[];
+
+    const mrsByManager = new Map<number, any[]>();
+    const unassignedMRs: any[] = [];
+
+    for (const mr of allMRs) {
+      const p = perfByMrId.get(mr.id);
+      const enriched = {
+        id: mr.id,
+        mr_code: mr.mr_code,
+        mr_name: mr.mr_name,
+        mobile_number: mr.mobile_number,
+        whatsapp_number: mr.whatsapp_number,
+        status: mr.status,
+        manager_id: mr.manager_id,
+        default_principal_name: mr.default_principal_name,
+        todaySalesValue: p?.todaySalesValue || 0,
+        mtdSalesValue: p?.mtdSalesValue || 0,
+        monthlyTargetValue: p?.monthlyTargetValue || 0,
+        pendingTargetValue: p?.pendingTargetValue || 0,
+        mtdNetQty: p?.mtdNetQty || 0,
+        valueAchievementPercent: p?.valueAchievementPercent ?? null,
+      };
+      if (mr.manager_id && hierarchy.byId.has(mr.manager_id)) {
+        const list = mrsByManager.get(mr.manager_id) || [];
+        list.push(enriched);
+        mrsByManager.set(mr.manager_id, list);
+      } else {
+        unassignedMRs.push(enriched);
+      }
+    }
+
+    const buildNode = (managerId: number, visited: Set<number>): any | null => {
+      if (visited.has(managerId)) return null;
+      const mgr = hierarchy.byId.get(managerId);
+      if (!mgr) return null;
+
+      const nextVisited = new Set(visited);
+      nextVisited.add(managerId);
+
+      const childIds = hierarchy.childrenMap.get(managerId) || [];
+      const subManagers = childIds
+        .map((cid) => buildNode(cid, nextVisited))
+        .filter(Boolean);
+
+      const directMRs = mrsByManager.get(managerId) || [];
+
+      let teamTargetValue = 0;
+      let teamActualSales = 0;
+      let teamTodaySales = 0;
+      let teamQtySold = 0;
+      let activeTeamMRsCount = 0;
+      let totalTeamMRsCount = directMRs.length;
+
+      for (const mr of directMRs) {
+        if (mr.status === 'Active') {
+          activeTeamMRsCount++;
+          teamTargetValue += mr.monthlyTargetValue;
+          teamActualSales += mr.mtdSalesValue;
+          teamTodaySales += mr.todaySalesValue;
+          teamQtySold += mr.mtdNetQty;
+        }
+      }
+      for (const sub of subManagers) {
+        activeTeamMRsCount += sub.activeTeamMRsCount;
+        totalTeamMRsCount += sub.totalTeamMRsCount;
+        teamTargetValue += sub.teamTargetValue;
+        teamActualSales += sub.teamActualSales;
+        teamTodaySales += sub.teamTodaySales;
+        teamQtySold += sub.teamQtySold;
+      }
+
+      const teamPendingTarget = Math.max(0, teamTargetValue - teamActualSales);
+      const teamAchievementPercent =
+        teamTargetValue > 0 ? Math.round((teamActualSales / teamTargetValue) * 10000) / 100 : null;
+
+      return {
+        ...mgr,
+        directMRs,
+        subManagers,
+        directMRsCount: directMRs.length,
+        subManagersCount: subManagers.length,
+        totalTeamMRsCount,
+        activeTeamMRsCount,
+        teamTodaySales: Math.round(teamTodaySales * 100) / 100,
+        teamActualSales: Math.round(teamActualSales * 100) / 100,
+        teamTargetValue: Math.round(teamTargetValue * 100) / 100,
+        teamPendingTarget: Math.round(teamPendingTarget * 100) / 100,
+        teamQtySold: Math.round(teamQtySold * 100) / 100,
+        teamAchievementPercent,
+      };
+    };
+
+    const roots = hierarchy.managers
+      .filter((m) => !m.parent_manager_id || !hierarchy.byId.has(m.parent_manager_id))
+      .map((m) => buildNode(m.id, new Set()))
+      .filter(Boolean);
+
+    return res.json({
+      success: true,
+      month,
+      date,
+      roots,
+      unassignedMRs,
+      totals: perf.totals,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+medicalRepresentativesRouter.get('/managers/performance', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const month = (req.query.month as string) || getPakistanDateISO().slice(0, 7);
+    const date = (req.query.date as string) || getPakistanDateISO().slice(0, 10);
+    const designation = req.query.designation ? String(req.query.designation).trim() : '';
+    const principalId = req.query.principalId ? parseInt(req.query.principalId as string, 10) : null;
+
+    const hierarchy = buildManagerHierarchyMaps();
+    const perf = calculateMRPerformance({ monthStr: month, asOfDate: date });
+
+    const allMRs = db
+      .prepare('SELECT id, manager_id, status FROM mr_representatives')
+      .all() as Array<{ id: number; manager_id: number | null; status: string }>;
+
+    const mrPerfById = new Map<number, (typeof perf.records)[number]>();
+    for (const r of perf.records) {
+      mrPerfById.set(r.mrId, r);
+    }
+
+    const activeMRsByManager = new Map<number, number[]>();
+    for (const mr of allMRs) {
+      if (mr.status === 'Active' && mr.manager_id) {
+        const list = activeMRsByManager.get(mr.manager_id) || [];
+        list.push(mr.id);
+        activeMRsByManager.set(mr.manager_id, list);
+      }
+    }
+
+    let records = hierarchy.managers
+      .filter((m) => m.status === 'Active')
+      .filter((m) => !designation || designation === 'all' || m.designation.toLowerCase() === designation.toLowerCase())
+      .filter((m) => !principalId || m.principal_id === principalId)
+      .map((m) => {
+        const teamManagerIds = hierarchy.getDescendantIds(m.id, true);
+        const subManagerIds = hierarchy.getDescendantIds(m.id, false);
+        const directMRIds = activeMRsByManager.get(m.id) || [];
+        const parent = m.parent_manager_id ? hierarchy.byId.get(m.parent_manager_id) : undefined;
+
+        const teamMRDetails: any[] = [];
+        let todaySalesValue = 0;
+        let mtdSalesValue = 0;
+        let monthlyTargetValue = 0;
+        let mtdNetQty = 0;
+        let mtdReturnVal = 0;
+
+        for (const tid of teamManagerIds) {
+          const mids = activeMRsByManager.get(tid) || [];
+          for (const mrId of mids) {
+            const p = mrPerfById.get(mrId);
+            if (!p) continue;
+            teamMRDetails.push({
+              ...p,
+              isDirect: tid === m.id,
+            });
+            todaySalesValue += p.todaySalesValue;
+            mtdSalesValue += p.mtdSalesValue;
+            monthlyTargetValue += p.monthlyTargetValue;
+            mtdNetQty += p.mtdNetQty;
+            mtdReturnVal += p.mtdReturnVal;
+          }
+        }
+
+        const pendingTargetValue = Math.max(0, monthlyTargetValue - mtdSalesValue);
+        const achievementPercent =
+          monthlyTargetValue > 0 ? Math.round((mtdSalesValue / monthlyTargetValue) * 10000) / 100 : null;
+        const requiredDailyAvgValue =
+          pendingTargetValue > 0 && perf.remainingDays > 0
+            ? Math.round((pendingTargetValue / perf.remainingDays) * 100) / 100
+            : 0;
+
+        return {
+          managerId: m.id,
+          managerCode: m.manager_code,
+          managerName: m.manager_name,
+          designation: m.designation,
+          hierarchyLevel: m.hierarchy_level,
+          territory: m.territory || '',
+          principalId: m.principal_id,
+          principalName: m.principal_name || 'All Principals',
+          mobileNumber: m.mobile_number,
+          whatsappNumber: m.whatsapp_number,
+          parentManagerName: parent?.manager_name || null,
+          parentManagerDesignation: parent?.designation || null,
+          managerChain: hierarchy.getChainString(m.id),
+          directMRsCount: directMRIds.length,
+          totalTeamMRsCount: teamMRDetails.length,
+          subManagersCount: subManagerIds.size,
+          todaySalesValue: Math.round(todaySalesValue * 100) / 100,
+          mtdSalesValue: Math.round(mtdSalesValue * 100) / 100,
+          mtdReturnVal: Math.round(mtdReturnVal * 100) / 100,
+          mtdNetQty: Math.round(mtdNetQty * 100) / 100,
+          monthlyTargetValue: Math.round(monthlyTargetValue * 100) / 100,
+          pendingTargetValue: Math.round(pendingTargetValue * 100) / 100,
+          achievementPercent,
+          requiredDailyAvgValue,
+          teamMRs: teamMRDetails.sort((a, b) => b.mtdSalesValue - a.mtdSalesValue),
+        };
+      });
+
+    records.sort((a, b) => {
+      if (a.hierarchyLevel !== b.hierarchyLevel) return a.hierarchyLevel - b.hierarchyLevel;
+      const aAch = a.achievementPercent ?? -1;
+      const bAch = b.achievementPercent ?? -1;
+      if (bAch !== aAch) return bAch - aAch;
+      return b.mtdSalesValue - a.mtdSalesValue;
+    });
+
+    const ranked = records.map((r, idx) => ({ ...r, rank: idx + 1 }));
+
+    return res.json({
+      success: true,
+      month,
+      date,
+      remainingDays: perf.remainingDays,
+      records: ranked,
+      totals: perf.totals,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+medicalRepresentativesRouter.post('/managers', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const {
+      manager_name,
+      designation,
+      hierarchy_level,
+      mobile_number,
+      whatsapp_number,
+      email,
+      principal_id,
+      territory,
+      parent_manager_id,
+      joining_date,
+      status,
+      remarks,
+    } = req.body;
+
+    if (!manager_name || !String(manager_name).trim()) {
+      return res.status(400).json({ success: false, error: 'Manager Name is required.' });
+    }
+    if (!mobile_number || !String(mobile_number).trim()) {
+      return res.status(400).json({ success: false, error: 'Mobile number is required.' });
+    }
+
+    const cleanDesignation = designation ? String(designation).trim() : 'Area Manager';
+    const cleanLevel =
+      hierarchy_level && Number.isFinite(Number(hierarchy_level))
+        ? Math.max(1, Math.min(6, parseInt(hierarchy_level, 10)))
+        : inferManagerHierarchyLevel(cleanDesignation);
+
+    const parsedParentId = parent_manager_id ? parseInt(parent_manager_id, 10) : null;
+    if (parsedParentId) {
+      const parentExists = db.prepare('SELECT id FROM mr_managers WHERE id = ?').get(parsedParentId);
+      if (!parentExists) {
+        return res.status(400).json({ success: false, error: 'Selected senior/parent manager not found.' });
+      }
+    }
+
+    // Auto-generate Manager Code (MGR-001, MGR-002...)
+    const lastRow = db
+      .prepare("SELECT manager_code FROM mr_managers WHERE manager_code LIKE 'MGR-%' ORDER BY id DESC LIMIT 1")
+      .get() as { manager_code: string } | undefined;
+    let nextNum = 1;
+    if (lastRow?.manager_code) {
+      const match = lastRow.manager_code.match(/MGR-(\d+)/);
+      if (match) nextNum = parseInt(match[1], 10) + 1;
+    }
+    let autoCode = `MGR-${String(nextNum).padStart(3, '0')}`;
+    while (db.prepare('SELECT id FROM mr_managers WHERE manager_code = ?').get(autoCode)) {
+      nextNum++;
+      autoCode = `MGR-${String(nextNum).padStart(3, '0')}`;
+    }
+
+    const cleanDate = joining_date || getPakistanDateISO().slice(0, 10);
+    const cleanStatus = status || 'Active';
+
+    const insertResult = db
+      .prepare(`
+        INSERT INTO mr_managers (
+          manager_code, manager_name, designation, hierarchy_level, mobile_number, whatsapp_number,
+          email, principal_id, territory, parent_manager_id, joining_date, status, remarks,
+          created_at, updated_at, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'), ?)
+      `)
+      .run(
+        autoCode,
+        String(manager_name).trim(),
+        cleanDesignation,
+        cleanLevel,
+        String(mobile_number).trim(),
+        whatsapp_number ? String(whatsapp_number).trim() : null,
+        email ? String(email).trim() : null,
+        principal_id ? parseInt(principal_id, 10) : null,
+        territory ? String(territory).trim() : null,
+        parsedParentId,
+        cleanDate,
+        cleanStatus,
+        remarks ? String(remarks).trim() : null,
+        (req as any).user?.username || 'admin'
+      );
+
+    const newId = insertResult.lastInsertRowid;
+    recordMRAudit({
+      userId: (req as any).user?.id,
+      userName: (req as any).user?.username,
+      action: 'CREATE_MANAGER',
+      entityType: 'mr_managers',
+      entityId: newId,
+      details: { managerCode: autoCode, managerName: manager_name, designation: cleanDesignation, parentManagerId: parsedParentId },
+      ipAddress: req.ip,
+    });
+
+    const created = db.prepare('SELECT * FROM mr_managers WHERE id = ?').get(newId);
+    return res.json({
+      success: true,
+      manager: created,
+      message: `${cleanDesignation} ${autoCode} created successfully.`,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+medicalRepresentativesRouter.put('/managers/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = parseInt(req.params.id, 10);
+    const body = req.body || {};
+
+    const existing = db.prepare('SELECT * FROM mr_managers WHERE id = ?').get(id) as any;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Manager not found.' });
+    }
+
+    const hasParent = Object.prototype.hasOwnProperty.call(body, 'parent_manager_id');
+    const nextParentId = hasParent
+      ? body.parent_manager_id
+        ? parseInt(body.parent_manager_id, 10)
+        : null
+      : existing.parent_manager_id;
+
+    // Anti-cycle check: cannot report to self or any descendant
+    if (nextParentId !== null) {
+      if (nextParentId === id) {
+        return res.status(400).json({ success: false, error: 'A manager cannot report to themselves.' });
+      }
+      const parentExists = db.prepare('SELECT id FROM mr_managers WHERE id = ?').get(nextParentId);
+      if (!parentExists) {
+        return res.status(400).json({ success: false, error: 'Selected senior/parent manager not found.' });
+      }
+      const hierarchy = buildManagerHierarchyMaps();
+      const descendants = hierarchy.getDescendantIds(id, false);
+      if (descendants.has(nextParentId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid reporting hierarchy: cannot assign a subordinate manager as senior manager.',
+        });
+      }
+    }
+
+    const nextDesignation = body.designation ? String(body.designation).trim() : existing.designation;
+    const nextLevel =
+      body.hierarchy_level !== undefined && body.hierarchy_level !== null && body.hierarchy_level !== ''
+        ? Math.max(1, Math.min(6, parseInt(body.hierarchy_level, 10)))
+        : body.designation
+        ? inferManagerHierarchyLevel(nextDesignation)
+        : existing.hierarchy_level;
+
+    const hasWhatsapp = Object.prototype.hasOwnProperty.call(body, 'whatsapp_number');
+    const hasEmail = Object.prototype.hasOwnProperty.call(body, 'email');
+    const hasPrincipal = Object.prototype.hasOwnProperty.call(body, 'principal_id');
+    const hasTerritory = Object.prototype.hasOwnProperty.call(body, 'territory');
+    const hasRemarks = Object.prototype.hasOwnProperty.call(body, 'remarks');
+
+    db.prepare(`
+      UPDATE mr_managers
+      SET 
+        manager_name = ?,
+        designation = ?,
+        hierarchy_level = ?,
+        mobile_number = ?,
+        whatsapp_number = ?,
+        email = ?,
+        principal_id = ?,
+        territory = ?,
+        parent_manager_id = ?,
+        joining_date = ?,
+        status = ?,
+        remarks = ?,
+        updated_at = datetime('now', 'localtime'),
+        updated_by = ?
+      WHERE id = ?
+    `).run(
+      body.manager_name ? String(body.manager_name).trim() : existing.manager_name,
+      nextDesignation,
+      nextLevel,
+      body.mobile_number ? String(body.mobile_number).trim() : existing.mobile_number,
+      hasWhatsapp ? (body.whatsapp_number ? String(body.whatsapp_number).trim() : null) : existing.whatsapp_number,
+      hasEmail ? (body.email ? String(body.email).trim() : null) : existing.email,
+      hasPrincipal ? (body.principal_id ? parseInt(body.principal_id, 10) : null) : existing.principal_id,
+      hasTerritory ? (body.territory ? String(body.territory).trim() : null) : existing.territory,
+      nextParentId,
+      body.joining_date ? String(body.joining_date).trim() : existing.joining_date,
+      body.status || existing.status,
+      hasRemarks ? (body.remarks ? String(body.remarks).trim() : null) : existing.remarks,
+      (req as any).user?.username || 'admin',
+      id
+    );
+
+    recordMRAudit({
+      userId: (req as any).user?.id,
+      userName: (req as any).user?.username,
+      action: 'UPDATE_MANAGER',
+      entityType: 'mr_managers',
+      entityId: id,
+      details: { old: existing, updated: body },
+      ipAddress: req.ip,
+    });
+
+    const updated = db.prepare('SELECT * FROM mr_managers WHERE id = ?').get(id);
+    return res.json({ success: true, manager: updated, message: 'Manager updated successfully.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+medicalRepresentativesRouter.delete('/managers/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = parseInt(req.params.id, 10);
+
+    const existing = db.prepare('SELECT * FROM mr_managers WHERE id = ?').get(id) as any;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Manager not found.' });
+    }
+
+    const tx = db.transaction(() => {
+      // Promote direct sub-managers to this manager's parent so hierarchy stays intact
+      db.prepare('UPDATE mr_managers SET parent_manager_id = ?, updated_at = datetime(\'now\', \'localtime\') WHERE parent_manager_id = ?')
+        .run(existing.parent_manager_id || null, id);
+      // Unlink direct MRs so they appear in Unassigned list
+      db.prepare('UPDATE mr_representatives SET manager_id = NULL, updated_at = datetime(\'now\', \'localtime\') WHERE manager_id = ?')
+        .run(id);
+      db.prepare('DELETE FROM mr_managers WHERE id = ?').run(id);
+    });
+    tx();
+
+    recordMRAudit({
+      userId: (req as any).user?.id,
+      userName: (req as any).user?.username,
+      action: 'DELETE_MANAGER',
+      entityType: 'mr_managers',
+      entityId: id,
+      details: { deleted: existing },
+      ipAddress: req.ip,
+    });
+
+    return res.json({ success: true, message: `Manager ${existing.manager_code} removed successfully.` });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+medicalRepresentativesRouter.post('/managers/:id/assign-mrs', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const managerId = parseInt(req.params.id, 10);
+    const { mr_ids, unassign_ids } = req.body || {};
+
+    const mgr = db.prepare('SELECT id, manager_code, manager_name FROM mr_managers WHERE id = ?').get(managerId) as any;
+    if (!mgr) {
+      return res.status(404).json({ success: false, error: 'Manager not found.' });
+    }
+
+    const assignList = Array.isArray(mr_ids) ? mr_ids.map((n: any) => parseInt(n, 10)).filter((n: number) => Number.isFinite(n) && n > 0) : [];
+    const unassignList = Array.isArray(unassign_ids) ? unassign_ids.map((n: any) => parseInt(n, 10)).filter((n: number) => Number.isFinite(n) && n > 0) : [];
+
+    const tx = db.transaction(() => {
+      if (unassignList.length > 0) {
+        const ph = unassignList.map(() => '?').join(',');
+        db.prepare(`UPDATE mr_representatives SET manager_id = NULL, updated_at = datetime('now', 'localtime') WHERE manager_id = ? AND id IN (${ph})`)
+          .run(managerId, ...unassignList);
+      }
+      if (assignList.length > 0) {
+        const ph = assignList.map(() => '?').join(',');
+        db.prepare(`UPDATE mr_representatives SET manager_id = ?, updated_at = datetime('now', 'localtime') WHERE id IN (${ph})`)
+          .run(managerId, ...assignList);
+      }
+    });
+    tx();
+
+    recordMRAudit({
+      userId: (req as any).user?.id,
+      userName: (req as any).user?.username,
+      action: 'ASSIGN_MRS_TO_MANAGER',
+      entityType: 'mr_managers',
+      entityId: managerId,
+      details: { managerCode: mgr.manager_code, assigned: assignList, unassigned: unassignList },
+      ipAddress: req.ip,
+    });
+
+    return res.json({
+      success: true,
+      message: `Updated team for ${mgr.manager_name} (${assignList.length} assigned, ${unassignList.length} unassigned).`,
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }

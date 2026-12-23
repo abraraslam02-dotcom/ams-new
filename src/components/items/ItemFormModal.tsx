@@ -12,7 +12,15 @@ import {
   calculatePricesFromTradePrice,
   parsePackingUnits,
 } from '../../utils/itemPricing';
-import { resolveItemTaxConfig } from '../../utils/taxCalculation';
+import {
+  resolveItemTaxConfig,
+  calculateLineTaxBreakdown,
+  getTaxModeMeta,
+  TAX_MODE_GROUPS,
+  TAX_MODE_OPTIONS,
+  FBR_QUICK_PRESETS,
+  type ItemTaxMode,
+} from '../../utils/taxCalculation';
 import { ITEM_CATEGORIES, classifyItemCategory } from '../../utils/itemCategory';
 import { convertEnglishItemNameToUrdu } from '../../utils/urduTransliteration';
 import { generateStoreEan13, renderBarcodeSvgString } from '../../utils/barcodeGenerator';
@@ -62,9 +70,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     retail_price: 0,
     loose_rate: 0,
     discount_percent: 0,
+    tax_mode: 'qty',
     tax_type: 'percentage',
     tax_value: 0,
     tax_percent: 0,
+    further_tax_percent: 0,
     opening_stock: 0,
     minimum_stock: 0,
     rack_number: '',
@@ -112,9 +122,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
         ? parseInt(matrixMatch[2], 10)
         : null;
     const taxCfg = resolveItemTaxConfig({
+      tax_mode: source.tax_mode,
       tax_type: source.tax_type,
       tax_value: source.tax_value,
       tax_percent: source.tax_percent,
+      further_tax_percent: source.further_tax_percent,
     });
     const existingSavedUrdu = String(source.item_name_urdu || '').trim();
     const resolvedUrdu = existingSavedUrdu || convertEnglishItemNameToUrdu(source.item_name || '');
@@ -151,9 +163,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
       retail_price: source.retail_price,
       loose_rate: savedLoose,
       discount_percent: source.discount_percent,
+      tax_mode: taxCfg.tax_mode,
       tax_type: taxCfg.tax_type,
       tax_value: taxCfg.tax_value,
       tax_percent: taxCfg.tax_percent,
+      further_tax_percent: taxCfg.further_tax_percent,
       opening_stock: source.opening_stock,
       minimum_stock: source.minimum_stock,
       rack_number: source.rack_number || '',
@@ -399,16 +413,20 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
     try {
       setSaving(true);
       const resolvedTax = resolveItemTaxConfig({
+        tax_mode: formData.tax_mode,
         tax_type: formData.tax_type,
         tax_value: formData.tax_value,
         tax_percent: formData.tax_percent,
+        further_tax_percent: formData.further_tax_percent,
       });
       const payload = {
         ...formData,
         category: classifyItemCategory(formData.item_name),
+        tax_mode: resolvedTax.tax_mode,
         tax_type: resolvedTax.tax_type,
         tax_value: resolvedTax.tax_value,
         tax_percent: resolvedTax.tax_percent,
+        further_tax_percent: resolvedTax.further_tax_percent,
         carton:
           formData.carton !== undefined && formData.carton !== null && Number(formData.carton) > 0
             ? Number(formData.carton)
@@ -618,7 +636,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 />
               </div>
 
-              {/* Item Name (English) — Searchable Dropdown loads existing item to edit/update and prevents duplicates */}
+              {/* Item Name (English) — Name-only autofill suggestions (never loads existing item attributes) */}
               <div className="space-y-1 sm:col-span-2">
                 <label className="flex items-center justify-between text-xs font-semibold text-slate-700">
                   <span>
@@ -633,6 +651,7 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 <ItemNameSelect
                   value={formData.item_name}
                   required
+                  mode={isEditing ? 'edit' : 'create'}
                   selectedExistingItemId={activeEditingItem?.id ?? null}
                   onChange={(name) => {
                     setFormData((prev) => {
@@ -651,7 +670,11 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                     }
                   }}
                   onSelectExistingItem={handleSelectExistingItemFromDropdown}
-                  placeholder="Click to search existing items or type new item name..."
+                  placeholder={
+                    isEditing
+                      ? 'Edit item name...'
+                      : 'Type new item name (suggestions fill name only)...'
+                  }
                 />
               </div>
 
@@ -1241,60 +1264,251 @@ export const ItemFormModal: React.FC<ItemFormModalProps> = ({
                 </div>
               </div>
 
-              {/* Tax Configuration (Percentage % or Fixed Amount) */}
-              <div className="space-y-1 sm:col-span-2">
-                <label className="block text-xs font-semibold text-slate-700">
-                  Tax Configuration (Applied on Gross Before Discount)
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <select
-                    value={formData.tax_type || 'percentage'}
-                    onChange={(e) => {
-                      const nextType = e.target.value as ItemTaxType;
-                      setFormData((prev) => {
-                        const val = Math.max(0, Number(prev.tax_value ?? prev.tax_percent ?? 0));
-                        return {
-                          ...prev,
-                          tax_type: nextType,
-                          tax_value: val,
-                          tax_percent: nextType === 'percentage' ? val : 0,
-                        };
-                      });
-                    }}
-                    className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                  >
-                    <option value="percentage">Percentage (%)</option>
-                    <option value="amount">Amount (Fixed Tax)</option>
-                  </select>
-                  <div className="relative">
-                    {formData.tax_type === 'amount' && (
-                      <span className="absolute left-2.5 top-1.5 text-[11px] text-slate-400 font-mono">Rs.</span>
-                    )}
-                    <NumericInput
-                      value={formData.tax_value ?? formData.tax_percent ?? 0}
-                      onChange={(e) => {
-                        const nextVal = Math.max(0, parseFloat(e.target.value) || 0);
-                        setFormData((prev) => ({
-                          ...prev,
-                          tax_value: nextVal,
-                          tax_percent: (prev.tax_type || 'percentage') === 'percentage' ? nextVal : 0,
-                        }));
-                      }}
-                      className={`w-full py-1.5 text-xs font-mono font-bold rounded-lg border border-slate-300 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500 ${
-                        formData.tax_type === 'amount' ? 'pl-8 pr-2.5' : 'px-2.5 pr-7'
-                      }`}
-                      title={
-                        formData.tax_type === 'amount'
-                          ? 'Fixed tax amount per pack/base unit (prorated for loose units)'
-                          : 'Tax percentage calculated on original gross amount before discounts'
-                      }
-                    />
-                    {formData.tax_type !== 'amount' && (
-                      <span className="absolute right-2.5 top-1.5 text-[11px] text-slate-400">%</span>
-                    )}
+              {/* Sales Tax Policy (Pakistan FBR 2026-27) */}
+              {(() => {
+                const currentMode = formData.tax_mode || 'qty';
+                const modeMeta = getTaxModeMeta(currentMode);
+                const sampleQty = 10;
+                const sampleBonus = 2;
+                const sampleRate = Number(formData.trade_price || formData.retail_price || formData.purchase_price || 100);
+                const sampleGross = sampleQty * sampleRate;
+                const sampleDisc = sampleGross * (Number(formData.discount_percent || 0) / 100);
+                const previewReg = calculateLineTaxBreakdown({
+                  grossAmount: sampleGross,
+                  quantity: sampleQty,
+                  bonusQuantity: sampleBonus,
+                  discountAmount: sampleDisc,
+                  retailPrice: Number(formData.retail_price || 0),
+                  tradePrice: Number(formData.trade_price || 0),
+                  purchasePrice: Number(formData.purchase_price || 0),
+                  taxMode: currentMode,
+                  taxType: formData.tax_type || 'percentage',
+                  taxValue: formData.tax_value ?? formData.tax_percent ?? 0,
+                  taxPercent: formData.tax_percent ?? 0,
+                  furtherTaxPercent: formData.further_tax_percent ?? 0,
+                  isUnregisteredBuyer: false,
+                });
+                const previewUnreg = calculateLineTaxBreakdown({
+                  grossAmount: sampleGross,
+                  quantity: sampleQty,
+                  bonusQuantity: sampleBonus,
+                  discountAmount: sampleDisc,
+                  retailPrice: Number(formData.retail_price || 0),
+                  tradePrice: Number(formData.trade_price || 0),
+                  purchasePrice: Number(formData.purchase_price || 0),
+                  taxMode: currentMode,
+                  taxType: formData.tax_type || 'percentage',
+                  taxValue: formData.tax_value ?? formData.tax_percent ?? 0,
+                  taxPercent: formData.tax_percent ?? 0,
+                  furtherTaxPercent: formData.further_tax_percent ?? 0,
+                  isUnregisteredBuyer: true,
+                });
+                return (
+                  <div className="sm:col-span-4 rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                        <Calculator className="w-3.5 h-3.5 text-emerald-700" />
+                        Sales Tax Policy (Pakistan FBR 2026–27)
+                      </label>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        {modeMeta.schedule}
+                      </span>
+                    </div>
+
+                    {/* One-click FBR Quick Presets */}
+                    <div className="flex flex-wrap gap-1.5">
+                      {FBR_QUICK_PRESETS.map((preset) => {
+                        const isActive =
+                          currentMode === preset.tax_mode &&
+                          (formData.tax_type || 'percentage') === preset.tax_type &&
+                          Number(formData.tax_value ?? formData.tax_percent ?? 0) === preset.tax_value;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                tax_mode: preset.tax_mode,
+                                tax_type: preset.tax_type,
+                                tax_value: preset.tax_value,
+                                tax_percent: preset.tax_type === 'percentage' ? preset.tax_value : 0,
+                                further_tax_percent:
+                                  preset.tax_mode === 'exempt' || preset.tax_mode === 'zero_rated'
+                                    ? 0
+                                    : Number(prev.further_tax_percent ?? 0),
+                              }))
+                            }
+                            className={`px-2 py-1 text-[10px] font-semibold rounded-md border transition-colors ${
+                              isActive
+                                ? 'bg-emerald-700 text-white border-emerald-700'
+                                : 'bg-white text-slate-700 border-slate-300 hover:bg-emerald-100/70 hover:border-emerald-400'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        disabled={modeMeta.isZeroTax}
+                        onClick={() =>
+                          setFormData((prev) => ({
+                            ...prev,
+                            further_tax_percent: Number(prev.further_tax_percent ?? 0) === 4 ? 0 : 4,
+                          }))
+                        }
+                        className={`px-2 py-1 text-[10px] font-semibold rounded-md border transition-colors disabled:opacity-40 ${
+                          !modeMeta.isZeroTax && Number(formData.further_tax_percent ?? 0) === 4
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-50'
+                        }`}
+                        title="Toggle 4% Further Tax u/s 3(1A) for unregistered / non-filer customers"
+                      >
+                        +4% Further Tax
+                      </button>
+                    </div>
+
+                    {/* Policy Mode, Rate Type, Rate Value & Further Tax */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                      <div className="sm:col-span-5 space-y-1">
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Calculation Basis / Policy Mode
+                        </label>
+                        <select
+                          value={currentMode}
+                          onChange={(e) => {
+                            const nextMode = e.target.value as ItemTaxMode;
+                            const nextMeta = getTaxModeMeta(nextMode);
+                            setFormData((prev) => ({
+                              ...prev,
+                              tax_mode: nextMode,
+                              tax_type: nextMeta.isZeroTax ? 'percentage' : prev.tax_type || 'percentage',
+                              tax_value: nextMeta.isZeroTax ? 0 : Number(prev.tax_value ?? prev.tax_percent ?? 0),
+                              tax_percent: nextMeta.isZeroTax
+                                ? 0
+                                : (prev.tax_type || 'percentage') === 'percentage'
+                                  ? Number(prev.tax_value ?? prev.tax_percent ?? 0)
+                                  : 0,
+                              further_tax_percent: nextMeta.isZeroTax ? 0 : Number(prev.further_tax_percent ?? 0),
+                            }));
+                          }}
+                          className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                        >
+                          {TAX_MODE_GROUPS.map((groupName) => (
+                            <optgroup key={groupName} label={groupName}>
+                              {TAX_MODE_OPTIONS.filter((opt) => opt.group === groupName).map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-3 space-y-1">
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Rate Type
+                        </label>
+                        <select
+                          value={formData.tax_type || 'percentage'}
+                          disabled={modeMeta.isZeroTax}
+                          onChange={(e) => {
+                            const nextType = e.target.value as ItemTaxType;
+                            setFormData((prev) => {
+                              const val = Math.max(0, Number(prev.tax_value ?? prev.tax_percent ?? 0));
+                              return {
+                                ...prev,
+                                tax_type: nextType,
+                                tax_value: val,
+                                tax_percent: nextType === 'percentage' ? val : 0,
+                              };
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500 disabled:bg-slate-100 disabled:text-slate-400"
+                        >
+                          <option value="percentage">Percentage (%)</option>
+                          <option value="amount">Fixed Rs. / Pack</option>
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-2 space-y-1">
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          {formData.tax_type === 'amount' ? 'Fixed Tax' : 'S.Tax %'}
+                        </label>
+                        <div className="relative">
+                          {formData.tax_type === 'amount' && !modeMeta.isZeroTax && (
+                            <span className="absolute left-2 top-1.5 text-[10px] text-slate-400 font-mono">Rs.</span>
+                          )}
+                          <NumericInput
+                            value={modeMeta.isZeroTax ? 0 : formData.tax_value ?? formData.tax_percent ?? 0}
+                            disabled={modeMeta.isZeroTax}
+                            onChange={(e) => {
+                              const nextVal = Math.max(0, parseFloat(e.target.value) || 0);
+                              setFormData((prev) => ({
+                                ...prev,
+                                tax_value: nextVal,
+                                tax_percent: (prev.tax_type || 'percentage') === 'percentage' ? nextVal : 0,
+                              }));
+                            }}
+                            className={`w-full py-1.5 text-xs font-mono font-bold rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500 disabled:bg-slate-100 disabled:text-slate-400 ${
+                              formData.tax_type === 'amount' && !modeMeta.isZeroTax ? 'pl-7 pr-2' : 'px-2.5 pr-6'
+                            }`}
+                          />
+                          {formData.tax_type !== 'amount' && (
+                            <span className="absolute right-2 top-1.5 text-[10px] text-slate-400">%</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="sm:col-span-2 space-y-1">
+                        <label
+                          className="block text-[11px] font-semibold text-amber-800"
+                          title="Optional Further Tax u/s 3(1A) applied when customer is Unregistered / Non-Filer"
+                        >
+                          Further Tax %
+                        </label>
+                        <div className="relative">
+                          <NumericInput
+                            value={modeMeta.isZeroTax ? 0 : formData.further_tax_percent ?? 0}
+                            disabled={modeMeta.isZeroTax}
+                            onChange={(e) => {
+                              const nextVal = Math.min(100, Math.max(0, parseFloat(e.target.value) || 0));
+                              setFormData((prev) => ({ ...prev, further_tax_percent: nextVal }));
+                            }}
+                            className="w-full px-2.5 pr-6 py-1.5 text-xs font-mono font-bold rounded-lg border border-amber-300 bg-white text-amber-900 focus:outline-none focus:ring-1 focus:ring-amber-500 disabled:bg-slate-100 disabled:text-slate-400"
+                          />
+                          <span className="absolute right-2 top-1.5 text-[10px] text-amber-600">%</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Rule description + Live Tax Preview (10 Paid + 2 Bonus) */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-emerald-200/70 text-[11px]">
+                      <span className="text-slate-600 flex items-center gap-1">
+                        <Info className="w-3 h-3 text-emerald-700 shrink-0" />
+                        {modeMeta.description}
+                      </span>
+                      <div className="font-mono text-[11px] text-slate-800 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                        <span className="text-slate-500">Preview (10+2 Bonus):</span>
+                        <span>
+                          Base: <strong>Rs. {previewReg.taxBase.toFixed(2)}</strong>
+                        </span>
+                        <span className="text-emerald-800">
+                          S.Tax: <strong>Rs. {previewReg.salesTax.toFixed(2)}</strong>
+                        </span>
+                        {!modeMeta.isZeroTax && Number(formData.further_tax_percent ?? 0) > 0 && (
+                          <span className="text-amber-800">
+                            Unreg. Total: <strong>Rs. {previewUnreg.totalTax.toFixed(2)}</strong>
+                            <span className="text-[10px] text-amber-700"> (+{previewUnreg.furtherTax.toFixed(2)} FT)</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+                );
+              })()}
             </div>
           </div>
 

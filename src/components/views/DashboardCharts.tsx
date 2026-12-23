@@ -108,7 +108,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
   const salesGeometry = useMemo(() => {
     const width = 560;
     const height = 190;
-    const padX = 28;
+    const padX = 32;
     const padTop = 18;
     const padBottom = 26;
     const plotW = width - padX * 2;
@@ -178,33 +178,65 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
     [profitSeries]
   );
 
-  const glassPanelClass =
-    'relative rounded-2xl bg-[#0b1530]/85 backdrop-blur-md border border-cyan-400/18 shadow-[0_20px_45px_-22px_rgba(6,182,212,0.35),inset_0_1px_0_0_rgba(165,243,252,0.14)] overflow-hidden flex flex-col';
+  const panelStyle: React.CSSProperties = {
+    background: 'var(--app-surface)',
+    borderColor: 'var(--app-border)',
+  };
 
-  const transitionCls = reducedMotion ? '' : 'transition-all duration-300';
+  const panelHeaderStyle: React.CSSProperties = {
+    background: 'var(--app-surface-alt)',
+    borderColor: 'var(--app-divider)',
+  };
+
+  const panelClass =
+    'relative rounded-2xl border shadow-[0_1px_3px_rgba(15,23,42,0.04)] overflow-hidden flex flex-col';
+
+  const transitionCls = reducedMotion ? '' : 'transition-all duration-200';
 
   return (
     <div className="space-y-4">
       {/* ROW 1: Monthly Sales Trend + Purchase vs Sales */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         {/* 1. Monthly Sales Trend */}
-        <div className={glassPanelClass}>
-          <div className="px-4 py-3.5 border-b border-cyan-400/12 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+        <div className={panelClass} style={panelStyle}>
+          <div
+            className="px-4 py-3.5 border-b flex flex-wrap items-center justify-between gap-2"
+            style={panelHeaderStyle}
+          >
             <div>
               <div className="flex items-center gap-2">
-                <span className="w-7 h-7 rounded-lg bg-cyan-500/15 border border-cyan-400/30 text-cyan-300 flex items-center justify-center">
+                <span
+                  className="w-7 h-7 rounded-lg border flex items-center justify-center"
+                  style={{
+                    background: 'var(--app-primary-soft)',
+                    borderColor: 'var(--app-primary-border)',
+                    color: 'var(--app-primary)',
+                  }}
+                >
                   <BarChart3 className="w-4 h-4" />
                 </span>
-                <h3 className="text-sm font-bold text-slate-100 tracking-tight">
+                <h3
+                  className="text-sm font-bold tracking-tight"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Monthly Sales Trend
                 </h3>
               </div>
-              <p className="text-[11px] text-slate-400 mt-0.5 font-mono">
+              <p
+                className="text-[11px] mt-0.5 font-mono"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
                 Confirmed revenue trajectory · {salesMode.toUpperCase()}
               </p>
             </div>
 
-            <div className="flex items-center bg-[#071024] p-0.5 rounded-lg border border-cyan-400/20">
+            <div
+              className="flex items-center p-0.5 rounded-lg border"
+              style={{
+                background: 'var(--app-preset-track)',
+                borderColor: 'var(--app-border)',
+              }}
+            >
               {(
                 [
                   { id: 'monthly', label: 'Monthly' },
@@ -212,44 +244,70 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   { id: 'weekly', label: 'Weekly' },
                   { id: 'yearly', label: 'Yearly' },
                 ] as Array<{ id: SalesChartMode; label: string }>
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    setSalesMode(m.id);
-                    setHoveredSalesIdx(null);
-                  }}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${transitionCls} ${
-                    salesMode === m.id
-                      ? 'bg-gradient-to-r from-blue-600 to-cyan-500 text-white shadow-[0_0_14px_rgba(34,211,238,0.35)]'
-                      : 'text-slate-400 hover:text-cyan-200'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
+              ).map((m) => {
+                const active = salesMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setSalesMode(m.id);
+                      setHoveredSalesIdx(null);
+                    }}
+                    style={
+                      active
+                        ? {
+                            background: 'var(--app-surface)',
+                            color: 'var(--app-primary)',
+                            boxShadow: '0 1px 2px rgba(15,23,42,0.08)',
+                          }
+                        : { color: 'var(--app-text-muted)' }
+                    }
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${transitionCls}`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div className="p-4 flex-1 flex flex-col justify-between min-h-[275px]">
             {salesSeries.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-xs py-10">
-                <BarChart3 className="w-8 h-8 mb-2 stroke-1 text-cyan-500/40" />
+              <div
+                className="flex-1 flex flex-col items-center justify-center text-xs py-10"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
+                <BarChart3 className="w-8 h-8 mb-2 stroke-1 opacity-40" />
                 <span>No confirmed sales recorded for this timeframe.</span>
               </div>
             ) : (
               <>
                 <div className="relative w-full">
                   {hoveredSalesIdx !== null && salesGeometry.points[hoveredSalesIdx] && (
-                    <div className="mb-2 px-3 py-1.5 rounded-lg bg-[#060d20]/95 border border-cyan-400/35 flex items-center justify-between text-xs shadow-lg">
-                      <span className="font-mono font-semibold text-cyan-300">
+                    <div
+                      className="mb-2 px-3 py-1.5 rounded-lg border flex items-center justify-between text-xs shadow-sm"
+                      style={{
+                        background: 'var(--app-primary-soft)',
+                        borderColor: 'var(--app-primary-border)',
+                      }}
+                    >
+                      <span
+                        className="font-mono font-semibold"
+                        style={{ color: 'var(--app-primary)' }}
+                      >
                         {salesGeometry.points[hoveredSalesIdx].label}
                       </span>
-                      <span className="text-slate-400 font-mono">
+                      <span
+                        className="font-mono"
+                        style={{ color: 'var(--app-text-muted)' }}
+                      >
                         {salesGeometry.points[hoveredSalesIdx].count} invoices
                       </span>
-                      <span className="font-mono font-bold text-white tabular-nums">
+                      <span
+                        className="font-mono font-bold tabular-nums"
+                        style={{ color: 'var(--app-text)' }}
+                      >
                         {formatPKR(salesGeometry.points[hoveredSalesIdx].sales)}
                       </span>
                     </div>
@@ -263,14 +321,13 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   >
                     <defs>
                       <linearGradient id="amsSalesAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.42" />
-                        <stop offset="65%" stopColor="#2563eb" stopOpacity="0.14" />
-                        <stop offset="100%" stopColor="#060b19" stopOpacity="0.0" />
+                        <stop offset="0%" style={{ stopColor: 'var(--app-primary)' }} stopOpacity="0.24" />
+                        <stop offset="70%" style={{ stopColor: 'var(--app-primary-2)' }} stopOpacity="0.06" />
+                        <stop offset="100%" style={{ stopColor: 'var(--app-surface)' }} stopOpacity="0.0" />
                       </linearGradient>
                       <linearGradient id="amsSalesLineGrad" x1="0" y1="0" x2="1" y2="0">
-                        <stop offset="0%" stopColor="#3b82f6" />
-                        <stop offset="50%" stopColor="#22d3ee" />
-                        <stop offset="100%" stopColor="#38bdf8" />
+                        <stop offset="0%" style={{ stopColor: 'var(--app-primary)' }} />
+                        <stop offset="100%" style={{ stopColor: 'var(--app-primary-2)' }} />
                       </linearGradient>
                     </defs>
 
@@ -283,15 +340,16 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                             x2={salesGeometry.width - salesGeometry.padX}
                             y1={y}
                             y2={y}
-                            stroke="rgba(148,163,184,0.12)"
+                            style={{ stroke: 'var(--app-border)' }}
                             strokeDasharray="3 4"
                           />
                           {ratio > 0 && (
                             <text
-                              x={salesGeometry.padX - 4}
+                              x={salesGeometry.padX - 5}
                               y={y + 3}
                               textAnchor="end"
-                              className="fill-slate-500 text-[9px] font-mono"
+                              style={{ fill: 'var(--app-text-subtle)' }}
+                              className="text-[9px] font-mono"
                             >
                               {formatShortCurrency(salesGeometry.maxVal * ratio)}
                             </text>
@@ -334,15 +392,19 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                             x2={pt.x}
                             y1={salesGeometry.padTop}
                             y2={salesGeometry.padTop + salesGeometry.plotH}
-                            stroke={isActive ? 'rgba(34,211,238,0.45)' : 'transparent'}
-                            strokeWidth="1"
+                            style={{
+                              stroke: isActive ? 'var(--app-primary-border)' : 'transparent',
+                            }}
+                            strokeWidth="1.25"
                           />
                           <circle
                             cx={pt.x}
                             cy={pt.y}
-                            r={isActive ? 6 : 3.5}
-                            fill={isActive ? '#22d3ee' : '#0b1530'}
-                            stroke={isActive ? '#e0f2fe' : '#22d3ee'}
+                            r={isActive ? 5.5 : 3.5}
+                            style={{
+                              fill: isActive ? 'var(--app-primary)' : 'var(--app-surface)',
+                              stroke: 'var(--app-primary)',
+                            }}
                             strokeWidth="2"
                           />
                           {showXTick && (
@@ -350,7 +412,8 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                               x={pt.x}
                               y={salesGeometry.height - 6}
                               textAnchor="middle"
-                              className="fill-slate-400 text-[9px] font-mono"
+                              style={{ fill: 'var(--app-text-subtle)' }}
+                              className="text-[9px] font-mono"
                             >
                               {pt.label.length > 7 ? pt.label.slice(5) : pt.label}
                             </text>
@@ -361,11 +424,17 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   </svg>
                 </div>
 
-                <div className="mt-3 pt-3 border-t border-cyan-400/12 flex items-center justify-between text-xs">
-                  <span className="text-slate-400 font-medium">
+                <div
+                  className="mt-3 pt-3 border-t flex items-center justify-between text-xs"
+                  style={{ borderColor: 'var(--app-divider)' }}
+                >
+                  <span className="font-medium" style={{ color: 'var(--app-text-muted)' }}>
                     Series Total ({salesSeries.length} periods)
                   </span>
-                  <span className="font-mono font-bold text-cyan-300 tabular-nums">
+                  <span
+                    className="font-mono font-bold tabular-nums"
+                    style={{ color: 'var(--app-primary)' }}
+                  >
                     {formatPKR(salesSeries.reduce((acc, r) => acc + Number(r.sales || 0), 0))}
                   </span>
                 </div>
@@ -375,29 +444,57 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
         </div>
 
         {/* 2. Purchase vs Sales */}
-        <div className={glassPanelClass}>
-          <div className="px-4 py-3.5 border-b border-cyan-400/12 flex flex-wrap items-center justify-between gap-2 bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+        <div className={panelClass} style={panelStyle}>
+          <div
+            className="px-4 py-3.5 border-b flex flex-wrap items-center justify-between gap-2"
+            style={panelHeaderStyle}
+          >
             <div>
               <div className="flex items-center gap-2">
-                <span className="w-7 h-7 rounded-lg bg-blue-500/15 border border-blue-400/30 text-blue-300 flex items-center justify-center">
+                <span
+                  className="w-7 h-7 rounded-lg border flex items-center justify-center"
+                  style={{
+                    background: 'var(--app-secondary-soft)',
+                    borderColor: 'var(--app-border-strong)',
+                    color: 'var(--app-secondary)',
+                  }}
+                >
                   <Layers className="w-4 h-4" />
                 </span>
-                <h3 className="text-sm font-bold text-slate-100 tracking-tight">
+                <h3
+                  className="text-sm font-bold tracking-tight"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Purchase vs Sales
                 </h3>
               </div>
-              <p className="text-[11px] text-slate-400 mt-0.5 font-mono">
+              <p
+                className="text-[11px] mt-0.5 font-mono"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
                 {startDate} to {endDate}
               </p>
             </div>
 
             <div className="flex items-center gap-3 text-[11px] font-mono">
-              <span className="flex items-center gap-1.5 text-cyan-300">
-                <span className="w-2.5 h-2.5 rounded-xs bg-cyan-400 inline-block" />
+              <span
+                className="flex items-center gap-1.5 font-semibold"
+                style={{ color: 'var(--app-primary)' }}
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-xs inline-block"
+                  style={{ background: 'var(--app-primary)' }}
+                />
                 Sales: {formatShortCurrency(Number(cards.periodSales || 0))}
               </span>
-              <span className="flex items-center gap-1.5 text-blue-300">
-                <span className="w-2.5 h-2.5 rounded-xs bg-blue-500 inline-block" />
+              <span
+                className="flex items-center gap-1.5 font-semibold"
+                style={{ color: 'var(--app-secondary)' }}
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-xs inline-block"
+                  style={{ background: 'var(--app-secondary)' }}
+                />
                 Purchases: {formatShortCurrency(Number(cards.periodPurchases || 0))}
               </span>
             </div>
@@ -405,21 +502,39 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
 
           <div className="p-4 flex-1 flex flex-col justify-between min-h-[275px]">
             {purchaseVsSalesSeries.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-xs py-10">
-                <Layers className="w-8 h-8 mb-2 stroke-1 text-blue-500/40" />
+              <div
+                className="flex-1 flex flex-col items-center justify-center text-xs py-10"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
+                <Layers className="w-8 h-8 mb-2 stroke-1 opacity-40" />
                 <span>No sales or purchase activity found in the selected period.</span>
               </div>
             ) : (
               <>
                 {hoveredPvsIdx !== null && purchaseVsSalesSeries[hoveredPvsIdx] && (
-                  <div className="mb-2 px-3 py-1.5 rounded-lg bg-[#060d20]/95 border border-blue-400/35 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-mono font-semibold text-slate-200">
+                  <div
+                    className="mb-2 px-3 py-1.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs shadow-sm"
+                    style={{
+                      background: 'var(--app-surface-alt)',
+                      borderColor: 'var(--app-border-strong)',
+                    }}
+                  >
+                    <span
+                      className="font-mono font-semibold"
+                      style={{ color: 'var(--app-text)' }}
+                    >
                       {purchaseVsSalesSeries[hoveredPvsIdx].label}
                     </span>
-                    <span className="font-mono text-cyan-300 tabular-nums">
+                    <span
+                      className="font-mono font-semibold tabular-nums"
+                      style={{ color: 'var(--app-primary)' }}
+                    >
                       Sales {formatPKR(purchaseVsSalesSeries[hoveredPvsIdx].sales)}
                     </span>
-                    <span className="font-mono text-blue-300 tabular-nums">
+                    <span
+                      className="font-mono font-semibold tabular-nums"
+                      style={{ color: 'var(--app-secondary)' }}
+                    >
                       Purchase {formatPKR(purchaseVsSalesSeries[hoveredPvsIdx].purchases)}
                     </span>
                   </div>
@@ -442,17 +557,27 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                       >
                         <div className="w-full flex-1 flex items-end justify-center gap-1 px-0.5">
                           <div
-                            className={`w-2.5 sm:w-3 rounded-t-sm bg-gradient-to-t from-cyan-600 to-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.28)] ${transitionCls}`}
-                            style={{ height: `${sH}%` }}
+                            className={`w-2.5 sm:w-3 rounded-t-sm ${transitionCls}`}
+                            style={{
+                              height: `${sH}%`,
+                              background:
+                                'linear-gradient(to top, var(--app-primary), var(--app-primary-2))',
+                            }}
                             title={`Sales: ${formatPKR(row.sales)}`}
                           />
                           <div
-                            className={`w-2.5 sm:w-3 rounded-t-sm bg-gradient-to-t from-blue-700 to-blue-400 shadow-[0_0_10px_rgba(59,130,246,0.28)] ${transitionCls}`}
-                            style={{ height: `${pH}%` }}
+                            className={`w-2.5 sm:w-3 rounded-t-sm opacity-80 group-hover:opacity-100 ${transitionCls}`}
+                            style={{
+                              height: `${pH}%`,
+                              background: 'var(--app-secondary)',
+                            }}
                             title={`Purchases: ${formatPKR(row.purchases)}`}
                           />
                         </div>
-                        <span className="text-[9px] font-mono text-slate-400 group-hover:text-cyan-200 truncate max-w-full">
+                        <span
+                          className="text-[9px] font-mono truncate max-w-full"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           {row.label.slice(5)}
                         </span>
                       </div>
@@ -460,13 +585,18 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   })}
                 </div>
 
-                <div className="mt-3 pt-3 border-t border-cyan-400/12 flex items-center justify-between text-xs">
-                  <span className="text-slate-400 font-medium">Net Sales vs Purchase Spread</span>
+                <div
+                  className="mt-3 pt-3 border-t flex items-center justify-between text-xs"
+                  style={{ borderColor: 'var(--app-divider)' }}
+                >
+                  <span className="font-medium" style={{ color: 'var(--app-text-muted)' }}>
+                    Net Sales vs Purchase Spread
+                  </span>
                   <span
                     className={`font-mono font-bold tabular-nums ${
                       Number(cards.periodSales || 0) - Number(cards.periodPurchases || 0) >= 0
-                        ? 'text-cyan-300'
-                        : 'text-amber-300'
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
                     }`}
                   >
                     {formatPKR(Number(cards.periodSales || 0) - Number(cards.periodPurchases || 0))}
@@ -481,23 +611,42 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
       {/* ROW 2: Town-wise Sales + Sales vs Returns + Top 10 Selling Items */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* 3. Town-wise Sales */}
-        <div className={glassPanelClass}>
-          <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+        <div className={panelClass} style={panelStyle}>
+          <div
+            className="px-4 py-3 border-b flex items-center justify-between"
+            style={panelHeaderStyle}
+          >
             <div className="flex items-center gap-2">
-              <span className="w-7 h-7 rounded-lg bg-cyan-500/15 border border-cyan-400/30 text-cyan-300 flex items-center justify-center">
+              <span
+                className="w-7 h-7 rounded-lg border flex items-center justify-center"
+                style={{
+                  background: 'var(--app-primary-soft)',
+                  borderColor: 'var(--app-primary-border)',
+                  color: 'var(--app-primary)',
+                }}
+              >
                 <MapPin className="w-4 h-4" />
               </span>
               <div>
-                <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wider">
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Town-wise Sales
                 </h3>
-                <p className="text-[10px] text-slate-400 font-mono">Territory distribution</p>
+                <p
+                  className="text-[10px] font-mono"
+                  style={{ color: 'var(--app-text-subtle)' }}
+                >
+                  Territory distribution
+                </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() => onSelectTab('crosstab-analytics')}
-              className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-0.5 cursor-pointer"
+              className="text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer hover:underline"
+              style={{ color: 'var(--app-primary)' }}
             >
               <span>Pivot</span>
               <ArrowUpRight className="w-3 h-3" />
@@ -506,7 +655,10 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
 
           <div className="p-4 flex-1 flex flex-col justify-between">
             {townWiseSales.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400">
+              <div
+                className="py-10 text-center text-xs"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
                 No town-wise sales in selected period.
               </div>
             ) : (
@@ -518,21 +670,37 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   return (
                     <div key={town.townName} className="space-y-1">
                       <div className="flex items-center justify-between text-xs gap-2">
-                        <span className="font-semibold text-slate-200 truncate">
+                        <span
+                          className="font-semibold truncate"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {town.townName}
                         </span>
-                        <span className="font-mono text-[11px] text-cyan-300 tabular-nums shrink-0">
+                        <span
+                          className="font-mono text-[11px] font-bold tabular-nums shrink-0"
+                          style={{ color: 'var(--app-primary)' }}
+                        >
                           {formatPKR(town.totalSales)}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <div className="flex-1 h-2 bg-[#071024] rounded-full overflow-hidden border border-cyan-400/10">
+                        <div
+                          className="flex-1 h-2 rounded-full overflow-hidden"
+                          style={{ background: 'var(--app-preset-track)' }}
+                        >
                           <div
-                            className={`h-full rounded-full bg-gradient-to-r from-blue-500 via-cyan-400 to-sky-300 ${transitionCls}`}
-                            style={{ width: `${pct}%` }}
+                            className={`h-full rounded-full ${transitionCls}`}
+                            style={{
+                              width: `${pct}%`,
+                              background:
+                                'linear-gradient(to right, var(--app-primary), var(--app-primary-2))',
+                            }}
                           />
                         </div>
-                        <span className="text-[10px] font-mono text-slate-400 w-16 text-right tabular-nums">
+                        <span
+                          className="text-[10px] font-mono w-16 text-right tabular-nums"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           {share}% · {town.invoiceCount}
                         </span>
                       </div>
@@ -545,17 +713,26 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
         </div>
 
         {/* 4. Sales vs Returns */}
-        <div className={glassPanelClass}>
-          <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+        <div className={panelClass} style={panelStyle}>
+          <div
+            className="px-4 py-3 border-b flex items-center justify-between"
+            style={panelHeaderStyle}
+          >
             <div className="flex items-center gap-2">
-              <span className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-300 flex items-center justify-center">
+              <span className="w-7 h-7 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center">
                 <RotateCcw className="w-4 h-4" />
               </span>
               <div>
-                <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wider">
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Sales vs Returns
                 </h3>
-                <p className="text-[10px] text-slate-400 font-mono">
+                <p
+                  className="text-[10px] font-mono"
+                  style={{ color: 'var(--app-text-subtle)' }}
+                >
                   Period Returns: {formatPKR(Number(cards.periodSalesReturns || 0))}
                 </p>
               </div>
@@ -563,7 +740,8 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
             <button
               type="button"
               onClick={() => onSelectTab('sales-return-register')}
-              className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-0.5 cursor-pointer"
+              className="text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer hover:underline"
+              style={{ color: 'var(--app-primary)' }}
             >
               <span>Returns</span>
               <ArrowUpRight className="w-3 h-3" />
@@ -572,18 +750,29 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
 
           <div className="p-4 flex-1 flex flex-col justify-between">
             {salesVsReturnsSeries.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400">
+              <div
+                className="py-10 text-center text-xs"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
                 No sales or return records available.
               </div>
             ) : (
               <>
                 {hoveredSvrIdx !== null && salesVsReturnsSeries[hoveredSvrIdx] && (
-                  <div className="mb-2 px-2.5 py-1 rounded-lg bg-[#060d20]/95 border border-cyan-400/30 flex items-center justify-between text-[11px] font-mono">
-                    <span className="text-slate-200">{salesVsReturnsSeries[hoveredSvrIdx].label}</span>
-                    <span className="text-cyan-300">
+                  <div
+                    className="mb-2 px-2.5 py-1 rounded-lg border flex items-center justify-between text-[11px] font-mono"
+                    style={{
+                      background: 'var(--app-surface-alt)',
+                      borderColor: 'var(--app-border)',
+                    }}
+                  >
+                    <span style={{ color: 'var(--app-text)' }}>
+                      {salesVsReturnsSeries[hoveredSvrIdx].label}
+                    </span>
+                    <span className="font-semibold" style={{ color: 'var(--app-primary)' }}>
                       S: {formatShortCurrency(salesVsReturnsSeries[hoveredSvrIdx].sales)}
                     </span>
-                    <span className="text-rose-300">
+                    <span className="font-semibold text-rose-700">
                       R: {formatShortCurrency(salesVsReturnsSeries[hoveredSvrIdx].returns)}
                     </span>
                   </div>
@@ -602,24 +791,43 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                         className="space-y-1 cursor-pointer"
                       >
                         <div className="flex items-center justify-between text-[11px] font-mono">
-                          <span className="text-slate-300 font-semibold">{row.label}</span>
-                          <span className="text-slate-400 tabular-nums">
-                            <span className="text-cyan-300">{formatPKR(row.sales)}</span>
+                          <span
+                            className="font-semibold"
+                            style={{ color: 'var(--app-text)' }}
+                          >
+                            {row.label}
+                          </span>
+                          <span className="tabular-nums" style={{ color: 'var(--app-text-subtle)' }}>
+                            <span className="font-semibold" style={{ color: 'var(--app-primary)' }}>
+                              {formatPKR(row.sales)}
+                            </span>
                             {' · '}
-                            <span className="text-rose-300">-{formatPKR(row.returns)}</span>
+                            <span className="font-semibold text-rose-700">
+                              -{formatPKR(row.returns)}
+                            </span>
                           </span>
                         </div>
                         <div className="space-y-1">
-                          <div className="w-full h-1.5 bg-[#071024] rounded-full overflow-hidden">
+                          <div
+                            className="w-full h-1.5 rounded-full overflow-hidden"
+                            style={{ background: 'var(--app-preset-track)' }}
+                          >
                             <div
-                              className={`h-full bg-gradient-to-r from-blue-500 to-cyan-400 rounded-full ${transitionCls}`}
-                              style={{ width: `${sPct}%` }}
+                              className={`h-full rounded-full ${transitionCls}`}
+                              style={{
+                                width: `${sPct}%`,
+                                background:
+                                  'linear-gradient(to right, var(--app-primary), var(--app-primary-2))',
+                              }}
                             />
                           </div>
                           {row.returns > 0 && (
-                            <div className="w-full h-1.5 bg-[#071024] rounded-full overflow-hidden">
+                            <div
+                              className="w-full h-1.5 rounded-full overflow-hidden"
+                              style={{ background: 'var(--app-preset-track)' }}
+                            >
                               <div
-                                className={`h-full bg-gradient-to-r from-rose-600 to-amber-400 rounded-full ${transitionCls}`}
+                                className={`h-full bg-gradient-to-r from-rose-600 to-amber-500 rounded-full ${transitionCls}`}
                                 style={{ width: `${rPct}%` }}
                               />
                             </div>
@@ -635,23 +843,42 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
         </div>
 
         {/* 5. Top 10 Selling Items */}
-        <div className={glassPanelClass}>
-          <div className="px-4 py-3 border-b border-cyan-400/12 flex items-center justify-between bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+        <div className={panelClass} style={panelStyle}>
+          <div
+            className="px-4 py-3 border-b flex items-center justify-between"
+            style={panelHeaderStyle}
+          >
             <div className="flex items-center gap-2">
-              <span className="w-7 h-7 rounded-lg bg-blue-500/15 border border-blue-400/30 text-cyan-300 flex items-center justify-center">
+              <span
+                className="w-7 h-7 rounded-lg border flex items-center justify-center"
+                style={{
+                  background: 'var(--app-secondary-soft)',
+                  borderColor: 'var(--app-border-strong)',
+                  color: 'var(--app-secondary)',
+                }}
+              >
                 <Award className="w-4 h-4" />
               </span>
               <div>
-                <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wider">
+                <h3
+                  className="text-xs font-bold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Top 10 Selling Items
                 </h3>
-                <p className="text-[10px] text-slate-400 font-mono">By net sales revenue</p>
+                <p
+                  className="text-[10px] font-mono"
+                  style={{ color: 'var(--app-text-subtle)' }}
+                >
+                  By net sales revenue
+                </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() => onSelectTab('sales-item-wise')}
-              className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-0.5 cursor-pointer"
+              className="text-[11px] font-semibold inline-flex items-center gap-0.5 cursor-pointer hover:underline"
+              style={{ color: 'var(--app-primary)' }}
             >
               <span>Report</span>
               <ArrowUpRight className="w-3 h-3" />
@@ -660,7 +887,10 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
 
           <div className="p-4 flex-1 flex flex-col justify-between">
             {topSellingItems.length === 0 ? (
-              <div className="py-10 text-center text-xs text-slate-400">
+              <div
+                className="py-10 text-center text-xs"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
                 No item sales in selected period.
               </div>
             ) : (
@@ -670,24 +900,43 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   return (
                     <div key={`${item.itemId}-${idx}`} className="space-y-1">
                       <div className="flex items-center justify-between text-xs gap-2">
-                        <span className="text-slate-200 font-medium truncate">
-                          <span className="font-mono text-cyan-400 mr-1.5">
+                        <span
+                          className="font-medium truncate"
+                          style={{ color: 'var(--app-text)' }}
+                        >
+                          <span
+                            className="font-mono font-bold mr-1.5"
+                            style={{ color: 'var(--app-primary)' }}
+                          >
                             {String(idx + 1).padStart(2, '0')}
                           </span>
                           {item.itemName}
                         </span>
-                        <span className="font-mono font-bold text-cyan-200 tabular-nums shrink-0">
+                        <span
+                          className="font-mono font-bold tabular-nums shrink-0"
+                          style={{ color: 'var(--app-text)' }}
+                        >
                           {formatPKR(item.netRevenue)}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <div className="flex-1 h-1.5 bg-[#071024] rounded-full overflow-hidden">
+                        <div
+                          className="flex-1 h-1.5 rounded-full overflow-hidden"
+                          style={{ background: 'var(--app-preset-track)' }}
+                        >
                           <div
-                            className={`h-full rounded-full bg-gradient-to-r from-indigo-500 via-blue-500 to-cyan-400 ${transitionCls}`}
-                            style={{ width: `${pct}%` }}
+                            className={`h-full rounded-full ${transitionCls}`}
+                            style={{
+                              width: `${pct}%`,
+                              background:
+                                'linear-gradient(to right, var(--app-secondary), var(--app-primary))',
+                            }}
                           />
                         </div>
-                        <span className="text-[10px] font-mono text-slate-400 shrink-0 tabular-nums">
+                        <span
+                          className="text-[10px] font-mono shrink-0 tabular-nums"
+                          style={{ color: 'var(--app-text-subtle)' }}
+                        >
                           {item.unitsSold} u
                         </span>
                       </div>
@@ -702,23 +951,35 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
 
       {/* ROW 3: Monthly Profit Trend (Rendered STRICTLY when reliable cost data exists) */}
       {hasReliableMonthlyProfit && (
-        <div className={glassPanelClass}>
-          <div className="px-4 py-3.5 border-b border-cyan-400/12 flex flex-wrap items-center justify-between gap-3 bg-gradient-to-r from-[#0e1c3f]/70 to-transparent">
+        <div className={panelClass} style={panelStyle}>
+          <div
+            className="px-4 py-3.5 border-b flex flex-wrap items-center justify-between gap-3"
+            style={panelHeaderStyle}
+          >
             <div className="flex items-center gap-2.5">
-              <span className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 flex items-center justify-center">
+              <span className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center">
                 <TrendingUp className="w-4 h-4" />
               </span>
               <div>
-                <h3 className="text-sm font-bold text-slate-100 tracking-tight">
+                <h3
+                  className="text-sm font-bold tracking-tight"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   Monthly Profit Trend & Verified Gross Margin
                 </h3>
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px]" style={{ color: 'var(--app-text-subtle)' }}>
                   Derived strictly from recorded batch/item purchase cost, net taxable sales, and returns
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center bg-[#071024] p-0.5 rounded-lg border border-cyan-400/20">
+            <div
+              className="flex items-center p-0.5 rounded-lg border"
+              style={{
+                background: 'var(--app-preset-track)',
+                borderColor: 'var(--app-border)',
+              }}
+            >
               {(
                 [
                   { id: 'monthly', label: 'Monthly Profit' },
@@ -726,58 +987,102 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   { id: 'byAccount', label: 'Account-wise' },
                   { id: 'byItem', label: 'Item-wise' },
                 ] as Array<{ id: ProfitChartMode; label: string }>
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    setProfitMode(m.id);
-                    setHoveredProfitIdx(null);
-                  }}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${transitionCls} ${
-                    profitMode === m.id
-                      ? 'bg-gradient-to-r from-teal-600 to-cyan-500 text-white shadow-[0_0_12px_rgba(20,184,166,0.35)]'
-                      : 'text-slate-400 hover:text-cyan-200'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
+              ).map((m) => {
+                const active = profitMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setProfitMode(m.id);
+                      setHoveredProfitIdx(null);
+                    }}
+                    style={
+                      active
+                        ? {
+                            background: 'var(--app-surface)',
+                            color: 'var(--app-primary)',
+                            boxShadow: '0 1px 2px rgba(15,23,42,0.08)',
+                          }
+                        : { color: 'var(--app-text-muted)' }
+                    }
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${transitionCls}`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div className="p-4 space-y-4">
             {/* Period Verified KPI Strip */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="p-3 rounded-xl bg-[#071024]/85 border border-cyan-400/15">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              <div
+                className="p-3 rounded-xl border"
+                style={{
+                  background: 'var(--app-surface-alt)',
+                  borderColor: 'var(--app-border)',
+                }}
+              >
+                <span
+                  className="text-[10px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text-subtle)' }}
+                >
                   Period Net Revenue
                 </span>
-                <div className="text-sm font-bold font-mono text-slate-100 mt-1 tabular-nums">
+                <div
+                  className="text-sm font-bold font-mono mt-1 tabular-nums"
+                  style={{ color: 'var(--app-text)' }}
+                >
                   {formatPKR(Number(cards.periodNetRevenue || 0))}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-[#071024]/85 border border-cyan-400/15">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              <div
+                className="p-3 rounded-xl border"
+                style={{
+                  background: 'var(--app-surface-alt)',
+                  borderColor: 'var(--app-border)',
+                }}
+              >
+                <span
+                  className="text-[10px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--app-text-subtle)' }}
+                >
                   Verified COGS
                 </span>
-                <div className="text-sm font-bold font-mono text-blue-200 mt-1 tabular-nums">
+                <div
+                  className="text-sm font-bold font-mono mt-1 tabular-nums"
+                  style={{ color: 'var(--app-secondary)' }}
+                >
                   {formatPKR(Number(cards.periodCostOfGoods || 0))}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-teal-950/40 border border-teal-400/25">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-300">
+              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-700">
                   Verified Gross Profit
                 </span>
-                <div className="text-sm font-extrabold font-mono text-teal-200 mt-1 tabular-nums">
+                <div className="text-sm font-extrabold font-mono text-emerald-800 mt-1 tabular-nums">
                   {formatPKR(Number(cards.periodGrossProfit || 0))}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-[#071024]/85 border border-cyan-400/15">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              <div
+                className="p-3 rounded-xl border"
+                style={{
+                  background: 'var(--app-primary-soft)',
+                  borderColor: 'var(--app-primary-border)',
+                }}
+              >
+                <span
+                  className="text-[10px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--app-primary)' }}
+                >
                   Gross Margin %
                 </span>
-                <div className="text-sm font-bold font-mono text-cyan-300 mt-1 tabular-nums">
+                <div
+                  className="text-sm font-bold font-mono mt-1 tabular-nums"
+                  style={{ color: 'var(--app-primary)' }}
+                >
                   {Number(cards.periodNetRevenue || 0) > 0
                     ? `${((Number(cards.periodGrossProfit || 0) / Number(cards.periodNetRevenue || 1)) * 100).toFixed(2)}%`
                     : '0.00%'}
@@ -786,14 +1091,24 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
             </div>
 
             {profitSeries.length === 0 ? (
-              <div className="py-8 text-center text-xs text-slate-400">
+              <div
+                className="py-8 text-center text-xs"
+                style={{ color: 'var(--app-text-subtle)' }}
+              >
                 No profit records found for the selected period.
               </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-cyan-400/15 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    <tr
+                      className="border-b text-[10px] font-bold uppercase tracking-wider"
+                      style={{
+                        borderColor: 'var(--app-divider)',
+                        background: 'var(--app-table-head-bg)',
+                        color: 'var(--app-text-muted)',
+                      }}
+                    >
                       <th className="py-2 px-3">
                         {profitMode === 'byAccount'
                           ? 'Customer / Account'
@@ -808,7 +1123,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                       <th className="py-2 px-3 w-44">Profit Depth</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-cyan-400/10">
+                  <tbody>
                     {profitSeries.map((row, idx) => {
                       const barPct = Math.max(
                         3,
@@ -820,41 +1135,62 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                           key={`${row.label}-${idx}`}
                           onMouseEnter={() => setHoveredProfitIdx(idx)}
                           onMouseLeave={() => setHoveredProfitIdx(null)}
-                          className={`${isHovered ? 'bg-cyan-500/10' : 'hover:bg-cyan-500/5'} ${transitionCls}`}
+                          style={{
+                            borderBottom: '1px solid var(--app-divider)',
+                            background: isHovered ? 'var(--app-surface-hover)' : 'transparent',
+                          }}
+                          className={transitionCls}
                         >
-                          <td className="py-2 px-3 font-semibold text-slate-200">
+                          <td className="py-2 px-3 font-semibold" style={{ color: 'var(--app-text)' }}>
                             <span className="truncate">{row.label}</span>
                             {(row.accountCode || row.itemCode) && (
-                              <span className="ml-2 font-mono text-[10px] text-cyan-400/80">
+                              <span
+                                className="ml-2 font-mono text-[10px]"
+                                style={{ color: 'var(--app-primary)' }}
+                              >
                                 · {row.accountCode || row.itemCode}
                               </span>
                             )}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-slate-300 tabular-nums">
+                          <td
+                            className="py-2 px-3 text-right font-mono tabular-nums"
+                            style={{ color: 'var(--app-text-muted)' }}
+                          >
                             {formatPKR(row.revenue)}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-slate-400 tabular-nums">
+                          <td
+                            className="py-2 px-3 text-right font-mono tabular-nums"
+                            style={{ color: 'var(--app-text-subtle)' }}
+                          >
                             {formatPKR(row.cost)}
                           </td>
                           <td
                             className={`py-2 px-3 text-right font-mono font-bold tabular-nums ${
-                              row.grossProfit >= 0 ? 'text-teal-300' : 'text-rose-300'
+                              row.grossProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
                             }`}
                           >
                             {formatPKR(row.grossProfit)}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono text-cyan-200 tabular-nums">
+                          <td
+                            className="py-2 px-3 text-right font-mono font-semibold tabular-nums"
+                            style={{ color: 'var(--app-primary)' }}
+                          >
                             {row.marginPercent}%
                           </td>
                           <td className="py-2 px-3">
-                            <div className="w-full h-2 bg-[#071024] rounded-full overflow-hidden border border-cyan-400/10">
+                            <div
+                              className="w-full h-2 rounded-full overflow-hidden"
+                              style={{ background: 'var(--app-preset-track)' }}
+                            >
                               <div
-                                className={`h-full rounded-full ${transitionCls} ${
-                                  row.grossProfit >= 0
-                                    ? 'bg-gradient-to-r from-teal-500 to-cyan-400'
-                                    : 'bg-gradient-to-r from-rose-600 to-amber-500'
-                                }`}
-                                style={{ width: `${barPct}%` }}
+                                className={`h-full rounded-full ${transitionCls}`}
+                                style={{
+                                  width: `${barPct}%`,
+                                  background:
+                                    row.grossProfit >= 0
+                                      ? 'linear-gradient(to right, var(--app-primary), var(--app-primary-2))'
+                                      : 'linear-gradient(to right, #e11d48, #f59e0b)',
+                                }}
                               />
                             </div>
                           </td>

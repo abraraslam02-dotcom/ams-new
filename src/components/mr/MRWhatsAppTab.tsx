@@ -17,6 +17,8 @@ import {
 import { api } from '../../services/api';
 import { MRWhatsAppQueueItem, MRWhatsAppSettings } from '../../types/mr';
 import { getPakistanDateISO } from '../../utils/formatters';
+import { normalizeWhatsAppNumber } from '../../utils/whatsapp';
+import { openWhatsAppDesktopDirect } from '../../utils/whatsappPdfShare';
 
 interface MRWhatsAppTabProps {
   activeDate: string;
@@ -80,20 +82,14 @@ export const MRWhatsAppTab: React.FC<MRWhatsAppTabProps> = ({ activeDate }) => {
   };
 
   const handleSendViaWeb = (item: MRWhatsAppQueueItem) => {
-    // Clean mobile number (e.g. 03001234567 -> 923001234567)
-    let cleanPhone = item.mobile_number.replace(/\D/g, '');
-    if (cleanPhone.startsWith('0')) {
-      cleanPhone = `92${cleanPhone.slice(1)}`;
-    }
-    const encodedText = encodeURIComponent(item.message_content);
-    const waUrl = `https://wa.me/${cleanPhone}?text=${encodedText}`;
+    const cleanPhone = normalizeWhatsAppNumber(item.mobile_number) || item.mobile_number.replace(/\D/g, '');
 
     // Mark sent in queue
     api.sendMRWhatsAppQueueItem(item.id).then(() => {
       fetchQueue();
     }).catch(err => console.warn('Queue update warning', err));
 
-    window.open(waUrl, '_blank', 'noopener,noreferrer');
+    openWhatsAppDesktopDirect(cleanPhone || null, item.message_content);
   };
 
   const handleCopyMessage = (text: string) => {
@@ -355,7 +351,7 @@ export const MRWhatsAppTab: React.FC<MRWhatsAppTabProps> = ({ activeDate }) => {
                   className="w-full px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-slate-100"
                 >
                   <option value="whatsapp_web">
-                    WhatsApp Web (Browser link wa.me — 100% Free &amp; Offline Compatible)
+                    WhatsApp Direct App (whatsapp:// — 100% Free &amp; Offline Compatible)
                   </option>
                   <option value="business_api">
                     WhatsApp Cloud / Business API (Requires authorized API keys)

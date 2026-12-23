@@ -11,6 +11,8 @@ import {
   Search,
   ChevronDown,
   X,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import { Account } from '../../types/account';
 import {
@@ -36,10 +38,12 @@ interface PurchaseReturnPanelProps {
   purchases: PurchaseInvoice[];
   returns: PurchaseReturn[];
   nextReturnNumber: string;
-  onReturnCreated: (newReturnId: number) => void;
+  onReturnCreated: (newReturnId: number, shouldPrint?: boolean) => void;
+  onRefreshReturns?: () => Promise<void> | void;
   onPrintReturn: (returnId: number) => void;
 }
 
+const ACTIVE_PURCHASE_RETURN_DRAFT_KEY = 'ams_active_purchase_return_draft_v1';
 const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 
 export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
@@ -49,8 +53,10 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
   returns,
   nextReturnNumber,
   onReturnCreated,
+  onRefreshReturns,
   onPrintReturn,
 }) => {
+  const [editingReturnId, setEditingReturnId] = useState<number | null>(null);
   const [debitNoteNumber, setDebitNoteNumber] = useState(nextReturnNumber);
   const [returnDate, setReturnDate] = useState(getPakistanDateISO());
   const [selectedSupplierId, setSelectedSupplierId] = useState<string>('');
@@ -65,14 +71,16 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
     null
   );
   const [returnLines, setReturnLines] = useState<PurchaseReturnLineItem[]>([]);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'draft' | 'completed'>('all');
   const [loadingInvoice, setLoadingInvoice] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const draftRestoredRef = useRef(false);
 
   useEffect(() => {
     if (!successMsg) return;
-    const timer = window.setTimeout(() => setSuccessMsg(null), 2200);
+    const timer = window.setTimeout(() => setSuccessMsg(null), 2600);
     return () => window.clearTimeout(timer);
   }, [successMsg]);
 
@@ -81,9 +89,78 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
   const [supplierHighlightIdx, setSupplierHighlightIdx] = useState<number>(0);
   const supplierBoxRef = useRef<HTMLDivElement | null>(null);
 
+  // Restore ongoing unposted draft from localStorage once on mount
   useEffect(() => {
-    setDebitNoteNumber(nextReturnNumber);
-  }, [nextReturnNumber]);
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(ACTIVE_PURCHASE_RETURN_DRAFT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.editingReturnId) setEditingReturnId(Number(parsed.editingReturnId));
+      if (parsed.debitNoteNumber) setDebitNoteNumber(String(parsed.debitNoteNumber));
+      if (parsed.returnDate) setReturnDate(String(parsed.returnDate));
+      if (parsed.selectedSupplierId) setSelectedSupplierId(String(parsed.selectedSupplierId));
+      if (parsed.selectedPurchaseId) setSelectedPurchaseId(String(parsed.selectedPurchaseId));
+      if (parsed.settlementMode) setSettlementMode(parsed.settlementMode);
+      if (parsed.settlementAccountId) setSettlementAccountId(String(parsed.settlementAccountId));
+      if (parsed.returnReason) setReturnReason(String(parsed.returnReason));
+      if (parsed.selectedInvoiceDetails) setSelectedInvoiceDetails(parsed.selectedInvoiceDetails);
+      if (Array.isArray(parsed.returnLines)) setReturnLines(parsed.returnLines);
+    } catch {
+      // ignore corrupted draft
+    }
+  }, []);
+
+  // Persist unposted work to localStorage so navigation or reload never discards it
+  useEffect(() => {
+    if (!draftRestoredRef.current) return;
+    try {
+      const hasWork =
+        Boolean(editingReturnId) ||
+        Boolean(selectedPurchaseId) ||
+        returnLines.some((l) => Number(l.return_quantity || 0) > 0);
+      if (hasWork) {
+        localStorage.setItem(
+          ACTIVE_PURCHASE_RETURN_DRAFT_KEY,
+          JSON.stringify({
+            editingReturnId,
+            debitNoteNumber,
+            returnDate,
+            selectedSupplierId,
+            selectedPurchaseId,
+            settlementMode,
+            settlementAccountId,
+            returnReason,
+            selectedInvoiceDetails,
+            returnLines,
+          })
+        );
+      } else {
+        localStorage.removeItem(ACTIVE_PURCHASE_RETURN_DRAFT_KEY);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    editingReturnId,
+    debitNoteNumber,
+    returnDate,
+    selectedSupplierId,
+    selectedPurchaseId,
+    settlementMode,
+    settlementAccountId,
+    returnReason,
+    selectedInvoiceDetails,
+    returnLines,
+  ]);
+
+  useEffect(() => {
+    if (!editingReturnId && !selectedPurchaseId) {
+      setDebitNoteNumber(nextReturnNumber);
+    }
+  }, [nextReturnNumber, editingReturnId, selectedPurchaseId]);
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
@@ -239,11 +316,17 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
     const gstAmt = calculateLineTax({
       grossAmount: gross,
       quantity: qty,
+      bonusQuantity: 0,
       looseQuantity: 0,
       unitsPerPack: line.units_per_pack || 1,
+      discountAmount: totalDisc,
+      retailPrice: Number((line as any).mrp_rate || 0),
+      purchasePrice: Number(line.debit_unit_rate || 0),
+      taxMode: resolvedTax.tax_mode,
       taxType: resolvedTax.tax_type,
       taxValue: resolvedTax.tax_type === 'percentage' ? gstPct : resolvedTax.tax_value,
       taxPercent: gstPct,
+      furtherTaxPercent: resolvedTax.further_tax_percent,
     });
 
     let advBase = round2(taxable + gstAmt);
@@ -298,8 +381,26 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
     taxableReturnTotal + gstAdjustmentTotal + advTaxAdjustmentTotal
   );
 
-  const handleSubmitReturn = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const clearReturnForm = () => {
+    setEditingReturnId(null);
+    setDebitNoteNumber(nextReturnNumber);
+    setReturnDate(getPakistanDateISO());
+    setSelectedSupplierId('');
+    setSelectedPurchaseId('');
+    setSettlementMode('Account Adjustment');
+    setSettlementAccountId('');
+    setReturnReason('Near-Expiry / Damaged Batch Return');
+    setSelectedInvoiceDetails(null);
+    setReturnLines([]);
+    setError(null);
+    try {
+      localStorage.removeItem(ACTIVE_PURCHASE_RETURN_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSaveReturn = async (targetStatus: 'draft' | 'completed') => {
     setError(null);
     setSuccessMsg(null);
 
@@ -314,18 +415,20 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
       return;
     }
 
-    for (const line of activeLines) {
-      if (line.return_quantity > (line.eligible_quantity ?? line.purchased_quantity)) {
-        setError(
-          `Return quantity (${line.return_quantity}) for "${line.item_name}" (Batch: ${line.batch_number}) exceeds maximum eligible quantity (${line.eligible_quantity}).`
-        );
-        return;
+    if (targetStatus === 'completed') {
+      for (const line of activeLines) {
+        if (line.return_quantity > (line.eligible_quantity ?? line.purchased_quantity)) {
+          setError(
+            `Return quantity (${line.return_quantity}) for "${line.item_name}" (Batch: ${line.batch_number}) exceeds maximum eligible quantity (${line.eligible_quantity}).`
+          );
+          return;
+        }
       }
     }
 
     try {
       setSaving(true);
-      const res = await api.createPurchaseReturn({
+      const payload = {
         debit_note_number: debitNoteNumber,
         return_date: returnDate,
         original_purchase_id: parseInt(selectedPurchaseId, 10),
@@ -333,20 +436,162 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
         settlement_mode: settlementMode,
         settlement_account_id: settlementAccountId ? parseInt(settlementAccountId, 10) : null,
         return_reason: returnReason,
+        status: targetStatus,
         items: activeLines,
-      });
+      };
 
-      setSuccessMsg(res.message);
-      setSelectedPurchaseId('');
-      setSelectedInvoiceDetails(null);
-      setReturnLines([]);
-      onReturnCreated(res.purchaseReturn.id);
+      const res = editingReturnId
+        ? await api.updatePurchaseReturn(editingReturnId, payload)
+        : await api.createPurchaseReturn(payload);
+
+      const savedRetId = res?.purchaseReturn?.id || editingReturnId || 0;
+      setSuccessMsg(
+        res?.message ||
+          (targetStatus === 'draft'
+            ? `Purchase Return ${debitNoteNumber} saved as Draft (no stock or ledger impact).`
+            : `Purchase Return ${debitNoteNumber} posted successfully.`)
+      );
+      clearReturnForm();
+      if (targetStatus === 'completed') {
+        onReturnCreated(savedRetId, true);
+      } else {
+        await onRefreshReturns?.();
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
   };
+
+  const handleSubmitReturn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await handleSaveReturn('completed');
+  };
+
+  const handleEditDraftReturn = async (ret: PurchaseReturn) => {
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      setLoadingInvoice(true);
+      const [retDetail, purDetail] = await Promise.all([
+        api.getPurchaseReturnDetails(ret.id),
+        api.getPurchaseDetails(ret.original_purchase_id),
+      ]);
+      const retRec = retDetail.purchaseReturn || ret;
+      const savedItems: any[] = retDetail.items || [];
+      const inv: PurchaseInvoice = purDetail.purchase;
+      const origItems: PurchaseLineItem[] = purDetail.items || [];
+
+      const byOrigId = new Map<number, any>();
+      savedItems.forEach((si) => {
+        if (si.original_purchase_item_id) {
+          byOrigId.set(Number(si.original_purchase_item_id), si);
+        }
+      });
+
+      const mergedLines: PurchaseReturnLineItem[] = origItems.map((it) => {
+        const saved = byOrigId.get(Number(it.id));
+        const purchasedQty = round2(it.quantity);
+        const alreadyRet = round2(it.returned_quantity || 0);
+        const eligible = Math.max(0, round2(purchasedQty - alreadyRet));
+        const resolvedTax = resolveItemTaxConfig(saved || it);
+        const seq = resolveLineSequentialDiscounts(saved || it, round2(saved?.debit_unit_rate ?? it.purchase_rate));
+        const base: PurchaseReturnLineItem = {
+          original_purchase_item_id: it.id!,
+          item_id: it.item_id,
+          inventory_id: it.inventory_id,
+          item_code: it.item_code,
+          company_name: it.company_name,
+          item_name: it.item_name,
+          packing: it.packing,
+          units_per_pack: it.units_per_pack || 1,
+          batch_number: it.batch_number,
+          manufacturing_date: it.manufacturing_date || '',
+          expiry_date: it.expiry_date,
+          purchased_quantity: purchasedQty,
+          already_returned_quantity: alreadyRet,
+          eligible_quantity: eligible,
+          return_quantity: saved ? round2(saved.return_quantity || 0) : 0,
+          debit_unit_rate: round2(saved?.debit_unit_rate ?? it.purchase_rate),
+          discount_1_percent: seq.discount_1_percent,
+          discount_2_percent: seq.discount_2_percent,
+          discount_percent: seq.discount_percent,
+          net_rate: seq.net_rate,
+          discount_amount: 0,
+          taxable_amount: 0,
+          tax_type: resolvedTax.tax_type,
+          tax_value: resolvedTax.tax_value,
+          tax_percent: round2(saved?.tax_percent ?? it.tax_percent),
+          gst_amount: 0,
+          advance_tax_rate: round2(saved?.advance_tax_rate ?? inv.advance_tax_rate ?? 0),
+          advance_tax_amount: 0,
+          line_total: 0,
+          return_reason: saved?.return_reason || retRec.return_reason || returnReason,
+        };
+        return recalculateLine(base, inv);
+      });
+
+      setEditingReturnId(retRec.id);
+      setDebitNoteNumber(retRec.debit_note_number);
+      setReturnDate(retRec.return_date);
+      setSelectedSupplierId(String(retRec.supplier_account_id));
+      setSelectedPurchaseId(String(retRec.original_purchase_id));
+      setSettlementMode((retRec.settlement_mode as any) || 'Account Adjustment');
+      setSettlementAccountId(retRec.settlement_account_id ? String(retRec.settlement_account_id) : '');
+      setReturnReason(retRec.return_reason || '');
+      setSelectedInvoiceDetails(inv);
+      setReturnLines(mergedLines);
+      setSuccessMsg(`Loaded Draft ${retRec.debit_note_number} for editing.`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingInvoice(false);
+    }
+  };
+
+  const handlePostDraftReturn = async (ret: PurchaseReturn) => {
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      setSaving(true);
+      const res = await api.postPurchaseReturn(ret.id);
+      setSuccessMsg(res?.message || `Purchase Return ${ret.debit_note_number} posted to stock & ledger.`);
+      if (editingReturnId === ret.id) clearReturnForm();
+      await onRefreshReturns?.();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteDraftReturn = async (ret: PurchaseReturn) => {
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      setSaving(true);
+      const res = await api.deletePurchaseReturn(ret.id);
+      setSuccessMsg(res?.message || `Draft ${ret.debit_note_number} deleted.`);
+      if (editingReturnId === ret.id) clearReturnForm();
+      await onRefreshReturns?.();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const filteredReturns = useMemo(() => {
+    if (statusFilter === 'all') return returns;
+    return returns.filter((r) => (r.status || 'completed') === statusFilter);
+  }, [returns, statusFilter]);
+
+  const draftReturnCount = useMemo(
+    () => returns.filter((r) => r.status === 'draft').length,
+    [returns]
+  );
 
   return (
     <div className="space-y-6">
@@ -381,9 +626,16 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
               </p>
             </div>
           </div>
-          <span className="px-2.5 py-1 rounded bg-rose-500/20 text-rose-200 border border-rose-500/30 font-mono text-xs font-bold">
-            {debitNoteNumber}
-          </span>
+          <div className="flex items-center gap-2">
+            {editingReturnId && (
+              <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-400/40 text-[10px] font-bold uppercase tracking-wide">
+                Editing Draft
+              </span>
+            )}
+            <span className="px-2.5 py-1 rounded bg-rose-500/20 text-rose-200 border border-rose-500/30 font-mono text-xs font-bold">
+              {debitNoteNumber}
+            </span>
+          </div>
         </div>
 
         <div className="p-6 space-y-5">
@@ -526,7 +778,7 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
                           isHighlighted
                             ? 'bg-sky-700 text-white font-semibold'
                             : isCurrent
-                            ? 'bg-emerald-100 text-emerald-950 font-semibold border-l-4 border-emerald-600'
+                            ? 'bg-emerald-50 text-emerald-950 font-semibold ring-1 ring-inset ring-emerald-400'
                             : 'hover:bg-sky-100 text-slate-900'
                         }`}
                       >
@@ -820,22 +1072,39 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-3">
                   <div className="text-right">
                     <div className="text-[10px] font-bold uppercase tracking-wider text-rose-800">
                       Automatic Return Amount (Debit Note)
                     </div>
-                    <div className="text-lg font-black font-mono text-rose-950">
+                    <div className="text-lg font-black font-mono tabular-nums text-rose-950">
                       {formatPKR(automaticReturnAmount)}
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={clearReturnForm}
+                    disabled={saving}
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {editingReturnId ? 'Cancel Edit' : 'Clear'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSaveReturn('draft')}
+                    disabled={saving || automaticReturnAmount <= 0}
+                    className="px-4 py-2.5 rounded-xl border border-amber-500 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <FileText className="w-4 h-4" />
+                    <span>{editingReturnId ? 'Update Draft' : 'Save as Draft'}</span>
+                  </button>
                   <button
                     type="submit"
                     disabled={saving || automaticReturnAmount <= 0}
                     className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
                   >
                     <Save className="w-4 h-4" />
-                    <span>{saving ? 'Posting Return...' : 'Confirm Purchase Return'}</span>
+                    <span>{saving ? 'Posting Return...' : 'Post Debit Note'}</span>
                   </button>
                 </div>
               </div>
@@ -852,16 +1121,35 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
 
       {/* Purchase Return History Table */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-rose-600" />
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-              Purchase Return Register / History ({returns.length} Debit Notes)
+              Purchase Return Register / History ({filteredReturns.length} Debit Notes)
             </h4>
           </div>
-          <span className="text-[11px] text-slate-500">
-            Double-entry posted • Click Print A4 for Supplier Debit Note
-          </span>
+          <div className="flex items-center gap-1.5 text-[11px]">
+            {(
+              [
+                { id: 'all', label: `All (${returns.length})` },
+                { id: 'draft', label: `Drafts (${draftReturnCount})` },
+                { id: 'completed', label: `Posted (${returns.length - draftReturnCount})` },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStatusFilter(opt.id)}
+                className={`px-2.5 py-1 rounded-md border font-semibold cursor-pointer ${
+                  statusFilter === opt.id
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -873,6 +1161,7 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
                 <th className="py-2.5 px-3">Original Bill #</th>
                 <th className="py-2.5 px-3">Supplier</th>
                 <th className="py-2.5 px-3">Reason</th>
+                <th className="py-2.5 px-3 text-center">Status</th>
                 <th className="py-2.5 px-3 text-right">Taxable</th>
                 <th className="py-2.5 px-3 text-right">GST + Adv. Tax</th>
                 <th className="py-2.5 px-3 text-right">Total Debit Amt</th>
@@ -880,55 +1169,99 @@ export const PurchaseReturnPanel: React.FC<PurchaseReturnPanelProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {returns.length === 0 ? (
+              {filteredReturns.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-slate-500">
-                    No purchase returns recorded yet.
+                  <td colSpan={10} className="py-8 text-center text-slate-500">
+                    No purchase returns found for this filter.
                   </td>
                 </tr>
               ) : (
-                returns.map((r) => (
-                  <tr key={r.id} className="hover:bg-slate-50">
-                    <td className="py-2.5 px-4 font-mono font-bold text-rose-700">
-                      {r.debit_note_number}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono">{formatAppDate(r.return_date)}</td>
-                    <td className="py-2.5 px-3 font-mono font-semibold text-slate-800">
-                      {r.original_bill_number}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="font-bold text-slate-900">{r.supplier_name}</div>
-                      <div className="text-[10px] font-mono text-slate-500">
-                        {r.supplier_code} &bull; {r.supplier_filer_status}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3 text-slate-700">{r.return_reason}</td>
-                    <td className="py-2.5 px-3 text-right font-mono">
-                      {formatPKR(r.taxable_return_amount)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-amber-800">
-                      {formatPKR(
-                        round2(
-                          Number(r.gst_adjustment_amount || 0) +
-                            Number(r.advance_tax_adjustment_amount || 0)
-                        )
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono font-black text-slate-900">
-                      {formatPKR(r.total_debit_amount)}
-                    </td>
-                    <td className="py-2.5 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onPrintReturn(r.id)}
-                        className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                        <span>View / Print A4</span>
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                filteredReturns.map((r) => {
+                  const isDraft = r.status === 'draft';
+                  return (
+                    <tr key={r.id} className={isDraft ? 'bg-amber-50/40 hover:bg-amber-50/70' : 'hover:bg-slate-50'}>
+                      <td className="py-2.5 px-4 font-mono font-bold text-rose-700">
+                        {r.debit_note_number}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono">{formatAppDate(r.return_date)}</td>
+                      <td className="py-2.5 px-3 font-mono font-semibold text-slate-800">
+                        {r.original_bill_number}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="font-bold text-slate-900">{r.supplier_name}</div>
+                        <div className="text-[10px] font-mono text-slate-500">
+                          {r.supplier_code} &bull; {r.supplier_filer_status}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700">{r.return_reason}</td>
+                      <td className="py-2.5 px-3 text-center">
+                        <span
+                          className={`text-[10px] font-bold uppercase ${
+                            isDraft ? 'text-amber-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {isDraft ? 'Draft' : 'Posted'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                        {formatPKR(r.taxable_return_amount)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-800">
+                        {formatPKR(
+                          round2(
+                            Number(r.gst_adjustment_amount || 0) +
+                              Number(r.advance_tax_adjustment_amount || 0)
+                          )
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-black text-slate-900">
+                        {formatPKR(r.total_debit_amount)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        {isDraft ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleEditDraftReturn(r)}
+                              className="px-2 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handlePostDraftReturn(r)}
+                              className="px-2 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              Post
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleDeleteDraftReturn(r)}
+                              className="p-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer"
+                              title="Delete Draft"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onPrintReturn(r.id)}
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>View / Print A4</span>
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

@@ -16,7 +16,7 @@
   "cloudSyncStatus": "Pending",
   "lastSuccessfulCloudSyncAt": null,
   "lastCloudSyncError": null,
-  "pendingLocalChangesCount": 7,
+  "pendingLocalChangesCount": 10,
   "manualControlOnly": true,
   "quotaExhausted": false,
   "quotaCooldownUntilMs": 0,

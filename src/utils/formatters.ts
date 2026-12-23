@@ -627,3 +627,11 @@ export function formatAmountInWordsPKR(amount: number | null | undefined): strin
   return `Rupees ${mainWords} Only`;
 }
 
+export function formatMoney(v: unknown): string {
+  return `Rs. ${Number(v || 0).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+

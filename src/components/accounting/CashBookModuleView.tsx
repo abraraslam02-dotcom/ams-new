@@ -29,7 +29,10 @@ import {
   ArrowUpRight,
   BookOpen,
   Phone,
+  FileText,
 } from 'lucide-react';
+
+const ACTIVE_CASHBOOK_DRAFT_KEY = 'ams_active_cashbook_draft_v1';
 import { api } from '../../services/api';
 import { offlineStorage } from '../../services/offlineStorage';
 import { useAuth } from '../../context/AuthContext';
@@ -145,6 +148,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
   // Filter state for register
   const [filterSearch, setFilterSearch] = useState<string>('');
   const [filterType, setFilterType] = useState<string>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'draft' | 'posted'>('all');
   const [filterCategory, setFilterCategory] = useState<string>('all');
   const [filterAccount, setFilterAccount] = useState<string>('all');
 
@@ -195,11 +199,90 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
   const [selectedAuditLogSnapshot, setSelectedAuditLogSnapshot] = useState<CashBookAuditLog | null>(null);
   const [selectedRegisterVoucherId, setSelectedRegisterVoucherId] = useState<number | null>(null);
   const ledgerNavLockRef = useRef<number>(0);
+  const draftRestoredRef = useRef<boolean>(false);
+
+  const hasUnsavedDraft =
+    Boolean(editingVoucherId) ||
+    Boolean(headAccountId) ||
+    receiptAmountStr.trim() !== '' ||
+    paymentAmountStr.trim() !== '' ||
+    narration.trim() !== '' ||
+    referenceNumber.trim() !== '';
+
+  // Restore ongoing unposted cashbook draft once on mount
+  useEffect(() => {
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(ACTIVE_CASHBOOK_DRAFT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.editingVoucherId) setEditingVoucherId(Number(parsed.editingVoucherId));
+      if (parsed.voucherNumber) setVoucherNumber(String(parsed.voucherNumber));
+      if (parsed.voucherDate) setVoucherDate(String(parsed.voucherDate));
+      if (parsed.transactionType) setTransactionType(parsed.transactionType);
+      if (parsed.category) setCategory(parsed.category);
+      if (parsed.headAccountId) setHeadAccountId(Number(parsed.headAccountId));
+      if (parsed.headAccountSearch !== undefined) setHeadAccountSearch(String(parsed.headAccountSearch));
+      if (parsed.cashBankAccountId) setCashBankAccountId(Number(parsed.cashBankAccountId));
+      if (parsed.receiptAmountStr !== undefined) setReceiptAmountStr(String(parsed.receiptAmountStr));
+      if (parsed.paymentAmountStr !== undefined) setPaymentAmountStr(String(parsed.paymentAmountStr));
+      if (parsed.narration !== undefined) setNarration(String(parsed.narration));
+      if (parsed.referenceNumber !== undefined) setReferenceNumber(String(parsed.referenceNumber));
+    } catch {
+      // ignore corrupted draft
+    }
+  }, []);
+
+  // Persist unposted cashbook work across navigation and reloads
+  useEffect(() => {
+    if (!draftRestoredRef.current) return;
+    try {
+      if (hasUnsavedDraft) {
+        localStorage.setItem(
+          ACTIVE_CASHBOOK_DRAFT_KEY,
+          JSON.stringify({
+            editingVoucherId,
+            voucherNumber,
+            voucherDate,
+            transactionType,
+            category,
+            headAccountId,
+            headAccountSearch,
+            cashBankAccountId,
+            receiptAmountStr,
+            paymentAmountStr,
+            narration,
+            referenceNumber,
+          })
+        );
+      } else {
+        localStorage.removeItem(ACTIVE_CASHBOOK_DRAFT_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [
+    hasUnsavedDraft,
+    editingVoucherId,
+    voucherNumber,
+    voucherDate,
+    transactionType,
+    category,
+    headAccountId,
+    headAccountSearch,
+    cashBankAccountId,
+    receiptAmountStr,
+    paymentAmountStr,
+    narration,
+    referenceNumber,
+  ]);
 
   useEffect(() => {
     if (!successMsg) return;
     setWhatsAppModalVoucher(null);
-    const timer = window.setTimeout(() => setSuccessMsg(null), 2200);
+    const timer = window.setTimeout(() => setSuccessMsg(null), 2600);
     return () => window.clearTimeout(timer);
   }, [successMsg]);
 
@@ -254,7 +337,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
 
   // Fetch Next Voucher Number
   const fetchNextNumber = useCallback(async () => {
-    if (editingVoucherId) return;
+    if (editingVoucherId || hasUnsavedDraft) return;
     try {
       const res = await api.getCashBookNextNumber();
       setVoucherNumber(res.nextVoucherNumber);
@@ -263,7 +346,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
       setVoucherNumber('001');
       setSequenceNumber(1);
     }
-  }, [editingVoucherId]);
+  }, [editingVoucherId, hasUnsavedDraft]);
 
   // Fetch Summary & Breakdown
   const fetchSummaryAndBreakdown = useCallback(async () => {
@@ -290,6 +373,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         startDate,
         endDate,
         transactionType: filterType,
+        status: filterStatus !== 'all' ? filterStatus : undefined,
         category: filterCategory,
         accountId: filterAccount,
         page: registerPage,
@@ -309,7 +393,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
       console.error(err);
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, [filterSearch, startDate, endDate, filterType, filterCategory, filterAccount, registerPage]);
+  }, [filterSearch, startDate, endDate, filterType, filterStatus, filterCategory, filterAccount, registerPage]);
 
   // Fetch Audit Logs
   const fetchAuditLogs = useCallback(async () => {
@@ -586,12 +670,24 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     setHeadAccountId(0);
     setHeadAccountSearch('');
     setIsHeadSearchOpen(false);
-    fetchNextNumber();
+    try {
+      localStorage.removeItem(ACTIVE_CASHBOOK_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+    api.getCashBookNextNumber()
+      .then((res) => {
+        setVoucherNumber(res.nextVoucherNumber);
+        setSequenceNumber(res.nextSequence);
+      })
+      .catch(() => {
+        // ignore
+      });
     setErrorMsg(null);
   };
 
-  // Submit / Save Voucher
-  const handleSaveVoucher = async () => {
+  // Submit / Save Voucher (Draft or Posted)
+  const handleSaveVoucher = async (targetStatus: 'draft' | 'posted' = 'posted') => {
     if (saving) return; // Prevent duplicate rapid clicks
 
     try {
@@ -649,6 +745,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         net_amount: netAmount,
         narration: narration.trim(),
         reference_number: referenceNumber.trim(),
+        status: targetStatus,
       };
 
       if (editingVoucherId) {
@@ -656,17 +753,41 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         if (res?.voucher) {
           setLastSavedVoucher(res.voucher);
         }
-        setSuccessMsg(`Voucher #${voucherNumber} updated and double-entry ledger reconciled successfully.`);
+        setSuccessMsg(
+          targetStatus === 'draft'
+            ? `Draft Voucher #${voucherNumber} updated (no ledger impact).`
+            : `Voucher #${voucherNumber} posted and double-entry ledger reconciled successfully.`
+        );
       } else {
         const res = await api.createCashBookVoucher(payload);
         if (res?.voucher) {
           setLastSavedVoucher(res.voucher);
         }
         const postedNo = res.voucher?.voucher_number || voucherNumber;
-        setSuccessMsg(`Voucher #${postedNo} saved successfully. Transaction recorded in Cash Book register.`);
+        setSuccessMsg(
+          targetStatus === 'draft'
+            ? `Voucher #${postedNo} saved as Draft (no ledger or balance impact).`
+            : `Voucher #${postedNo} posted successfully. Transaction recorded in Cash Book register.`
+        );
       }
 
       handleResetForm();
+      await Promise.all([fetchAccounts(), fetchSummaryAndBreakdown(), fetchVouchers(), fetchAuditLogs()]);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Post an existing draft voucher
+  const handlePostDraftVoucher = async (v: CashBookVoucher) => {
+    try {
+      setSaving(true);
+      setErrorMsg(null);
+      await api.postCashBookVoucher(v.id);
+      setSuccessMsg(`Voucher #${v.voucher_number} posted to Cash Book and General Ledger.`);
+      if (editingVoucherId === v.id) handleResetForm();
       await Promise.all([fetchAccounts(), fetchSummaryAndBreakdown(), fetchVouchers(), fetchAuditLogs()]);
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -702,11 +823,11 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     setSuccessMsg(`Loaded Voucher #${v.voucher_number} for editing. Make modifications and click Update Voucher.`);
   };
 
-  // Delete Voucher Handler (Admin Only)
+  // Delete Voucher Handler (Any user for unposted Drafts; Admin only for Posted vouchers)
   const handleConfirmDeleteVoucher = async () => {
     if (!deleteModalVoucher) return;
-    if (!isAdmin) {
-      setErrorMsg('Access Denied: Only Administrator or Super Admin can delete vouchers.');
+    if (deleteModalVoucher.status !== 'draft' && !isAdmin) {
+      setErrorMsg('Access Denied: Only Administrator or Super Admin can delete posted vouchers.');
       setDeleteModalVoucher(null);
       return;
     }
@@ -714,7 +835,12 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     try {
       setIsDeleting(true);
       await api.deleteCashBookVoucher(deleteModalVoucher.id);
-      setSuccessMsg(`Voucher #${deleteModalVoucher.voucher_number} deleted and double-entry accounting reversed.`);
+      setSuccessMsg(
+        deleteModalVoucher.status === 'draft'
+          ? `Draft Voucher #${deleteModalVoucher.voucher_number} deleted.`
+          : `Voucher #${deleteModalVoucher.voucher_number} deleted and double-entry accounting reversed.`
+      );
+      if (editingVoucherId === deleteModalVoucher.id) handleResetForm();
       setDeleteModalVoucher(null);
       await Promise.all([fetchAccounts(), fetchSummaryAndBreakdown(), fetchVouchers(), fetchAuditLogs()]);
     } catch (err: unknown) {
@@ -982,7 +1108,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     }
   };
 
-  const executeCashBookWhatsAppSend = async (v: any, normalizedPhone: string) => {
+  const executeCashBookWhatsAppSend = async (v: any, normalizedPhone: string | null) => {
     const isRec = Number(v?.receipt_amount || 0) > 0 || v?.transaction_type === 'Receipt';
     const vNo = v?.voucher_number || voucherNumber || '0';
     const partyName = resolveVoucherPartyName(v);
@@ -1722,7 +1848,16 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
             <button
               type="button"
               disabled={saving}
-              onClick={handleSaveVoucher}
+              onClick={() => handleSaveVoucher('draft')}
+              className="px-4 py-2 rounded-xl border border-amber-500 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              {editingVoucherId ? 'Update Draft' : 'Save as Draft'}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => handleSaveVoucher('posted')}
               className={`px-6 py-2 rounded-xl text-white font-black flex items-center gap-2 cursor-pointer shadow-md transition-all active:scale-[0.98] ${
                 saving
                   ? 'bg-slate-400 cursor-not-allowed'
@@ -1735,7 +1870,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
               {saving
                 ? 'Saving Voucher...'
                 : editingVoucherId
-                ? `Update Voucher #${voucherNumber} (F2)`
+                ? `Post Voucher #${voucherNumber} (F2)`
                 : `Post Voucher #${voucherNumber} (F2)`}
             </button>
           </div>
@@ -1862,6 +1997,19 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                   <option value="Expense">Expenses</option>
                   <option value="Contra">Contra Transfers</option>
                   <option value="Capital">Capital</option>
+                </select>
+
+                <select
+                  value={filterStatus}
+                  onChange={(e) => {
+                    setRegisterPage(1);
+                    setFilterStatus(e.target.value as 'all' | 'draft' | 'posted');
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-semibold"
+                >
+                  <option value="all">All Status</option>
+                  <option value="draft">Drafts</option>
+                  <option value="posted">Posted</option>
                 </select>
 
                 <select
@@ -2028,7 +2176,9 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                             <span
                               className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
                                 v.status === 'posted'
-                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : v.status === 'draft'
+                                  ? 'bg-amber-50 text-amber-800 border border-amber-300'
                                   : 'bg-rose-50 text-rose-700 border border-rose-200'
                               }`}
                             >
@@ -2047,6 +2197,38 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                                 <Eye className="w-3 h-3 text-slate-600" />
                                 View
                               </button>
+
+                              {v.status === 'draft' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleLoadVoucherToEdit(v)}
+                                    className="px-2 py-1 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-bold text-[10px] flex items-center gap-1 cursor-pointer"
+                                    title="Edit this draft voucher"
+                                  >
+                                    <Pencil className="w-3 h-3 text-amber-600" />
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => handlePostDraftVoucher(v)}
+                                    className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                    title="Post draft voucher to Cash Book and General Ledger"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    Post
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteModalVoucher(v)}
+                                    className="p-1 rounded bg-rose-50 text-rose-600 hover:bg-rose-100 border border-rose-200 cursor-pointer"
+                                    title="Delete draft voucher"
+                                  >
+                                    <Trash2 className="w-3 h-3 text-rose-600" />
+                                  </button>
+                                </>
+                              )}
 
                               {v.status === 'posted' && (
                                 <>
@@ -2905,7 +3087,9 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 <div>• Amount: <strong>{formatPKR(deleteModalVoucher.net_amount)}</strong></div>
               </div>
               <p className="text-[11px] text-rose-700 font-medium">
-                This will reverse all double-entry ledger postings in the General Ledger and log this deletion in the audit trail. Voucher #{deleteModalVoucher.voucher_number} will never be reused in sequence.
+                {deleteModalVoucher.status === 'draft'
+                  ? `This draft has no General Ledger or balance impact and will be permanently removed.`
+                  : `This will reverse all double-entry ledger postings in the General Ledger and log this deletion in the audit trail. Voucher #${deleteModalVoucher.voucher_number} will never be reused in sequence.`}
               </p>
             </div>
 
@@ -2924,7 +3108,11 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 className="px-5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-black flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                {isDeleting ? 'Deleting...' : 'Yes, Delete & Reverse'}
+                {isDeleting
+                  ? 'Deleting...'
+                  : deleteModalVoucher.status === 'draft'
+                  ? 'Yes, Delete Draft'
+                  : 'Yes, Delete & Reverse'}
               </button>
             </div>
           </div>
@@ -3060,22 +3248,39 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
               <div>Amount: {formatPKR(whatsAppModalVoucher.net_amount)}</div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
               <button
                 type="button"
-                onClick={() => setWhatsAppModalVoucher(null)}
-                className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
                 disabled={whatsAppSending}
-                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+                onClick={() => {
+                  const targetVoucher = whatsAppModalVoucher;
+                  setWhatsAppPhoneError(null);
+                  setWhatsAppModalVoucher(null);
+                  if (targetVoucher) {
+                    void executeCashBookWhatsAppSend(targetVoucher, null);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold cursor-pointer disabled:opacity-50"
               >
-                <Share2 className="w-3.5 h-3.5" />
-                {whatsAppSending ? 'Sending...' : 'Send'}
+                Open WhatsApp Directly
               </button>
+              <div className="flex items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setWhatsAppModalVoucher(null)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={whatsAppSending}
+                  className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  {whatsAppSending ? 'Sending...' : 'Send'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

@@ -107,38 +107,88 @@ export const LoginScreen: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen w-screen bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 flex items-center justify-center p-4 sm:p-6 relative overflow-hidden font-sans">
-      {/* 3D Glassmorphic Ambient Lighting Orbs */}
-      <div className="absolute top-10 left-10 w-[500px] h-[500px] bg-emerald-500/15 rounded-full blur-[120px] pointer-events-none animate-pulse" />
-      <div className="absolute bottom-10 right-10 w-[500px] h-[500px] bg-teal-500/15 rounded-full blur-[120px] pointer-events-none" />
-      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] bg-cyan-600/10 rounded-full blur-[140px] pointer-events-none" />
+    <div
+      className="min-h-screen w-screen flex items-center justify-center p-4 sm:p-6 relative overflow-hidden font-sans"
+      style={{
+        background: 'var(--app-canvas)',
+        color: 'var(--app-text)',
+      }}
+    >
+      {/* Subtle Architectural Grid & Theme Glow */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, var(--app-login-grid) 1px, transparent 1px), linear-gradient(to bottom, var(--app-login-grid) 1px, transparent 1px)',
+          backgroundSize: '40px 40px',
+        }}
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-24 -left-24 w-[480px] h-[480px] rounded-full blur-3xl opacity-80"
+        style={{
+          background: 'radial-gradient(circle, var(--app-login-glow-1), transparent 68%)',
+        }}
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -bottom-24 -right-24 w-[480px] h-[480px] rounded-full blur-3xl opacity-80"
+        style={{
+          background: 'radial-gradient(circle, var(--app-login-glow-2), transparent 68%)',
+        }}
+      />
 
-      {/* Main 3D Glassmorphism Login Container */}
-      <div className="w-full max-w-lg bg-slate-900/80 backdrop-blur-2xl rounded-[2.5px] shadow-[0_25px_60px_-15px_rgba(0,0,0,0.7)] border border-slate-700/60 overflow-hidden relative z-10 transition-all duration-300">
-        {/* Subtle top lighting sheen */}
-        <div className="absolute top-0 inset-x-0 h-[2px] bg-gradient-to-r from-transparent via-emerald-400 to-transparent opacity-80" />
+      {/* Main Porcelain Login Card */}
+      <div
+        className="w-full max-w-[440px] rounded-2xl border shadow-[0_20px_50px_-24px_rgba(15,23,42,0.18)] overflow-hidden relative z-10"
+        style={{
+          background: 'var(--app-surface)',
+          borderColor: 'var(--app-border)',
+        }}
+      >
+        {/* Crisp 2px Top Theme Hairline */}
+        <div
+          className="h-[3px] w-full"
+          style={{
+            background:
+              'linear-gradient(90deg, var(--app-primary) 0%, var(--app-primary-2) 100%)',
+          }}
+        />
 
-        {/* Brand & Medical Header */}
-        <div className="px-8 pt-10 pb-6 text-center relative">
-          {/* Medical 3D Floating Icon badge */}
-          <div className="relative mx-auto w-20 h-20 rounded-3xl bg-gradient-to-tr from-emerald-600 via-teal-500 to-cyan-500 p-[2px] shadow-2xl shadow-emerald-500/30 mb-5 group hover:scale-105 transition-transform duration-300">
-            <div className="w-full h-full bg-slate-900 rounded-[22px] flex items-center justify-center relative overflow-hidden">
-              <div className="absolute inset-0 bg-gradient-to-b from-emerald-500/20 to-transparent opacity-50" />
-              <Stethoscope className="w-9 h-9 text-emerald-400 drop-shadow-[0_2px_8px_rgba(16,185,129,0.5)]" />
-              <Pill className="w-4 h-4 text-cyan-300 absolute bottom-2 right-2 drop-shadow" />
-            </div>
+        {/* Brand Header */}
+        <div className="px-7 pt-8 pb-5 text-center">
+          <div
+            className="relative mx-auto w-16 h-16 rounded-2xl border flex items-center justify-center mb-4 shadow-sm"
+            style={{
+              background: 'var(--app-primary-soft)',
+              borderColor: 'var(--app-primary-border)',
+              color: 'var(--app-primary)',
+            }}
+          >
+            <Stethoscope className="w-8 h-8" />
+            <Pill
+              className="w-3.5 h-3.5 absolute bottom-2 right-2"
+              style={{ color: 'var(--app-secondary)' }}
+            />
           </div>
 
           <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-widest bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 mb-1">
-              <ShieldCheck className="w-3 h-3 text-emerald-400" />
+            <div
+              className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] mb-1"
+              style={{ color: 'var(--app-primary)' }}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
               <span>Secure Medical Grade System</span>
             </div>
-            <h1 className="text-2xl font-black tracking-tight text-white uppercase drop-shadow-md">
+            <h1
+              className="text-xl font-extrabold tracking-tight uppercase"
+              style={{ color: 'var(--app-text)' }}
+            >
               ABRAR MEDICAL STORE SYSTEM
             </h1>
-            <p className="text-xs text-slate-400 font-medium tracking-wide">
-              Advanced Pharmacy ERP, POS &amp; Retail Inventory Management
+            <p className="text-xs font-medium" style={{ color: 'var(--app-text-muted)' }}>
+              Pharmacy ERP, POS &amp; Retail Inventory Management
             </p>
           </div>
 
@@ -146,42 +196,49 @@ export const LoginScreen: React.FC = () => {
             {!isOnline ? (
               <span
                 data-testid="login-offline-indicator"
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40 shadow-inner"
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200"
               >
-                <WifiOff className="w-3.5 h-3.5 text-amber-400 animate-bounce" />
-                <span>OFFLINE MODE • Local Workstation Login Active</span>
+                <WifiOff className="w-3.5 h-3.5 text-amber-600" />
+                <span>Offline Mode · Local Workstation Login Active</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shadow-inner">
-                <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Local-First SQLite Database Ready • Offline Capable</span>
+              <span
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border"
+                style={{
+                  background: 'var(--app-surface-alt)',
+                  borderColor: 'var(--app-border)',
+                  color: 'var(--app-text-muted)',
+                }}
+              >
+                <HardDrive className="w-3.5 h-3.5" style={{ color: 'var(--app-primary)' }} />
+                <span>Local-First Database Ready · Offline Capable</span>
               </span>
             )}
           </div>
         </div>
 
-        {/* Login Form Body */}
-        <div className="px-8 pb-9 pt-2">
+        {/* Form Body */}
+        <div className="px-7 pb-7 pt-1">
           {!isOnline && (
-            <div className="mb-5 p-3.5 rounded-2xl bg-amber-950/40 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2.5 backdrop-blur-md">
-              <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
+              <WifiOff className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="leading-relaxed">
-                <span className="font-bold block text-amber-300">Offline Mode Active (No Internet Required)</span>
-                Sign in with your cached workstation credentials. All sales, purchases, payments, and inventory updates are securely saved to your local database.
+                <span className="font-bold block">Offline Mode Active (No Internet Required)</span>
+                Sign in with your cached workstation credentials. All sales, purchases, payments, and inventory updates are saved locally.
               </div>
             </div>
           )}
 
           {passwordResetSuccess && (
-            <div className="mb-5 p-3.5 rounded-2xl bg-emerald-950/40 border border-emerald-500/30 text-emerald-200 text-xs flex items-center gap-2.5 backdrop-blur-md">
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <div className="mb-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs flex items-center gap-2.5 font-medium">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>Password reset successfully. Please sign in with your new password.</span>
             </div>
           )}
 
           {error && (
-            <div className="mb-5 p-3.5 rounded-2xl bg-rose-950/50 border border-rose-500/40 text-rose-200 text-xs flex items-start gap-2.5 backdrop-blur-md animate-shake">
-              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <div className="leading-relaxed font-medium">{error}</div>
             </div>
           )}
@@ -191,9 +248,10 @@ export const LoginScreen: React.FC = () => {
             <div className="space-y-1.5">
               <label
                 htmlFor="login-username"
-                className="block text-xs font-bold text-slate-300 tracking-wide uppercase"
+                className="block text-[11px] font-bold tracking-wide uppercase"
+                style={{ color: 'var(--app-text-muted)' }}
               >
-                Username or Email <span className="text-emerald-400">*</span>
+                Username or Email <span className="text-rose-600">*</span>
               </label>
               <div className="relative group">
                 <input
@@ -204,9 +262,21 @@ export const LoginScreen: React.FC = () => {
                   placeholder="Enter username or email"
                   required
                   autoComplete="username"
-                  className="w-full pl-11 pr-4 py-3 rounded-2xl border border-slate-700 bg-slate-950/60 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500 transition-all font-medium shadow-inner"
+                  className="w-full pl-11 pr-4 py-2.5 rounded-xl border text-xs font-medium focus:outline-none focus:ring-2 transition-all"
+                  style={{
+                    background: 'var(--app-surface-alt)',
+                    borderColor: 'var(--app-border-strong)',
+                    color: 'var(--app-text)',
+                  }}
                 />
-                <div className="absolute left-3.5 top-3 w-6 h-6 rounded-xl bg-slate-800 flex items-center justify-center text-slate-400 group-focus-within:text-emerald-400 group-focus-within:bg-emerald-500/10 transition-colors">
+                <div
+                  className="absolute left-2.5 top-2 w-6 h-6 rounded-lg flex items-center justify-center"
+                  style={{
+                    background: 'var(--app-surface)',
+                    color: 'var(--app-primary)',
+                    border: '1px solid var(--app-border)',
+                  }}
+                >
                   <User className="w-3.5 h-3.5" />
                 </div>
               </div>
@@ -217,14 +287,16 @@ export const LoginScreen: React.FC = () => {
               <div className="flex items-center justify-between">
                 <label
                   htmlFor="login-password"
-                  className="block text-xs font-bold text-slate-300 tracking-wide uppercase"
+                  className="block text-[11px] font-bold tracking-wide uppercase"
+                  style={{ color: 'var(--app-text-muted)' }}
                 >
-                  Password <span className="text-emerald-400">*</span>
+                  Password <span className="text-rose-600">*</span>
                 </label>
                 <button
                   type="button"
                   onClick={() => setShowForgotModal(true)}
-                  className="text-[11.5px] font-semibold text-emerald-400 hover:text-emerald-300 hover:underline cursor-pointer transition-colors"
+                  className="text-[11.5px] font-semibold hover:underline cursor-pointer"
+                  style={{ color: 'var(--app-primary)' }}
                 >
                   Forgot Password?
                 </button>
@@ -238,15 +310,28 @@ export const LoginScreen: React.FC = () => {
                   placeholder="Enter password"
                   required
                   autoComplete="current-password"
-                  className="w-full pl-11 pr-11 py-3 rounded-2xl border border-slate-700 bg-slate-950/60 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500 transition-all font-medium shadow-inner"
+                  className="w-full pl-11 pr-11 py-2.5 rounded-xl border text-xs font-medium focus:outline-none focus:ring-2 transition-all"
+                  style={{
+                    background: 'var(--app-surface-alt)',
+                    borderColor: 'var(--app-border-strong)',
+                    color: 'var(--app-text)',
+                  }}
                 />
-                <div className="absolute left-3.5 top-3 w-6 h-6 rounded-xl bg-slate-800 flex items-center justify-center text-slate-400 group-focus-within:text-emerald-400 group-focus-within:bg-emerald-500/10 transition-colors">
+                <div
+                  className="absolute left-2.5 top-2 w-6 h-6 rounded-lg flex items-center justify-center"
+                  style={{
+                    background: 'var(--app-surface)',
+                    color: 'var(--app-primary)',
+                    border: '1px solid var(--app-border)',
+                  }}
+                >
                   <Lock className="w-3.5 h-3.5" />
                 </div>
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-3.5 top-3 text-slate-400 hover:text-slate-200 cursor-pointer p-0.5 rounded-lg hover:bg-slate-800 transition-colors"
+                  className="absolute right-3 top-2.5 p-0.5 rounded-lg hover:bg-black/5 cursor-pointer"
+                  style={{ color: 'var(--app-text-subtle)' }}
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -255,30 +340,34 @@ export const LoginScreen: React.FC = () => {
             </div>
 
             {/* Remember Me */}
-            <div className="flex items-center justify-between pt-1">
-              <label className="flex items-center gap-2.5 cursor-pointer select-none group">
-                <div className="relative flex items-center">
-                  <input
-                    id="login-remember-me"
-                    type="checkbox"
-                    checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                    className="w-4 h-4 text-emerald-600 rounded bg-slate-950 border-slate-700 focus:ring-emerald-500 focus:ring-offset-slate-900 cursor-pointer"
-                  />
-                </div>
-                <span className="text-xs text-slate-300 font-medium group-hover:text-white transition-colors">
+            <div className="flex items-center justify-between pt-0.5">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  id="login-remember-me"
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                  className="w-4 h-4 rounded cursor-pointer"
+                  style={{ accentColor: 'var(--app-primary)' }}
+                />
+                <span className="text-xs font-medium" style={{ color: 'var(--app-text-muted)' }}>
                   Remember Me (Stay Signed In)
                 </span>
               </label>
             </div>
 
-            {/* 3D Interactive Login Button */}
-            <div className="pt-3">
+            {/* Primary Submit Button */}
+            <div className="pt-2">
               <button
                 id="login-submit-btn"
                 type="submit"
                 disabled={loading}
-                className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 hover:from-emerald-500 hover:via-teal-500 hover:to-cyan-500 text-white font-black text-xs uppercase tracking-wider transition-all transform active:scale-[0.98] shadow-[0_10px_25px_-5px_rgba(16,185,129,0.4)] hover:shadow-[0_15px_30px_-5px_rgba(16,185,129,0.6)] flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50 border border-emerald-400/30"
+                style={{
+                  background:
+                    'linear-gradient(135deg, var(--app-primary) 0%, var(--app-primary-2) 100%)',
+                  color: 'var(--app-primary-text)',
+                }}
+                className="w-full py-3 rounded-xl font-bold text-xs uppercase tracking-wider transition-all active:scale-[0.99] shadow-sm hover:opacity-95 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 {loading ? (
                   <RefreshCw className="w-4 h-4 animate-spin" />
@@ -291,9 +380,18 @@ export const LoginScreen: React.FC = () => {
           </form>
 
           {/* Footer Version & Build Info */}
-          <div className="mt-6 pt-4 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400 font-mono">
+          <div
+            className="mt-6 pt-4 border-t flex items-center justify-between text-[11px] font-mono"
+            style={{
+              borderColor: 'var(--app-divider)',
+              color: 'var(--app-text-subtle)',
+            }}
+          >
             <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <span
+                className="w-2 h-2 rounded-full"
+                style={{ background: 'var(--app-primary)' }}
+              />
               v{APP_VERSION}
             </span>
             <span>

@@ -57,6 +57,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
   // Filters
   const [mrFilter, setMrFilter] = useState<string>('all');
   const [principalFilter, setPrincipalFilter] = useState<string>('all');
+  const [managerFilter, setManagerFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [rankingSortBy, setRankingSortBy] = useState<string>('val_percent');
 
@@ -65,6 +66,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
   const [reportTotals, setReportTotals] = useState<any>(null);
   const [representatives, setRepresentatives] = useState<any[]>([]);
   const [principals, setPrincipals] = useState<any[]>([]);
+  const [managers, setManagers] = useState<any[]>([]);
 
   // Item drilldown modal
   const [drilldownItem, setDrilldownItem] = useState<{ id: number; name: string; code: string } | null>(null);
@@ -79,9 +81,11 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
     Promise.all([
       api.getMRList({ status: 'Active' }),
       api.getMRPrincipals(),
-    ]).then(([rRes, pRes]) => {
+      api.getMRManagers({ status: 'Active' }),
+    ]).then(([rRes, pRes, mRes]) => {
       setRepresentatives(rRes.representatives || []);
       setPrincipals(pRes.principals || []);
+      setManagers(mRes.managers || []);
     }).catch(err => console.warn('Failed loading dropdowns', err));
   }, []);
 
@@ -91,13 +95,14 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
       setError(null);
       const mrId = mrFilter !== 'all' ? Number(mrFilter) : undefined;
       const principalId = principalFilter !== 'all' ? Number(principalFilter) : undefined;
+      const managerId = managerFilter !== 'all' ? Number(managerFilter) : undefined;
 
       if (subView === 'daily-sales') {
-        const res = await api.getMRDailyReport({ date: activeDate, mrId, principalId });
+        const res = await api.getMRDailyReport({ date: activeDate, mrId, principalId, managerId });
         setReportData(res.records || []);
         setReportTotals(res.totals || null);
       } else if (subView === 'monthly-performance') {
-        const res = await api.getMRMonthlyReport({ month: activeMonth, mrId, principalId });
+        const res = await api.getMRMonthlyReport({ month: activeMonth, mrId, principalId, managerId });
         setReportData(res.records || []);
         setReportTotals(res.totals || null);
       } else if (subView === 'item-wise') {
@@ -113,7 +118,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
         setReportData(res.records || []);
         setReportTotals(null);
       } else if (subView === 'rankings') {
-        const res = await api.getMRRankingsReport({ month: activeMonth, sortBy: rankingSortBy });
+        const res = await api.getMRRankingsReport({ month: activeMonth, sortBy: rankingSortBy, managerId });
         setReportData(res.records || []);
         setReportTotals(null);
       }
@@ -126,7 +131,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
 
   useEffect(() => {
     fetchReport();
-  }, [subView, activeMonth, activeDate, mrFilter, principalFilter, rankingSortBy]);
+  }, [subView, activeMonth, activeDate, mrFilter, principalFilter, managerFilter, rankingSortBy]);
 
   const handleOpenDrilldown = async (itemId: number, name: string, code: string) => {
     setDrilldownItem({ id: itemId, name, code });
@@ -168,6 +173,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
         'Date': activeDate,
         'MR Code': r.mrCode,
         'MR Name': r.mrName,
+        'Manager': r.managerName ? `${r.managerName} (${r.managerDesignation || 'Manager'})` : 'Unassigned',
         'Primary Principal': r.principalName,
         'Today Sales (Rs)': r.todaySalesValue,
         'Today Paid Qty': r.todayPaidQty,
@@ -184,6 +190,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
         'Rank': r.rank,
         'MR Code': r.mrCode,
         'MR Name': r.mrName,
+        'Manager': r.managerName ? `${r.managerName} (${r.managerDesignation || 'Manager'})` : 'Unassigned',
         'Primary Principal': r.principalName,
         'Target Value (Rs)': r.monthlyTargetValue,
         'Actual Sales (Rs)': r.mtdSalesValue,
@@ -313,6 +320,22 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
             </div>
           )}
 
+          {/* Manager Filter (rolls up subordinate managers & MRs) */}
+          {(subView === 'daily-sales' || subView === 'monthly-performance' || subView === 'rankings') && managers.length > 0 && (
+            <select
+              value={managerFilter}
+              onChange={(e) => setManagerFilter(e.target.value)}
+              className="px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-purple-200 max-w-xs truncate"
+            >
+              <option value="all">All Managers (Full Hierarchy)</option>
+              {managers.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.manager_name} ({m.designation})
+                </option>
+              ))}
+            </select>
+          )}
+
           {/* MR Filter (except for company-wise) */}
           {subView !== 'company-wise' && subView !== 'rankings' && (
             <select
@@ -406,6 +429,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
                   <th className="py-2 px-3 w-12 text-center">#</th>
                   <th className="py-2 px-3 w-24">MR Code</th>
                   <th className="py-2 px-3">MR Name</th>
+                  <th className="py-2 px-3">Manager</th>
                   <th className="py-2 px-3">Principal</th>
                   <th className="py-2 px-3 text-right">Today Value</th>
                   <th className="py-2 px-3 text-right">Today Paid</th>
@@ -421,7 +445,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
               <tbody className="divide-y divide-slate-800/60 font-sans">
                 {reportData.length === 0 ? (
                   <tr>
-                    <td colSpan={13} className="py-8 text-center text-slate-500">
+                    <td colSpan={14} className="py-8 text-center text-slate-500">
                       {loading ? 'Calculating daily sales achievement...' : 'No daily sales transactions recorded.'}
                     </td>
                   </tr>
@@ -431,6 +455,16 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
                       <td className="py-2 px-3 text-center text-slate-500">{idx + 1}</td>
                       <td className="py-2 px-3 font-bold text-cyan-400">{r.mrCode}</td>
                       <td className="py-2 px-3 font-sans font-semibold text-slate-100">{r.mrName}</td>
+                      <td className="py-2 px-3 font-sans text-[11px]" title={r.managerChain || ''}>
+                        {r.managerName ? (
+                          <div>
+                            <div className="text-slate-200">{r.managerName}</div>
+                            <div className="text-[10px] text-purple-300">{r.managerDesignation}</div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-500">—</span>
+                        )}
+                      </td>
                       <td className="py-2 px-3 font-sans text-slate-400 truncate max-w-xs">{r.principalName}</td>
                       <td className="py-2 px-3 text-right font-bold text-emerald-400">{formatPKR(r.todaySalesValue)}</td>
                       <td className="py-2 px-3 text-right text-slate-300">{formatNum(r.todayPaidQty)}</td>
@@ -469,6 +503,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
                   <th className="py-2 px-3 w-12 text-center">Rank</th>
                   <th className="py-2 px-3 w-28">MR Code</th>
                   <th className="py-2 px-3">Representative Name</th>
+                  <th className="py-2 px-3">Manager</th>
                   <th className="py-2 px-3">Principal</th>
                   <th className="py-2 px-3 text-right">Target (Rs)</th>
                   <th className="py-2 px-3 text-right">Actual Sales</th>
@@ -483,7 +518,7 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
               <tbody className="divide-y divide-slate-800/60 font-sans font-mono">
                 {reportData.length === 0 ? (
                   <tr>
-                    <td colSpan={12} className="py-8 text-center text-slate-500">
+                    <td colSpan={13} className="py-8 text-center text-slate-500">
                       {loading ? 'Loading performance...' : 'No data recorded for this month.'}
                     </td>
                   </tr>
@@ -495,6 +530,16 @@ export const MRPerformanceReportsTab: React.FC<MRPerformanceReportsTabProps> = (
                       </td>
                       <td className="py-2 px-3 font-bold text-cyan-400">{r.mrCode}</td>
                       <td className="py-2 px-3 font-sans font-semibold text-slate-100">{r.mrName}</td>
+                      <td className="py-2 px-3 font-sans text-[11px]" title={r.managerChain || ''}>
+                        {r.managerName ? (
+                          <div>
+                            <div className="text-slate-200">{r.managerName}</div>
+                            <div className="text-[10px] text-purple-300">{r.managerDesignation}</div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-500">—</span>
+                        )}
+                      </td>
                       <td className="py-2 px-3 font-sans text-slate-400 truncate max-w-xs">{r.principalName}</td>
                       <td className="py-2 px-3 text-right text-slate-300">{formatPKR(r.monthlyTargetValue)}</td>
                       <td className="py-2 px-3 text-right font-bold text-white">{formatPKR(r.mtdSalesValue)}</td>

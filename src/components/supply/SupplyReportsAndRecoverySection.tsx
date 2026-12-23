@@ -19,6 +19,7 @@ import type {
   TownSupplyRecord,
   SupplyRecoveryRecord,
   SalesmanSettlementRecord,
+  InvoiceSupplyRegisterRow,
 } from '../../types/supply';
 import { exportSupplyTableToExcel } from '../../utils/supplyExcelExport';
 import type { SupplyDocumentPrintType } from './SupplyPrintModal';
@@ -29,6 +30,7 @@ interface SupplyReportsAndRecoveryProps {
   salesmen: SupplySalesman[];
   towns: TownRecord[];
   supplies: TownSupplyRecord[];
+  invoiceSupplies?: InvoiceSupplyRegisterRow[];
   onRefreshCore: () => void;
   onOpenPrint: (config: {
     docType: SupplyDocumentPrintType;
@@ -119,11 +121,21 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
   salesmen,
   towns,
   supplies,
+  invoiceSupplies: propInvoiceSupplies,
   onRefreshCore,
   onOpenPrint,
 }) => {
   const today = getPakistanDateISO();
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+  const [localInvoiceSupplies, setLocalInvoiceSupplies] = useState<InvoiceSupplyRegisterRow[]>([]);
+  const invoiceSuppliesList = React.useMemo(
+    () =>
+      (propInvoiceSupplies && propInvoiceSupplies.length > 0
+        ? propInvoiceSupplies
+        : localInvoiceSupplies
+      ).filter((s) => s.status !== 'Cancelled'),
+    [propInvoiceSupplies, localInvoiceSupplies]
+  );
 
   // ==========================================================================
   // A. RECOVERY MANAGEMENT & 3 RECOVERY REPORTS STATE
@@ -136,7 +148,9 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
   const [recSalesmanId, setRecSalesmanId] = useState<string>('');
   const [recTownId, setRecTownId] = useState<string>('');
   const [recPartyId, setRecPartyId] = useState<string>('');
-  const [recTownSupplyId, setRecTownSupplyId] = useState<string>('');
+  const [recSupplySelection, setRecSupplySelection] = useState<string>(''); // "ts:<id>" | "ms:<id>"
+  const [recSaleId, setRecSaleId] = useState<string>('');
+  const [selectedSupplyInvoices, setSelectedSupplyInvoices] = useState<Array<Record<string, any>>>([]);
   const [recInvoiceNo, setRecInvoiceNo] = useState<string>('');
   const [recAmount, setRecAmount] = useState<string>('');
   const [recMethod, setRecMethod] = useState<'Cash' | 'Bank' | 'Cheque' | 'Online'>('Cash');
@@ -200,12 +214,85 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
 
   const loadRecoveries = useCallback(async () => {
     try {
-      const res = await api.getSupplyRecoveries();
+      const [res, invSupRes] = await Promise.all([
+        api.getSupplyRecoveries(),
+        !propInvoiceSupplies ? api.getInvoiceSupplies().catch(() => ({ supplies: [] })) : Promise.resolve(null),
+      ]);
       setRecoveries(res.recoveries || []);
+      if (invSupRes?.supplies) {
+        setLocalInvoiceSupplies(invSupRes.supplies);
+      }
     } catch (err: any) {
       setBanner({ type: 'error', msg: err.message || 'Failed to load recoveries' });
     }
-  }, []);
+  }, [propInvoiceSupplies]);
+
+  const handleSelectSupplyForRecovery = async (selVal: string) => {
+    setRecSupplySelection(selVal);
+    setRecSaleId('');
+    setSelectedSupplyInvoices([]);
+    if (!selVal) return;
+
+    if (selVal.startsWith('ts:')) {
+      const tsId = Number(selVal.slice(3));
+      const tsObj = supplies.find((s) => Number(s.id) === tsId);
+      if (tsObj) {
+        if (tsObj.town_id) setRecTownId(String(tsObj.town_id));
+        if (tsObj.salesman_id) setRecSalesmanId(String(tsObj.salesman_id));
+      }
+      return;
+    }
+
+    if (selVal.startsWith('ms:')) {
+      const msId = Number(selVal.slice(3));
+      const msObj = invoiceSuppliesList.find((s) => Number(s.id) === msId);
+      if (msObj) {
+        if (msObj.town_id) setRecTownId(String(msObj.town_id));
+        if (msObj.salesman_id) setRecSalesmanId(String(msObj.salesman_id));
+      }
+      try {
+        const det = await api.getInvoiceSupplyDetail(msId);
+        const invs: Array<Record<string, any>> = det?.supply?.invoices || [];
+        setSelectedSupplyInvoices(invs);
+        const matchingPartyInvs = recPartyId
+          ? invs.filter((inv) => Number(inv.customer_account_id) === Number(recPartyId))
+          : invs;
+        if (matchingPartyInvs.length === 1) {
+          const single = matchingPartyInvs[0];
+          const sId = Number(single.invoice_id || single.id);
+          setRecSaleId(String(sId));
+          setRecInvoiceNo(String(single.invoice_number || ''));
+          if (!recPartyId && single.customer_account_id) {
+            setRecPartyId(String(single.customer_account_id));
+          }
+          const due = Number(single.remaining_due ?? single.balance_amount ?? 0);
+          if (!recAmount && due > 0) {
+            setRecAmount(String(Math.round(due * 100) / 100));
+          }
+        }
+      } catch {
+        setSelectedSupplyInvoices([]);
+      }
+    }
+  };
+
+  const handleSelectLinkedInvoice = (saleIdStr: string) => {
+    setRecSaleId(saleIdStr);
+    if (!saleIdStr) return;
+    const inv = selectedSupplyInvoices.find(
+      (i) => Number(i.invoice_id || i.id) === Number(saleIdStr)
+    );
+    if (inv) {
+      setRecInvoiceNo(String(inv.invoice_number || ''));
+      if (inv.customer_account_id) {
+        setRecPartyId(String(inv.customer_account_id));
+      }
+      const due = Number(inv.remaining_due ?? inv.balance_amount ?? 0);
+      if (due > 0) {
+        setRecAmount(String(Math.round(due * 100) / 100));
+      }
+    }
+  };
 
   const loadSpecialRecoveryReport = useCallback(
     async (type: 'party-wise' | 'town-wise' | 'supply-wise') => {
@@ -308,6 +395,20 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
     setSavingRecovery(true);
     setBanner(null);
     try {
+      let townSupplyId: number | null = null;
+      let supplyId: number | null = null;
+      let supplyNumber = '';
+
+      if (recSupplySelection.startsWith('ts:')) {
+        townSupplyId = Number(recSupplySelection.slice(3)) || null;
+        const tsObj = supplies.find((s) => Number(s.id) === townSupplyId);
+        supplyNumber = tsObj?.supply_number || '';
+      } else if (recSupplySelection.startsWith('ms:')) {
+        supplyId = Number(recSupplySelection.slice(3)) || null;
+        const msObj = invoiceSuppliesList.find((s) => Number(s.id) === supplyId);
+        supplyNumber = msObj?.supply_no || '';
+      }
+
       const res = await api.createSupplyRecovery({
         recovery_date: recDate,
         salesman_id: recSalesmanId
@@ -315,7 +416,10 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
           : selectedPartyObj?.assigned_salesman_id || null,
         town_id: recTownId ? Number(recTownId) : selectedPartyObj?.town_id || null,
         party_account_id: Number(recPartyId),
-        town_supply_id: recTownSupplyId ? Number(recTownSupplyId) : null,
+        town_supply_id: townSupplyId,
+        supply_id: supplyId,
+        supply_number: supplyNumber,
+        sale_id: recSaleId ? Number(recSaleId) : null,
         invoice_number: recInvoiceNo,
         recovery_amount: Number(recAmount),
         payment_method: recMethod,
@@ -327,8 +431,12 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
       });
       setRecAmount('');
       setRecInvoiceNo('');
+      setRecSaleId('');
       setRecRemarks('');
       await loadRecoveries();
+      if (recSupplySelection.startsWith('ms:')) {
+        await handleSelectSupplyForRecovery(recSupplySelection);
+      }
       onRefreshCore();
     } catch (err: any) {
       setBanner({ type: 'error', msg: err.message || 'Failed to post recovery' });
@@ -559,7 +667,14 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
                   >
                     <option value="">Select Customer / Party...</option>
                     {allParties
-                      .filter((p) => !recTownId || Number(p.town_id) === Number(recTownId))
+                      .filter(
+                        (p) =>
+                          !recTownId ||
+                          Number(p.town_id) === Number(recTownId) ||
+                          selectedSupplyInvoices.some(
+                            (inv) => Number(inv.customer_account_id) === Number(p.id)
+                          )
+                      )
                       .map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.account_name} ({p.town_name || 'No Town'}) — Bal: Rs.{' '}
@@ -597,29 +712,62 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
                       Supply Number (Optional)
                     </label>
                     <select
-                      value={recTownSupplyId}
-                      onChange={(e) => setRecTownSupplyId(e.target.value)}
+                      value={recSupplySelection}
+                      onChange={(e) => handleSelectSupplyForRecovery(e.target.value)}
                       className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
                     >
                       <option value="">General / Any Supply</option>
-                      {supplies.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.supply_number} ({s.town_name})
-                        </option>
-                      ))}
+                      {invoiceSuppliesList.length > 0 && (
+                        <optgroup label="Invoice Supplies (SUP / DPR)">
+                          {invoiceSuppliesList.map((sm) => (
+                            <option key={`ms-${sm.id}`} value={`ms:${sm.id}`}>
+                              {sm.supply_no} ({sm.town_name || 'Town'}) — Due: Rs.{' '}
+                              {Number(sm.remaining_balance ?? sm.total_outstanding ?? 0).toLocaleString()}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {supplies.length > 0 && (
+                        <optgroup label="Town Supplies">
+                          {supplies.map((s) => (
+                            <option key={`ts-${s.id}`} value={`ts:${s.id}`}>
+                              {s.supply_number} ({s.town_name})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                     </select>
                   </div>
                   <div>
                     <label className="block text-[11px] font-bold text-slate-600 mb-1">
                       Invoice No (Optional)
                     </label>
-                    <input
-                      type="text"
-                      value={recInvoiceNo}
-                      onChange={(e) => setRecInvoiceNo(e.target.value)}
-                      placeholder="e.g. INV-..."
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
-                    />
+                    {selectedSupplyInvoices.length > 0 ? (
+                      <select
+                        value={recSaleId}
+                        onChange={(e) => handleSelectLinkedInvoice(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg font-mono"
+                      >
+                        <option value="">Supply-level (No single invoice)</option>
+                        {selectedSupplyInvoices.map((inv) => (
+                          <option
+                            key={inv.invoice_id || inv.id}
+                            value={inv.invoice_id || inv.id}
+                          >
+                            {inv.invoice_number} — {inv.customer_name} (Due: Rs.{' '}
+                            {Number(inv.remaining_due ?? inv.balance_amount ?? 0).toLocaleString()})
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={recInvoiceNo}
+                        onChange={(e) => setRecInvoiceNo(e.target.value)}
+                        placeholder="e.g. INV-..."
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                      />
+                    )}
                   </div>
                 </div>
 
@@ -720,7 +868,12 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
                           <td className="p-2">{formatAppDate(r.recovery_date)}</td>
                           <td className="p-2 font-semibold">{r.party_name}</td>
                           <td className="p-2">{r.town_name || '—'}</td>
-                          <td className="p-2 font-mono">{r.supply_number || 'General'}</td>
+                          <td className="p-2 font-mono">
+                            <div>{r.supply_number || 'General'}</div>
+                            {r.invoice_number && (
+                              <div className="text-[10px] text-slate-500">{r.invoice_number}</div>
+                            )}
+                          </td>
                           <td className="p-2 text-right font-mono">
                             {Number(r.previous_outstanding || 0).toLocaleString()}
                           </td>
@@ -945,8 +1098,22 @@ export const SupplyReportsAndRecoverySection: React.FC<SupplyReportsAndRecoveryP
                     </thead>
                     <tbody className="divide-y divide-slate-200">
                       {specialRecoveryData.rows.map((sr: any) => (
-                        <tr key={sr.town_supply_id} className="hover:bg-slate-50">
-                          <td className="p-2 font-mono font-bold">{sr.supply_number}</td>
+                        <tr
+                          key={`${sr.supply_source || 'town'}-${sr.supply_id || sr.town_supply_id}-${sr.supply_number}`}
+                          className="hover:bg-slate-50"
+                        >
+                          <td className="p-2 font-mono font-bold">
+                            <span>{sr.supply_number}</span>
+                            {sr.supply_source === 'invoice_supply' ? (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-sans text-[9px] font-bold">
+                                Invoice Supply
+                              </span>
+                            ) : (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-sans text-[9px] font-semibold">
+                                Town Supply
+                              </span>
+                            )}
+                          </td>
                           <td className="p-2">{sr.supply_date}</td>
                           <td className="p-2">{sr.salesman_name}</td>
                           <td className="p-2 font-semibold">{sr.town_name}</td>

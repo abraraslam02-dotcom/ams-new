@@ -4,7 +4,7 @@
   "short_name": "AMS Booking",
   "description": "Offline-First Mobile Salesman Order Booking & Sync PWA for Abrar Medical Store",
   "start_url": "/salesman",
-  "scope": "/",
+  "scope": "/salesman",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#022c22",

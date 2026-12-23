@@ -2,9 +2,10 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { config } from '../config.ts';
 import {
+  checkpointDatabaseWal,
   getDatabase,
   isDatabaseOpen,
-  checkpointDatabaseWal,
+  scheduleDebouncedWalCheckpoint,
 } from '../db/connection.ts';
 import { getDbResetEpoch, getDbResetTimestamp } from '../db/resetState.ts';
 import {
@@ -611,7 +612,7 @@ export async function cloudPersistenceMiddleware(
   if (isMutation) {
     res.on('finish', () => {
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        checkpointDatabaseWal();
+        scheduleDebouncedWalCheckpoint(3500);
         if (!skipQueue && !res.locals.__amsMutationQueued) {
           const bodyTxId =
             req.body && typeof req.body === 'object'

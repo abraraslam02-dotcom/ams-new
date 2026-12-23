@@ -2,12 +2,14 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../../services/api';
 import { PaymentVoucherRecord } from '../../types/sales';
 import { formatPKR, formatAppDate, getPakistanDateISO } from '../../utils/formatters';
-import { Banknote, CheckCircle2, AlertCircle, Printer } from 'lucide-react';
+import { Banknote, CheckCircle2, AlertCircle, Printer, FileText, Pencil, Trash2 } from 'lucide-react';
 import { NumericInput } from '../common/NumericInput';
 import { PrintDocumentHeader } from '../common/PrintDocumentHeader';
 import { printReportDocument } from '../../utils/printEngine';
 import { WhatsAppSendButton } from '../common/WhatsAppSendButton';
 import { ReportZoomWrapper } from '../common/PreviewZoomControls';
+
+const ACTIVE_PAYMENT_DRAFT_KEY = 'ams_active_payment_draft_v1';
 
 interface PaymentsWorkspaceViewProps {
   initialVoucherType?: 'receive_payment' | 'customer_receipt' | 'cash_payment' | 'bank_payment';
@@ -20,6 +22,7 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
     'receive_payment' | 'customer_receipt' | 'cash_payment' | 'bank_payment'
   >(initialVoucherType);
 
+  const [editingVoucherId, setEditingVoucherId] = useState<number | null>(null);
   const [voucherNumber, setVoucherNumber] = useState<string>('VCH-2026-0001');
   const [voucherDate, setVoucherDate] = useState<string>(getPakistanDateISO());
   const [partyAccountId, setPartyAccountId] = useState<number>(0);
@@ -28,6 +31,7 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
   const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'Bank Transfer' | 'Cheque' | 'Online'>('Cash');
   const [referenceNumber, setReferenceNumber] = useState<string>('');
   const [description, setDescription] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'draft' | 'posted'>('all');
 
   const [partyAccounts, setPartyAccounts] = useState<Array<Record<string, any>>>([]);
   const [financialAccounts, setFinancialAccounts] = useState<Array<Record<string, any>>>([]);
@@ -37,21 +41,94 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const paymentsPrintRef = useRef<HTMLDivElement>(null);
+  const draftRestoredRef = useRef(false);
+
+  const hasUnsavedInput =
+    Boolean(editingVoucherId) ||
+    Number(amount || 0) > 0 ||
+    referenceNumber.trim().length > 0 ||
+    description.trim().length > 0;
+
+  // Restore ongoing unposted draft once on mount
+  useEffect(() => {
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(ACTIVE_PAYMENT_DRAFT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.editingVoucherId) setEditingVoucherId(Number(parsed.editingVoucherId));
+      if (parsed.voucherType) setVoucherType(parsed.voucherType);
+      if (parsed.voucherNumber) setVoucherNumber(String(parsed.voucherNumber));
+      if (parsed.voucherDate) setVoucherDate(String(parsed.voucherDate));
+      if (parsed.partyAccountId) setPartyAccountId(Number(parsed.partyAccountId));
+      if (parsed.financialAccountId) setFinancialAccountId(Number(parsed.financialAccountId));
+      if (parsed.amount !== undefined) setAmount(String(parsed.amount));
+      if (parsed.paymentMethod) setPaymentMethod(parsed.paymentMethod);
+      if (parsed.referenceNumber !== undefined) setReferenceNumber(String(parsed.referenceNumber));
+      if (parsed.description !== undefined) setDescription(String(parsed.description));
+    } catch {
+      // ignore corrupted draft
+    }
+  }, []);
+
+  // Persist unposted work across navigation and reloads
+  useEffect(() => {
+    if (!draftRestoredRef.current) return;
+    try {
+      if (hasUnsavedInput) {
+        localStorage.setItem(
+          ACTIVE_PAYMENT_DRAFT_KEY,
+          JSON.stringify({
+            editingVoucherId,
+            voucherType,
+            voucherNumber,
+            voucherDate,
+            partyAccountId,
+            financialAccountId,
+            amount,
+            paymentMethod,
+            referenceNumber,
+            description,
+          })
+        );
+      } else {
+        localStorage.removeItem(ACTIVE_PAYMENT_DRAFT_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [
+    hasUnsavedInput,
+    editingVoucherId,
+    voucherType,
+    voucherNumber,
+    voucherDate,
+    partyAccountId,
+    financialAccountId,
+    amount,
+    paymentMethod,
+    referenceNumber,
+    description,
+  ]);
 
   useEffect(() => {
     if (!successMsg) return;
-    const timer = window.setTimeout(() => setSuccessMsg(null), 2200);
+    const timer = window.setTimeout(() => setSuccessMsg(null), 2600);
     return () => window.clearTimeout(timer);
   }, [successMsg]);
 
+  // Never override user's in-progress voucher type when switching menus back and forth
   useEffect(() => {
+    if (hasUnsavedInput) return;
     setVoucherType(initialVoucherType);
     if (initialVoucherType === 'bank_payment') {
       setPaymentMethod('Bank Transfer');
     } else if (initialVoucherType === 'cash_payment') {
       setPaymentMethod('Cash');
     }
-  }, [initialVoucherType]);
+  }, [initialVoucherType, hasUnsavedInput]);
 
   const loadData = useCallback(async () => {
     try {
@@ -76,32 +153,62 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
 
       setPartyAccounts(eligibleParties);
       setFinancialAccounts(eligibleFin);
-      setVoucherNumber(nextRes.nextVoucherNumber);
+      if (!editingVoucherId && !hasUnsavedInput) {
+        setVoucherNumber(nextRes.nextVoucherNumber);
+      }
       setVouchers(vchRes.data || []);
 
-      if (eligibleParties[0]) setPartyAccountId(Number(eligibleParties[0].id));
-      const targetFin =
-        voucherType === 'bank_payment'
-          ? eligibleFin.find((f: any) => f.account_group === 'Bank') || eligibleFin[0]
-          : eligibleFin.find((f: any) => f.account_group === 'Cash in Hand') || eligibleFin[0];
-      if (targetFin) setFinancialAccountId(Number(targetFin.id));
+      setPartyAccountId((prev) => {
+        if (prev && eligibleParties.some((p: any) => Number(p.id) === Number(prev))) return prev;
+        return eligibleParties[0] ? Number(eligibleParties[0].id) : 0;
+      });
+      setFinancialAccountId((prev) => {
+        if (prev && eligibleFin.some((f: any) => Number(f.id) === Number(prev))) return prev;
+        const targetFin =
+          voucherType === 'bank_payment'
+            ? eligibleFin.find((f: any) => f.account_group === 'Bank') || eligibleFin[0]
+            : eligibleFin.find((f: any) => f.account_group === 'Cash in Hand') || eligibleFin[0];
+        return targetFin ? Number(targetFin.id) : 0;
+      });
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, [voucherType]);
+  }, [voucherType, editingVoucherId, hasUnsavedInput]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const clearPaymentForm = async () => {
+    setEditingVoucherId(null);
+    setAmount('');
+    setReferenceNumber('');
+    setDescription('');
+    setVoucherDate(getPakistanDateISO());
     try {
-      setSubmitting(true);
+      localStorage.removeItem(ACTIVE_PAYMENT_DRAFT_KEY);
+      const nextRes = await api.getNextSalesNumbers();
+      setVoucherNumber(nextRes.nextVoucherNumber);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSave = async (targetStatus: 'draft' | 'posted') => {
+    try {
       setErrorMsg(null);
       setSuccessMsg(null);
+      if (!partyAccountId || !financialAccountId) {
+        setErrorMsg('Please select both a party account and a cash/bank account.');
+        return;
+      }
+      if (Number(amount || 0) <= 0) {
+        setErrorMsg('Please enter an amount greater than 0.');
+        return;
+      }
+      setSubmitting(true);
 
-      const res = await api.createPaymentVoucher({
+      const payload = {
         voucher_number: voucherNumber,
         voucher_date: voucherDate,
         voucher_type: voucherType,
@@ -111,14 +218,21 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
         payment_method: paymentMethod,
         reference_number: referenceNumber,
         description,
-      });
+        status: targetStatus,
+      };
 
+      const res = editingVoucherId
+        ? await api.updatePaymentVoucher(editingVoucherId, payload)
+        : await api.createPaymentVoucher(payload);
+
+      const savedNo = res?.data?.voucher_number || voucherNumber;
+      const savedAmt = res?.data?.amount ?? Number(amount || 0);
       setSuccessMsg(
-        `Voucher ${res.data.voucher_number} (${formatPKR(res.data.amount)}) posted with balanced Double-Entry lines!`
+        targetStatus === 'draft'
+          ? `Voucher ${savedNo} (${formatPKR(savedAmt)}) saved as Draft (no ledger or balance impact).`
+          : `Voucher ${savedNo} (${formatPKR(savedAmt)}) posted with balanced Double-Entry lines.`
       );
-      setAmount('');
-      setReferenceNumber('');
-      setDescription('');
+      await clearPaymentForm();
       await loadData();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -126,6 +240,62 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
       setSubmitting(false);
     }
   };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await handleSave('posted');
+  };
+
+  const handleEditDraft = (v: PaymentVoucherRecord) => {
+    setEditingVoucherId(v.id);
+    setVoucherType(v.voucher_type as any);
+    setVoucherNumber(v.voucher_number);
+    setVoucherDate(v.voucher_date);
+    setPartyAccountId(Number(v.party_account_id));
+    setFinancialAccountId(Number(v.financial_account_id));
+    setAmount(String(v.amount));
+    setPaymentMethod((v.payment_method as any) || 'Cash');
+    setReferenceNumber(v.reference_number || '');
+    setDescription(v.description || '');
+    setSuccessMsg(`Loaded Draft ${v.voucher_number} for editing.`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handlePostDraft = async (v: PaymentVoucherRecord) => {
+    try {
+      setSubmitting(true);
+      setErrorMsg(null);
+      await api.postPaymentVoucher(v.id);
+      setSuccessMsg(`Voucher ${v.voucher_number} posted to ledger and balances updated.`);
+      if (editingVoucherId === v.id) await clearPaymentForm();
+      await loadData();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeleteDraft = async (v: PaymentVoucherRecord) => {
+    try {
+      setSubmitting(true);
+      setErrorMsg(null);
+      await api.deletePaymentVoucher(v.id);
+      setSuccessMsg(`Draft ${v.voucher_number} deleted.`);
+      if (editingVoucherId === v.id) await clearPaymentForm();
+      await loadData();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const draftCount = vouchers.filter((v) => v.status === 'draft').length;
+  const filteredVouchers =
+    statusFilter === 'all'
+      ? vouchers
+      : vouchers.filter((v) => (statusFilter === 'draft' ? v.status === 'draft' : v.status !== 'draft'));
 
   const selectedParty = partyAccounts.find((p) => Number(p.id) === Number(partyAccountId));
 
@@ -317,8 +487,8 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-end justify-between gap-4">
-          <div className="flex-1">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div className="flex-1 min-w-[220px]">
             <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
               Narration / Description
             </label>
@@ -330,13 +500,32 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
               className="w-full px-3 py-1.5 rounded-lg border border-slate-300"
             />
           </div>
-          <button
-            type="submit"
-            disabled={submitting}
-            className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer shadow-xs"
-          >
-            Post Double-Entry Voucher
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={clearPaymentForm}
+              className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+            >
+              {editingVoucherId ? 'Cancel Edit' : 'Clear'}
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => handleSave('draft')}
+              className="px-4 py-2 rounded-lg border border-amber-500 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              {editingVoucherId ? 'Update Draft' : 'Save as Draft'}
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer shadow-xs disabled:opacity-50"
+            >
+              Post Double-Entry Voucher
+            </button>
+          </div>
         </div>
       </form>
 
@@ -351,8 +540,32 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
             { label: 'Total Recorded Vouchers', value: vouchers.length },
           ]}
         />
-        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between text-xs print:hidden">
-          <span className="font-bold text-slate-800">Recent Payment & Receipt Vouchers</span>
+        <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+          <div className="flex items-center gap-3">
+            <span className="font-bold text-slate-800">Payment &amp; Receipt Vouchers ({filteredVouchers.length})</span>
+            <div className="inline-flex items-center gap-1 text-[11px]">
+              {(
+                [
+                  { id: 'all', label: `All (${vouchers.length})` },
+                  { id: 'draft', label: `Drafts (${draftCount})` },
+                  { id: 'posted', label: `Posted (${vouchers.length - draftCount})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setStatusFilter(opt.id)}
+                  className={`px-2 py-0.5 rounded border font-semibold cursor-pointer ${
+                    statusFilter === opt.id
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="flex items-center gap-2">
             <WhatsAppSendButton
               compact
@@ -401,42 +614,96 @@ export const PaymentsWorkspaceView: React.FC<PaymentsWorkspaceViewProps> = ({
               <th className="px-3 py-2.5">Party Account</th>
               <th className="px-3 py-2.5">Cash / Bank Account</th>
               <th className="px-3 py-2.5">Method / Ref</th>
+              <th className="px-3 py-2.5 text-center">Status</th>
               <th className="px-3 py-2.5 text-right">Amount (PKR)</th>
               <th className="px-3 py-2.5">Narration</th>
+              <th className="px-3 py-2.5 text-right print:hidden">Actions</th>
             </tr>
           </thead>
           <tbody>
-            {vouchers.length === 0 ? (
+            {filteredVouchers.length === 0 ? (
               <tr>
-                <td colSpan={8} className="p-6 text-center text-slate-400">
-                  No payment or receipt vouchers posted yet.
+                <td colSpan={10} className="p-6 text-center text-slate-400">
+                  No payment or receipt vouchers found for this filter.
                 </td>
               </tr>
             ) : (
-              vouchers.map((v) => (
-                <tr key={v.id} className="border-b border-slate-200 hover:bg-slate-50">
-                  <td className="px-3 py-2 font-mono font-bold text-slate-900">
-                    {v.voucher_number}
-                  </td>
-                  <td className="px-3 py-2 font-mono">{formatAppDate(v.voucher_date)}</td>
-                  <td className="px-3 py-2 uppercase font-bold text-[10px] text-emerald-700">
-                    {v.voucher_type.replace('_', ' ')}
-                  </td>
-                  <td className="px-3 py-2 font-bold">
-                    {v.party_name} ({v.party_code})
-                  </td>
-                  <td className="px-3 py-2">
-                    {v.financial_name} ({v.financial_code})
-                  </td>
-                  <td className="px-3 py-2 font-mono">
-                    {v.payment_method} {v.reference_number ? `• ${v.reference_number}` : ''}
-                  </td>
-                  <td className="px-3 py-2 text-right font-mono font-black text-slate-900">
-                    {formatPKR(v.amount)}
-                  </td>
-                  <td className="px-3 py-2 text-slate-600">{v.description}</td>
-                </tr>
-              ))
+              filteredVouchers.map((v) => {
+                const isDraft = v.status === 'draft';
+                return (
+                  <tr
+                    key={v.id}
+                    className={`border-b border-slate-200 ${
+                      isDraft ? 'bg-amber-50/40 hover:bg-amber-50/70' : 'hover:bg-slate-50'
+                    }`}
+                  >
+                    <td className="px-3 py-2 font-mono font-bold text-slate-900">
+                      {v.voucher_number}
+                    </td>
+                    <td className="px-3 py-2 font-mono">{formatAppDate(v.voucher_date)}</td>
+                    <td className="px-3 py-2 uppercase font-bold text-[10px] text-emerald-700">
+                      {v.voucher_type.replace('_', ' ')}
+                    </td>
+                    <td className="px-3 py-2 font-bold">
+                      {v.party_name} ({v.party_code})
+                    </td>
+                    <td className="px-3 py-2">
+                      {v.financial_name} ({v.financial_code})
+                    </td>
+                    <td className="px-3 py-2 font-mono">
+                      {v.payment_method} {v.reference_number ? `• ${v.reference_number}` : ''}
+                    </td>
+                    <td className="px-3 py-2 text-center">
+                      <span
+                        className={`text-[10px] font-bold uppercase ${
+                          isDraft ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {isDraft ? 'Draft' : 'Posted'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono tabular-nums font-black text-slate-900">
+                      {formatPKR(v.amount)}
+                    </td>
+                    <td className="px-3 py-2 text-slate-600">{v.description}</td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap print:hidden">
+                      {isDraft ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => handleEditDraft(v)}
+                            className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => handlePostDraft(v)}
+                            className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            Post
+                          </button>
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => handleDeleteDraft(v)}
+                            className="p-1 rounded border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer"
+                            title="Delete Draft"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="text-[10px] text-slate-400">Posted</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>

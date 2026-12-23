@@ -12,6 +12,7 @@ import {
   FileText,
   Filter,
   Loader2,
+  MessageSquare,
   Pencil,
   Phone,
   Plus,
@@ -33,10 +34,14 @@ import {
   getPakistanMonthStartISO,
 } from '../../utils/formatters';
 import { printReportDocument } from '../../utils/printEngine';
+import { LocalUdharMessageModal } from './LocalUdharMessageModal';
 
 interface LocalUdharPerson {
   id: number;
   client_tx_id?: string;
+  party_account_id?: number | null;
+  party_account_code?: string | null;
+  party_account_group?: string | null;
   person_name: string;
   mobile_number?: string;
   total_udhar: number;
@@ -190,10 +195,15 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
   const [formAmount, setFormAmount] = useState<string>('');
   const [formRemarks, setFormRemarks] = useState<string>('');
   const [formPaymentMode, setFormPaymentMode] = useState<'Cash' | 'Bank'>('Cash');
+  const [formCashAccountId, setFormCashAccountId] = useState<string>('');
   const [formBankAccountId, setFormBankAccountId] = useState<string>('');
 
   // Edit Transaction Form
   const [editTarget, setEditTarget] = useState<EditableTransactionTarget | null>(null);
+
+  // SMS / WhatsApp Message Modal & Store Name
+  const [storeDisplayName, setStoreDisplayName] = useState<string>('Abrar Medical Store');
+  const [messageTargetPerson, setMessageTargetPerson] = useState<LocalUdharPerson | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -271,6 +281,22 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
 
   useEffect(() => {
     loadRegister();
+    api
+      .getCompanySettings()
+      .then((res: any) => {
+        const name = String(res?.data?.store_name || '').trim();
+        if (name) setStoreDisplayName(name);
+      })
+      .catch(() => {});
+  }, [loadRegister]);
+
+  // Auto-refresh when a registered customer's "Use as Local Udhar" flag or details change in Party Master
+  useEffect(() => {
+    const handlePartySync = () => {
+      void loadRegister(true);
+    };
+    window.addEventListener('ams-local-udhar-updated', handlePartySync);
+    return () => window.removeEventListener('ams-local-udhar-updated', handlePartySync);
   }, [loadRegister]);
 
   // Keyboard shortcuts for fast entry
@@ -284,13 +310,25 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeModal]);
 
+  const cashAccountsOnly = useMemo(
+    () =>
+      cashBankAccounts.filter(
+        (a) =>
+          a.account_group === 'Cash in Hand' ||
+          a.account_code === '1010' ||
+          a.account_code === 'FIN-1010'
+      ),
+    [cashBankAccounts]
+  );
+
   const bankAccountsOnly = useMemo(
     () =>
       cashBankAccounts.filter(
         (a) =>
           a.account_group === 'Bank' ||
           a.account_group === 'Bank Accounts' ||
-          a.account_code === '1020'
+          a.account_code === '1020' ||
+          a.account_code === 'FIN-1020'
       ),
     [cashBankAccounts]
   );
@@ -513,6 +551,7 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
     setFormAmount(defaultAmt);
     setFormRemarks('');
     setFormPaymentMode('Cash');
+    setFormCashAccountId(cashAccountsOnly[0] ? String(cashAccountsOnly[0].id) : '');
     setFormBankAccountId(bankAccountsOnly[0] ? String(bankAccountsOnly[0].id) : '');
     setActiveModal('receive_payment');
     setTimeout(() => amountInputRef.current?.focus(), 60);
@@ -536,6 +575,9 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
     const currentAmt = isReceive ? Number(tx.received || 0) : Number(tx.udhar || 0);
     const modeLabel: 'Cash' | 'Bank' =
       String(tx.payment_mode || '').toLowerCase() === 'bank' ? 'Bank' : 'Cash';
+    const txAccountIdStr = tx.cash_bank_account_id ? String(tx.cash_bank_account_id) : '';
+    const isTxValidCash = cashAccountsOnly.some((a) => String(a.id) === txAccountIdStr);
+    const isTxValidBank = bankAccountsOnly.some((a) => String(a.id) === txAccountIdStr);
 
     setEditTarget({
       id: Number(tx.id),
@@ -547,20 +589,34 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
       date: tx.date,
       amount: currentAmt,
       payment_mode: modeLabel,
-      cash_bank_account_id: tx.cash_bank_account_id
-        ? String(tx.cash_bank_account_id)
-        : bankAccountsOnly[0]
-        ? String(bankAccountsOnly[0].id)
-        : '',
+      cash_bank_account_id:
+        modeLabel === 'Bank'
+          ? isTxValidBank
+            ? txAccountIdStr
+            : bankAccountsOnly[0]
+            ? String(bankAccountsOnly[0].id)
+            : ''
+          : isTxValidCash
+          ? txAccountIdStr
+          : cashAccountsOnly[0]
+          ? String(cashAccountsOnly[0].id)
+          : '',
       cash_book_voucher_number: tx.cash_book_voucher_number,
       remarks: String(tx.remarks || ''),
     });
     setFormAmount(String(currentAmt));
     setFormRemarks(String(tx.remarks || ''));
     setFormPaymentMode(modeLabel);
+    setFormCashAccountId(
+      modeLabel === 'Cash' && isTxValidCash
+        ? txAccountIdStr
+        : cashAccountsOnly[0]
+        ? String(cashAccountsOnly[0].id)
+        : ''
+    );
     setFormBankAccountId(
-      tx.cash_bank_account_id
-        ? String(tx.cash_bank_account_id)
+      modeLabel === 'Bank' && isTxValidBank
+        ? txAccountIdStr
         : bankAccountsOnly[0]
         ? String(bankAccountsOnly[0].id)
         : ''
@@ -684,13 +740,20 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
 
     setSubmitting(true);
     try {
+      const selectedTargetAccountId =
+        formPaymentMode === 'Bank'
+          ? formBankAccountId
+            ? Number(formBankAccountId)
+            : null
+          : formCashAccountId
+          ? Number(formCashAccountId)
+          : null;
       const res = await api.receiveLocalUdharPayment({
         person_id: pid,
         person_name: selectedFormPerson?.person_name,
         received_amount: amt,
         payment_mode: formPaymentMode,
-        cash_bank_account_id:
-          formPaymentMode === 'Bank' && formBankAccountId ? Number(formBankAccountId) : null,
+        cash_bank_account_id: selectedTargetAccountId,
         remarks: formRemarks.trim(),
       });
       if (res?.success) {
@@ -724,6 +787,15 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
     setSubmitting(true);
     try {
       const isReceive = editTarget.entry_type === 'RECEIVE';
+      const selectedEditTargetId = isReceive
+        ? formPaymentMode === 'Bank'
+          ? formBankAccountId
+            ? Number(formBankAccountId)
+            : null
+          : formCashAccountId
+          ? Number(formCashAccountId)
+          : null
+        : undefined;
       const res = await api.updateLocalUdharTransaction(editTarget.id, {
         entry_type: editTarget.entry_type,
         entry_client_tx_id: editTarget.client_tx_id,
@@ -731,12 +803,7 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
         udhar_amount: isReceive ? undefined : amt,
         received_amount: isReceive ? amt : undefined,
         payment_mode: isReceive ? formPaymentMode : undefined,
-        cash_bank_account_id:
-          isReceive && formPaymentMode === 'Bank' && formBankAccountId
-            ? Number(formBankAccountId)
-            : isReceive
-            ? null
-            : undefined,
+        cash_bank_account_id: selectedEditTargetId,
         remarks: formRemarks.trim(),
       });
 
@@ -1510,13 +1577,24 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                             {formatPKR(row.currentBalance)}
                           </td>
                           <td className="py-2 px-3 text-right no-print">
-                            <button
-                              type="button"
-                              onClick={() => loadPersonLedger(row.person)}
-                              className="px-2 py-1 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 cursor-pointer"
-                            >
-                              Ledger
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setMessageTargetPerson(row.person)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
+                                title="Send Total Balance via SMS or WhatsApp"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                SMS / WA
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => loadPersonLedger(row.person)}
+                                className="px-2 py-1 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 cursor-pointer"
+                              >
+                                Ledger
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))
@@ -1756,6 +1834,15 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setMessageTargetPerson(selectedPerson)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+                title="Send Total Balance via SMS or WhatsApp"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                SMS / WhatsApp
+              </button>
+              <button
+                type="button"
                 onClick={() => openReceivePaymentModal(selectedPerson)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
               >
@@ -1949,13 +2036,23 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                       >
                         <td className="py-2.5 px-4 font-mono text-slate-400">{index + 1}</td>
                         <td className="py-2.5 px-4">
-                          <button
-                            type="button"
-                            onClick={() => loadPersonLedger(person)}
-                            className="font-semibold text-slate-900 hover:text-emerald-700 hover:underline text-left cursor-pointer"
-                          >
-                            {person.person_name}
-                          </button>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => loadPersonLedger(person)}
+                              className="font-semibold text-slate-900 hover:text-emerald-700 hover:underline text-left cursor-pointer"
+                            >
+                              {person.person_name}
+                            </button>
+                            {person.party_account_id ? (
+                              <span
+                                className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200"
+                                title="Linked Registered Customer from Party Master"
+                              >
+                                {person.party_account_code || 'Party'}
+                              </span>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="py-2.5 px-4 font-mono text-slate-600">
                           {person.mobile_number || '—'}
@@ -1988,6 +2085,15 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                               className="px-2.5 py-1 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
                             >
                               Receive
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setMessageTargetPerson(person)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
+                              title="Send Total Balance via SMS or WhatsApp"
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              SMS / WA
                             </button>
                             <button
                               type="button"
@@ -2312,7 +2418,12 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => setFormPaymentMode('Cash')}
+                    onClick={() => {
+                      setFormPaymentMode('Cash');
+                      if (!formCashAccountId && cashAccountsOnly[0]) {
+                        setFormCashAccountId(String(cashAccountsOnly[0].id));
+                      }
+                    }}
                     className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border text-xs font-semibold cursor-pointer ${
                       formPaymentMode === 'Cash'
                         ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
@@ -2342,10 +2453,29 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                 </div>
               </div>
 
+              {formPaymentMode === 'Cash' && cashAccountsOnly.length > 0 && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Deposit Into Cash Account
+                  </label>
+                  <select
+                    value={formCashAccountId || String(cashAccountsOnly[0].id)}
+                    onChange={(e) => setFormCashAccountId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                  >
+                    {cashAccountsOnly.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.account_name} ({acc.account_code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {formPaymentMode === 'Bank' && bankAccountsOnly.length > 0 && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Bank Account
+                    Deposit Into Bank Account
                   </label>
                   <select
                     value={formBankAccountId}
@@ -2375,8 +2505,8 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
               </div>
 
               <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
-                Automatically creates a linked Receipt entry in existing Cashbook and reduces
-                person&apos;s outstanding balance.
+                Automatically adds the received amount to your selected Cash/Bank account, creates
+                a linked Cashbook Receipt, and reduces the person&apos;s Udhar balance.
               </p>
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
@@ -2485,7 +2615,12 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
-                        onClick={() => setFormPaymentMode('Cash')}
+                        onClick={() => {
+                          setFormPaymentMode('Cash');
+                          if (!formCashAccountId && cashAccountsOnly[0]) {
+                            setFormCashAccountId(String(cashAccountsOnly[0].id));
+                          }
+                        }}
                         className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border text-xs font-semibold cursor-pointer ${
                           formPaymentMode === 'Cash'
                             ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
@@ -2514,6 +2649,25 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {formPaymentMode === 'Cash' && cashAccountsOnly.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Cash Account
+                      </label>
+                      <select
+                        value={formCashAccountId || String(cashAccountsOnly[0].id)}
+                        onChange={(e) => setFormCashAccountId(e.target.value)}
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                      >
+                        {cashAccountsOnly.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.account_name} ({acc.account_code})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
 
                   {formPaymentMode === 'Bank' && bankAccountsOnly.length > 0 && (
                     <div>
@@ -2583,6 +2737,17 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Modal 5: Send Local Udhar Balance via SMS / WhatsApp */}
+      <LocalUdharMessageModal
+        isOpen={Boolean(messageTargetPerson)}
+        person={messageTargetPerson}
+        storeName={storeDisplayName}
+        onClose={() => setMessageTargetPerson(null)}
+        onPersonUpdated={() => {
+          loadRegister(true);
+        }}
+      />
     </div>
   );
 };

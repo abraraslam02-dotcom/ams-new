@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Sidebar, NavTabId } from './components/layout/Sidebar';
 import { TopHeader } from './components/layout/TopHeader';
+import { ChromeWorkspaceTabs } from './components/layout/ChromeWorkspaceTabs';
+import {
+  fetchServerHourlyBackupConfig,
+  runAutoHourlyBackupIfDue,
+} from './utils/hourlyBackupManager';
 import { DashboardView } from './components/views/DashboardView';
 import { QuickAccessView } from './components/views/QuickAccessView';
 import { ItemsMasterView } from './components/items/ItemsMasterView';
@@ -12,6 +17,8 @@ import { PurchasesWorkspaceView } from './components/purchases/PurchasesWorkspac
 import { AdvanceTaxSettingsPanel } from './components/purchases/AdvanceTaxSettingsPanel';
 import { SalesInvoiceDatasheet } from './components/sales/SalesInvoiceDatasheet';
 import { SalesRegisterView } from './components/sales/SalesRegisterView';
+import { HandCarryRegisterView } from './components/sales/HandCarryRegisterView';
+import { AvailabilityInvoicesView } from './components/sales/AvailabilityInvoicesView';
 import { SalesReturnView } from './components/sales/SalesReturnView';
 import { InvoiceLookupView } from './components/common/InvoiceLookupView';
 import { AccountLedgersView } from './components/sales/AccountLedgersView';
@@ -68,6 +75,7 @@ import { api } from './services/api';
 import { offlineSyncManager } from './services/offlineSyncManager';
 import { getInitialLandingTab, hydrateQuickAccessConfig } from './services/quickAccessStorage';
 import { initGlobalDateInputFormatting } from './utils/globalDateDisplay';
+import { initAppTheme } from './utils/appThemes';
 import { getPakistanDateISO } from './utils/formatters';
 import { DatabaseDiagnostics, TableDetail } from './types/database';
 import { HealthResponse, CompanySettings, OperatingModeStatus } from './types/system';
@@ -86,6 +94,43 @@ import {
   KeyRound,
   Lock,
 } from 'lucide-react';
+
+const INVENTORY_SUB_TAB_MAP: Partial<Record<NavTabId, string>> = {
+  'inventory-overview': 'inv-overview',
+  'inv-overview': 'inv-overview',
+  'stock-valuation': 'inv-overview',
+  'stock-datasheet': 'inv-current',
+  'inv-current': 'inv-current',
+  'stock-statement': 'inv-stock-statement',
+  'inv-stock-statement': 'inv-stock-statement',
+  'detailed-stock-report': 'inv-detailed-stock',
+  'inv-detailed-stock': 'inv-detailed-stock',
+  'report-item-reports': 'inv-detailed-stock',
+  'batch-expiry': 'inv-datasheet',
+  'inv-datasheet': 'inv-datasheet',
+  'expiry-alerts': 'inv-expiry',
+  'inv-expiry': 'inv-expiry',
+  'near-expiry': 'inv-near-expiry',
+  'inv-near-expiry': 'inv-near-expiry',
+  'expired-items': 'inv-expired',
+  'inv-expired': 'inv-expired',
+  'low-stock': 'inv-low-stock',
+  'inv-low-stock': 'inv-low-stock',
+  'inv-company-product-order': 'inv-company-product-order',
+  'stock-adjustment': 'inv-adjustment',
+  'inv-adjustment': 'inv-adjustment',
+  'item-claims': 'inv-adjustment',
+  'stock-transfer': 'inv-transfer',
+  'inv-transfer': 'inv-transfer',
+  'warehouses-master': 'inv-transfer',
+  'item-ledger': 'inv-ledger',
+  'inv-ledger': 'inv-ledger',
+  'item-log': 'inv-ledger',
+  'stock-movement': 'inv-ledger',
+  'physical-verification': 'inv-verification',
+  'inv-verification': 'inv-verification',
+  'inv-variant-reports': 'inv-variant-reports',
+};
 
 function AppContent() {
   const {
@@ -110,6 +155,15 @@ function AppContent() {
   const [previousTab, setPreviousTab] = useState<NavTabId>(() => getInitialLandingTab());
   const [hasVisitedSales, setHasVisitedSales] = useState<boolean>(false);
   const [hasVisitedPurchases, setHasVisitedPurchases] = useState<boolean>(false);
+  const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set([getInitialLandingTab()]));
+  const [lastSalesReturnMode, setLastSalesReturnMode] = useState<'entry' | 'register'>('entry');
+  const [lastVoucherType, setLastVoucherType] = useState<'CRV' | 'CPV' | 'BRV' | 'BPV' | 'JV' | 'CV'>('CRV');
+  const [lastPaymentType, setLastPaymentType] = useState<
+    'receive_payment' | 'customer_receipt' | 'cash_payment' | 'bank_payment'
+  >('receive_payment');
+  const [lastInventorySubTab, setLastInventorySubTab] = useState<string | null>(null);
+  const [lastSupplyView, setLastSupplyView] = useState<SupplySubView>('supply-dashboard');
+  const [hasVisitedSupply, setHasVisitedSupply] = useState<boolean>(false);
   const [resumeInvoiceId, setResumeInvoiceId] = useState<number | null>(null);
   const [resumePurchaseId, setResumePurchaseId] = useState<number | null>(null);
   const [variantManagerItemId, setVariantManagerItemId] = useState<number | null>(null);
@@ -126,6 +180,32 @@ function AppContent() {
   const isSalesInvoiceTab =
     activeTab === 'sales-new' || activeTab === 'sales-pos' || activeTab === 'sales';
   const isPurchaseInvoiceTab = activeTab === 'purchases' || activeTab === 'purchases-bill';
+  const isPurchaseReturnTab =
+    activeTab === 'purchase-returns' || activeTab === 'purchases-return';
+  const isSalesReturnTab =
+    activeTab === 'sales-return' ||
+    activeTab === 'sale-returns' ||
+    activeTab === 'sales-return-register';
+  const isVoucherTab =
+    activeTab === 'voucher-crv' ||
+    activeTab === 'receipt-voucher' ||
+    activeTab === 'voucher-cpv' ||
+    activeTab === 'payment-voucher' ||
+    activeTab === 'voucher-brv' ||
+    activeTab === 'bank-receipt' ||
+    activeTab === 'voucher-bpv' ||
+    activeTab === 'bank-payment' ||
+    activeTab === 'voucher-jv' ||
+    activeTab === 'journal-voucher' ||
+    activeTab === 'voucher-cv' ||
+    activeTab === 'contra-voucher';
+  const isPaymentTab =
+    activeTab === 'payment-receive' ||
+    activeTab === 'payment-customer-receipt' ||
+    activeTab === 'recovery-sheet' ||
+    activeTab === 'payment-cash' ||
+    activeTab === 'supplier-payments' ||
+    activeTab === 'payment-bank';
   const isFullScreenInvoice = isSalesInvoiceTab || isPurchaseInvoiceTab;
   const isCashBookTab = activeTab === 'cash-book-unified' || activeTab === 'cash-book-Daily';
 
@@ -193,13 +273,47 @@ function AppContent() {
   }, [previousTab]);
 
   useEffect(() => {
+    setVisitedTabs((prev) => {
+      if (prev.has(activeTab)) return prev;
+      const next = new Set(prev);
+      next.add(activeTab);
+      return next;
+    });
     if (isSalesInvoiceTab) {
       setHasVisitedSales(true);
     }
     if (isPurchaseInvoiceTab) {
       setHasVisitedPurchases(true);
     }
-  }, [isSalesInvoiceTab, isPurchaseInvoiceTab]);
+    if (activeTab === 'sales-return' || activeTab === 'sale-returns') {
+      setLastSalesReturnMode('entry');
+    } else if (activeTab === 'sales-return-register') {
+      setLastSalesReturnMode('register');
+    }
+    if (activeTab === 'voucher-crv' || activeTab === 'receipt-voucher') setLastVoucherType('CRV');
+    else if (activeTab === 'voucher-cpv' || activeTab === 'payment-voucher') setLastVoucherType('CPV');
+    else if (activeTab === 'voucher-brv' || activeTab === 'bank-receipt') setLastVoucherType('BRV');
+    else if (activeTab === 'voucher-bpv' || activeTab === 'bank-payment') setLastVoucherType('BPV');
+    else if (activeTab === 'voucher-jv' || activeTab === 'journal-voucher') setLastVoucherType('JV');
+    else if (activeTab === 'voucher-cv' || activeTab === 'contra-voucher') setLastVoucherType('CV');
+
+    if (activeTab === 'payment-receive') setLastPaymentType('receive_payment');
+    else if (activeTab === 'payment-customer-receipt' || activeTab === 'recovery-sheet')
+      setLastPaymentType('customer_receipt');
+    else if (activeTab === 'payment-cash' || activeTab === 'supplier-payments')
+      setLastPaymentType('cash_payment');
+    else if (activeTab === 'payment-bank') setLastPaymentType('bank_payment');
+
+    if (activeTab.startsWith('supply-')) {
+      setHasVisitedSupply(true);
+      setLastSupplyView(activeTab as SupplySubView);
+    }
+
+    const mappedInv = INVENTORY_SUB_TAB_MAP[activeTab];
+    if (mappedInv) {
+      setLastInventorySubTab((prev) => (prev === mappedInv ? prev : mappedInv));
+    }
+  }, [activeTab, isSalesInvoiceTab, isPurchaseInvoiceTab]);
 
   const [, setHealth] = useState<HealthResponse | null>(null);
   const [operatingModeStatus, setOperatingModeStatus] = useState<OperatingModeStatus | null>(null);
@@ -214,6 +328,10 @@ function AppContent() {
     databaseIdentity?: string;
   } | null>(null);
   const [reconnectingDb, setReconnectingDb] = useState<boolean>(false);
+  const [settingsSubTabOverride, setSettingsSubTabOverride] = useState<
+    'store-printing' | 'color-themes' | null
+  >(null);
+  const [settingsOpenSeq, setSettingsOpenSeq] = useState<number>(0);
 
   useEffect(() => {
     return offlineSyncManager.subscribe((state) => {
@@ -357,36 +475,11 @@ function AppContent() {
     [isSuperAdmin, hasPermission]
   );
 
-  // Clear stale cached draft references on fresh start (preserving session token)
+  // Clean up only obsolete legacy draft keys; NEVER discard active unposted transaction drafts on reload or date change
   useEffect(() => {
     try {
       localStorage.removeItem('ams_sales_invoice_active_draft');
       localStorage.removeItem('ams_active_purchase_draft');
-      const todayIso = getPakistanDateISO();
-      const salesDraftRaw = localStorage.getItem('ams_active_sales_invoice_draft_v2');
-      if (salesDraftRaw) {
-        try {
-          const parsedSales = JSON.parse(salesDraftRaw);
-          const draftDate = String(parsedSales?.savedDate || parsedSales?.invoiceDate || '').trim();
-          if (!parsedSales || parsedSales.editingSaleId || draftDate !== todayIso) {
-            localStorage.removeItem('ams_active_sales_invoice_draft_v2');
-          }
-        } catch {
-          localStorage.removeItem('ams_active_sales_invoice_draft_v2');
-        }
-      }
-      const purchaseDraftRaw = localStorage.getItem('ams_active_purchase_draft_v2');
-      if (purchaseDraftRaw) {
-        try {
-          const parsedPurchase = JSON.parse(purchaseDraftRaw);
-          const draftDate = String(parsedPurchase?.savedDate || parsedPurchase?.billDate || '').trim();
-          if (!parsedPurchase || parsedPurchase.editingPurchaseId || draftDate !== todayIso) {
-            localStorage.removeItem('ams_active_purchase_draft_v2');
-          }
-        } catch {
-          localStorage.removeItem('ams_active_purchase_draft_v2');
-        }
-      }
     } catch {
       // ignore
     }
@@ -510,6 +603,10 @@ function AppContent() {
   useEffect(() => {
     if (isAuthenticated) {
       fetchSystemData();
+      const warmTimer = window.setTimeout(() => {
+        void api.warmFastCaches();
+      }, 1200);
+      return () => window.clearTimeout(warmTimer);
     }
   }, [isAuthenticated, fetchSystemData]);
 
@@ -547,6 +644,18 @@ function AppContent() {
     }
   }, [user?.id]);
 
+  // Global Auto Hourly D: Backup watcher (runs across all tabs for authorized admins)
+  useEffect(() => {
+    if (!isAuthenticated || !user) return;
+    if (!isSuperAdmin && !hasPermission('backup')) return;
+
+    void fetchServerHourlyBackupConfig();
+    const timer = window.setInterval(() => {
+      void runAutoHourlyBackupIfDue();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [isAuthenticated, user?.id, isSuperAdmin, hasPermission]);
+
   // Standalone Salesman Mobile Booking PWA mode (?mode=mobile-booking or /mobile-booking)
   const isStandaloneMobileBooking =
     typeof window !== 'undefined' &&
@@ -569,13 +678,18 @@ function AppContent() {
   // 1. Loading Splash while checking server-side authentication session
   if (authLoading) {
     return (
-      <div className="min-h-screen w-screen bg-slate-900 flex flex-col items-center justify-center text-white">
-        <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-500 flex items-center justify-center font-bold text-2xl shadow-xl shadow-emerald-500/20 mb-4 animate-pulse">
+      <div className="min-h-screen w-screen bg-[var(--app-canvas)] flex flex-col items-center justify-center text-[var(--app-text)]">
+        <div
+          className="w-14 h-14 rounded-2xl flex items-center justify-center font-extrabold text-2xl text-white shadow-lg mb-4 animate-pulse"
+          style={{
+            background: 'linear-gradient(135deg, var(--app-primary), var(--app-primary-2))',
+          }}
+        >
           A
         </div>
         <div className="text-base font-bold tracking-tight">ABRAR MEDICAL STORE</div>
-        <div className="text-xs text-slate-400 mt-1 flex items-center gap-2">
-          <div className="w-3.5 h-3.5 border-2 border-emerald-500/30 border-t-emerald-400 rounded-full animate-spin" />
+        <div className="text-xs text-[var(--app-text-muted)] mt-1 flex items-center gap-2">
+          <div className="w-3.5 h-3.5 border-2 border-[var(--app-border-strong)] border-t-[var(--app-primary)] rounded-full animate-spin" />
           <span>Verifying security session...</span>
         </div>
       </div>
@@ -695,6 +809,8 @@ function AppContent() {
         return { title: 'Sales Return — Invoice-Linked Medicine Return & Stock Restoration', crumbs: ['Sales Management', 'Sales Return'] };
       case 'sales-register':
         return { title: 'Sales History — Confirmed Invoices & Reprint Center', crumbs: ['Sales Management', 'Sales History'] };
+      case 'sales-availability':
+        return { title: 'Availability Bills — Promotional Placement & Salesman Recovery', crumbs: ['Sales Management', 'Availability Bills'] };
       case 'sales-lookup':
         return { title: 'Sales Lookup — Multi-Criteria Invoice & Item Search', crumbs: ['Sales Management', 'Lookup'] };
       case 'sales-reports':
@@ -1099,6 +1215,11 @@ function AppContent() {
           title: 'Medical Representative Registration — MR Profiles, Auto Codes & WhatsApp Contacts',
           crumbs: ['MR Management', 'MR Registration'],
         };
+      case 'mr-managers':
+        return {
+          title: 'Managers & Hierarchy — Sales/Area/Regional Managers, Reporting Chain & Team Rollups',
+          crumbs: ['MR Management', 'Managers & Hierarchy'],
+        };
       case 'mr-assignments':
         return {
           title: 'MR Assignment Engine — 3-Tier Precedence (Item > Group > Principal)',
@@ -1164,46 +1285,10 @@ function AppContent() {
   const isTabPermitted = canAccessTab(activeTab);
 
   // Map inventory-related tabs to InventoryWorkspaceView sub-tabs
-  const inventorySubTabMap: Partial<Record<NavTabId, string>> = {
-    'inventory-overview': 'inv-overview',
-    'inv-overview': 'inv-overview',
-    'stock-valuation': 'inv-overview',
-    'stock-datasheet': 'inv-current',
-    'inv-current': 'inv-current',
-    'stock-statement': 'inv-stock-statement',
-    'inv-stock-statement': 'inv-stock-statement',
-    'detailed-stock-report': 'inv-detailed-stock',
-    'inv-detailed-stock': 'inv-detailed-stock',
-    'report-item-reports': 'inv-detailed-stock',
-    'batch-expiry': 'inv-datasheet',
-    'inv-datasheet': 'inv-datasheet',
-    'expiry-alerts': 'inv-expiry',
-    'inv-expiry': 'inv-expiry',
-    'near-expiry': 'inv-near-expiry',
-    'inv-near-expiry': 'inv-near-expiry',
-    'expired-items': 'inv-expired',
-    'inv-expired': 'inv-expired',
-    'low-stock': 'inv-low-stock',
-    'inv-low-stock': 'inv-low-stock',
-    'inv-company-product-order': 'inv-company-product-order',
-    'stock-adjustment': 'inv-adjustment',
-    'inv-adjustment': 'inv-adjustment',
-    'item-claims': 'inv-adjustment',
-    'stock-transfer': 'inv-transfer',
-    'inv-transfer': 'inv-transfer',
-    'warehouses-master': 'inv-transfer',
-    'item-ledger': 'inv-ledger',
-    'inv-ledger': 'inv-ledger',
-    'item-log': 'inv-ledger',
-    'stock-movement': 'inv-ledger',
-    'physical-verification': 'inv-verification',
-    'inv-verification': 'inv-verification',
-    'inv-variant-reports': 'inv-variant-reports',
-  };
-  const mappedInventorySubTab = inventorySubTabMap[activeTab];
+  const mappedInventorySubTab = INVENTORY_SUB_TAB_MAP[activeTab];
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-100 text-slate-800 font-sans antialiased print:h-auto print:w-auto print:overflow-visible print:bg-white">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--app-canvas)] text-[var(--app-text)] font-sans antialiased print:h-auto print:w-auto print:overflow-visible print:bg-white">
       {/* Expandable / Collapsible Left Sidebar (Hidden when Sales or Purchase Invoice is in Full-Screen Mode) */}
       {!isFullScreenInvoice && (
         <Sidebar
@@ -1213,6 +1298,7 @@ function AppContent() {
           databaseConnected={Boolean(diagnostics?.connected || syncOnline)}
           totalTables={tables.length}
           hasUnsavedInvoiceItems={hasUnsavedInvoiceItems}
+          enableHandCarry={Number(settings?.enable_hand_carry ?? 0) === 1}
         />
       )}
 
@@ -1257,6 +1343,16 @@ function AppContent() {
           </div>
         )}
 
+        {activeTab !== 'mobile-booking-app' && (
+          <ChromeWorkspaceTabs
+            activeTab={activeTab}
+            onSelectTab={handleSelectTab}
+            canAccessTab={canAccessTab}
+            hasUnsavedSalesItems={hasUnsavedInvoiceItems}
+            isFullScreen={isFullScreenInvoice}
+          />
+        )}
+
         {!isFullScreenInvoice && (
           <TopHeader
             currentViewTitle={headerInfo.title}
@@ -1268,6 +1364,11 @@ function AppContent() {
             onNavigateToUsers={() => handleSelectTab('users')}
             onNavigateToMoreOptions={() => handleSelectTab('more-options')}
             onNavigateToBackupRestore={() => handleSelectTab('backup-restore')}
+            onNavigateToThemes={() => {
+              setSettingsSubTabOverride('color-themes');
+              setSettingsOpenSeq((n) => n + 1);
+              handleSelectTab('company-settings');
+            }}
             onNavigateToOperatingMode={() => handleSelectTab('system-admin')}
             onNavigateToAudit={() => handleSelectTab('audit-logs')}
             onNavigateToClearDemoData={() => handleSelectTab('database')}
@@ -1313,90 +1414,11 @@ function AppContent() {
             </div>
           )}
 
-        {/* Non-Destructive Quick Account & Voucher Shortcuts Bar */}
-        {!isSalesInvoiceTab &&
-          !isPurchaseInvoiceTab &&
-          (hasPermission('accounts') || hasPermission('ledgers') || hasPermission('payments')) && (
-          <div className="bg-slate-900 border-b border-slate-800 px-3 py-1 flex items-center gap-1.5 overflow-x-auto shrink-0 print:hidden">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 mr-1 shrink-0">
-              Quick Shortcuts:
-            </span>
-            <button
-              type="button"
-              onClick={() => setQuickShortcut('customer-ledger')}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-            >
-              <Users2 className="w-3 h-3 text-emerald-400" />
-              Customer Ledger
-            </button>
-            <button
-              type="button"
-              onClick={() => setQuickShortcut('supplier-ledger')}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-            >
-              <Building2 className="w-3 h-3 text-teal-400" />
-              Supplier Ledger
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('cash-book-unified')}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-            >
-              <Wallet className="w-3 h-3 text-amber-400" />
-              Cash Book
-            </button>
-            <button
-              type="button"
-              onClick={() => setQuickShortcut('bank-ledger')}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-            >
-              <CreditCard className="w-3 h-3 text-sky-400" />
-              Bank Book
-            </button>
-            {hasPermission('payments', 'create') && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setQuickShortcut('receive-payment')}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-                >
-                  <Banknote className="w-3 h-3 text-emerald-400" />
-                  Receive Payment
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setQuickShortcut('make-payment')}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-                >
-                  <Banknote className="w-3 h-3 text-rose-400" />
-                  Make Payment
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setQuickShortcut('journal-voucher')}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-                >
-                  <FileSpreadsheet className="w-3 h-3 text-purple-400" />
-                  Journal Voucher
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={() => setQuickShortcut('advance-tax-details')}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer"
-            >
-              <Percent className="w-3 h-3 text-amber-300" />
-              Advance Tax Details
-            </button>
-          </div>
-        )}
-
         <main
           className={`flex-1 min-h-0 ${
             isFullScreenInvoice
-              ? 'p-0 m-0 w-full h-full overflow-hidden flex flex-col bg-slate-100'
-              : 'overflow-y-auto p-4 lg:p-5'
+              ? 'p-0 m-0 w-full h-full overflow-hidden flex flex-col bg-[var(--app-canvas)]'
+              : 'overflow-y-auto p-4 lg:p-5 bg-[var(--app-canvas)]'
           }`}
         >
           {error && (
@@ -1447,13 +1469,15 @@ function AppContent() {
                 />
               )}
 
-              {/* EXECUTIVE DASHBOARD */}
-              {activeTab === 'dashboard' && (
-                <DashboardView
-                  onSelectTab={handleSelectTab}
-                  onOpenSalesInvoice={handleResumeFromRegister}
-                  onOpenPurchaseInvoice={handleOpenPurchaseFromLookup}
-                />
+              {/* EXECUTIVE DASHBOARD (Kept mounted once visited for instant menu switching) */}
+              {visitedTabs.has('dashboard') && (
+                <div className={activeTab === 'dashboard' ? 'block' : 'hidden'}>
+                  <DashboardView
+                    onSelectTab={handleSelectTab}
+                    onOpenSalesInvoice={handleResumeFromRegister}
+                    onOpenPurchaseInvoice={handleOpenPurchaseFromLookup}
+                  />
+                </div>
               )}
 
               {/* H. SYSTEM & SETTINGS — LOGS */}
@@ -1470,17 +1494,65 @@ function AppContent() {
                     onDraftItemsStateChange={setHasUnsavedInvoiceItems}
                     onNavigateToSalesReturn={() => handleSelectTab('sales-return')}
                     onNavigateToSalesHistory={() => handleSelectTab('sales-register')}
+                    onOpenPurchase={
+                      hasPermission('purchases') ? () => handleSelectTab('purchases') : undefined
+                    }
                     onBackToDashboard={handleCloseFullScreenInvoice}
+                    enableHandCarry={Number(settings?.enable_hand_carry ?? 0) === 1}
                   />
                 </div>
               )}
 
-              {activeTab === 'sales-register' && (
-                <SalesRegisterView
-                  mode="register"
-                  onEditInvoice={handleResumeFromRegister}
-                  onResumeInvoice={handleResumeFromRegister}
-                />
+              {visitedTabs.has('sales-register') && (
+                <div className={activeTab === 'sales-register' ? 'block' : 'hidden'}>
+                  <SalesRegisterView
+                    mode="register"
+                    onEditInvoice={handleResumeFromRegister}
+                    onResumeInvoice={handleResumeFromRegister}
+                  />
+                </div>
+              )}
+
+              {visitedTabs.has('sales-hand-carry') &&
+                Number(settings?.enable_hand_carry ?? 0) === 1 && (
+                  <div className={activeTab === 'sales-hand-carry' ? 'block' : 'hidden'}>
+                    <HandCarryRegisterView />
+                  </div>
+                )}
+              {activeTab === 'sales-hand-carry' &&
+                Number(settings?.enable_hand_carry ?? 0) !== 1 && (
+                  <div className="bg-white rounded-xl border border-slate-200 p-6 max-w-xl mx-auto mt-8 text-center space-y-3 shadow-xs">
+                    <h2 className="text-base font-bold text-slate-900">
+                      Hand Carry Management is Turned Off
+                    </h2>
+                    <p className="text-xs text-slate-600">
+                      Enable &ldquo;Hand Carry Management (Sales)&rdquo; in Main Store Settings to
+                      assign Hand Carry invoices and manage settlements. All existing records remain
+                      safely preserved.
+                    </p>
+                    <div className="flex items-center justify-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTab('system-settings')}
+                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Open Store Settings
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTab('sales-register')}
+                        className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+                      >
+                        Back to Sales History
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+              {visitedTabs.has('sales-availability') && (
+                <div className={activeTab === 'sales-availability' ? 'block' : 'hidden'}>
+                  <AvailabilityInvoicesView />
+                </div>
               )}
 
               {activeTab === 'sales-lookup' && (
@@ -1495,11 +1567,13 @@ function AppContent() {
                 <SalesRegisterView mode="held_or_draft" onResumeInvoice={handleResumeFromRegister} />
               )}
 
-              {(activeTab === 'sales-return' || activeTab === 'sale-returns') && (
-                <SalesReturnView initialMode="entry" />
+              {(visitedTabs.has('sales-return') ||
+                visitedTabs.has('sale-returns') ||
+                visitedTabs.has('sales-return-register')) && (
+                <div className={isSalesReturnTab ? 'block' : 'hidden'}>
+                  <SalesReturnView initialMode={lastSalesReturnMode} />
+                </div>
               )}
-
-              {activeTab === 'sales-return-register' && <SalesReturnView initialMode="register" />}
 
               {/* SALESMAN & DELIVERYMAN */}
               {activeTab === 'staff-salesmen' && (
@@ -1515,8 +1589,11 @@ function AppContent() {
                 <StaffAndDeliveryWorkspaceView initialTab="deliveries" />
               )}
 
-              {/* B. PARTY & ACCOUNTS + E. FINANCIAL MANAGEMENT */}
-              {(isCashBookTab || cashbookReturnTab !== null) && (
+              {/* B. PARTY & ACCOUNTS + E. FINANCIAL MANAGEMENT (Keep CashBook mounted once visited) */}
+              {(visitedTabs.has('cash-book-unified') ||
+                visitedTabs.has('cash-book-Daily') ||
+                isCashBookTab ||
+                cashbookReturnTab !== null) && (
                 <div className={isCashBookTab ? 'block' : 'hidden'}>
                   <CashBookModuleView
                     isActive={isCashBookTab}
@@ -1532,50 +1609,97 @@ function AppContent() {
               {(activeTab === 'coa-hierarchy' || activeTab === 'account-groups') && (
                 <ChartOfAccountsView />
               )}
-              {activeTab === 'local-udhar-register' && (
-                <LocalUdharRegisterView
-                  onOpenCashBook={() => handleSelectTab('cash-book-unified')}
-                />
+              {visitedTabs.has('local-udhar-register') && (
+                <div className={activeTab === 'local-udhar-register' ? 'block' : 'hidden'}>
+                  <LocalUdharRegisterView
+                    onOpenCashBook={() => handleSelectTab('cash-book-unified')}
+                  />
+                </div>
               )}
               {activeTab === 'committee-management' && <CommitteeManagementView />}
               {activeTab === 'loans-investments-management' && <LoansInvestmentsManagementView />}
-              {activeTab === 'cheque-management' && <ChequeManagementView />}
-              {(activeTab === 'ledger-customer' || activeTab === 'party-ledger') && (
-                <LedgersWorkspaceView
-                  initialTab="customer"
-                  initialAccountId={
-                    ledgerPreselect?.tab === 'customer' ? ledgerPreselect.accountId : null
+              {visitedTabs.has('cheque-management') && (
+                <div className={activeTab === 'cheque-management' ? 'block' : 'hidden'}>
+                  <ChequeManagementView />
+                </div>
+              )}
+              {/* LEDGERS & ACCOUNTS MASTER (Kept mounted in separate slots once visited for instant switching) */}
+              {(visitedTabs.has('ledger-customer') || visitedTabs.has('party-ledger')) && (
+                <div
+                  className={
+                    activeTab === 'ledger-customer' || activeTab === 'party-ledger'
+                      ? 'block'
+                      : 'hidden'
                   }
-                  preselectSeq={ledgerPreselect?.seq || 0}
-                  onBackToCashbook={cashbookReturnTab ? handleBackToCashbook : undefined}
-                />
+                >
+                  <LedgersWorkspaceView
+                    initialTab="customer"
+                    initialAccountId={
+                      ledgerPreselect?.tab === 'customer' ? ledgerPreselect.accountId : null
+                    }
+                    preselectSeq={ledgerPreselect?.seq || 0}
+                    onBackToCashbook={cashbookReturnTab ? handleBackToCashbook : undefined}
+                  />
+                </div>
               )}
-              {activeTab === 'ledger-supplier' && (
-                <LedgersWorkspaceView
-                  initialTab="supplier"
-                  initialAccountId={
-                    ledgerPreselect?.tab === 'supplier' ? ledgerPreselect.accountId : null
+              {visitedTabs.has('ledger-supplier') && (
+                <div className={activeTab === 'ledger-supplier' ? 'block' : 'hidden'}>
+                  <LedgersWorkspaceView
+                    initialTab="supplier"
+                    initialAccountId={
+                      ledgerPreselect?.tab === 'supplier' ? ledgerPreselect.accountId : null
+                    }
+                    preselectSeq={ledgerPreselect?.seq || 0}
+                    onBackToCashbook={cashbookReturnTab ? handleBackToCashbook : undefined}
+                  />
+                </div>
+              )}
+              {(visitedTabs.has('ledger-general') || visitedTabs.has('general-ledger')) && (
+                <div
+                  className={
+                    activeTab === 'ledger-general' || activeTab === 'general-ledger'
+                      ? 'block'
+                      : 'hidden'
                   }
-                  preselectSeq={ledgerPreselect?.seq || 0}
-                  onBackToCashbook={cashbookReturnTab ? handleBackToCashbook : undefined}
-                />
+                >
+                  <LedgersWorkspaceView initialTab="general" />
+                </div>
               )}
-              {(activeTab === 'ledger-general' || activeTab === 'general-ledger') && (
-                <LedgersWorkspaceView initialTab="general" />
+              {(visitedTabs.has('ledger-cash') || visitedTabs.has('cash-book')) && (
+                <div
+                  className={
+                    activeTab === 'ledger-cash' || activeTab === 'cash-book' ? 'block' : 'hidden'
+                  }
+                >
+                  <LedgersWorkspaceView initialTab="cash-book" />
+                </div>
               )}
-              {(activeTab === 'ledger-cash' || activeTab === 'cash-book') && (
-                <LedgersWorkspaceView initialTab="cash-book" />
-              )}
-              {(activeTab === 'ledger-bank' || activeTab === 'bank-ledger') && (
-                <LedgersWorkspaceView initialTab="bank-book" />
+              {(visitedTabs.has('ledger-bank') || visitedTabs.has('bank-ledger')) && (
+                <div
+                  className={
+                    activeTab === 'ledger-bank' || activeTab === 'bank-ledger' ? 'block' : 'hidden'
+                  }
+                >
+                  <LedgersWorkspaceView initialTab="bank-book" />
+                </div>
               )}
               {(activeTab === 'ledger-statement' || activeTab === 'account-statement') && (
                 <AccountLedgersView ledgerType="statement" />
               )}
-              {(activeTab === 'accounts' ||
-                activeTab === 'accounts-master' ||
-                activeTab === 'party-master') && (
-                <AccountsMasterView initialLedgerView="all" />
+              {(visitedTabs.has('accounts') ||
+                visitedTabs.has('accounts-master') ||
+                visitedTabs.has('party-master')) && (
+                <div
+                  className={
+                    activeTab === 'accounts' ||
+                    activeTab === 'accounts-master' ||
+                    activeTab === 'party-master'
+                      ? 'block'
+                      : 'hidden'
+                  }
+                >
+                  <AccountsMasterView initialLedgerView="all" />
+                </div>
               )}
               {activeTab === 'party-customers' && (
                 <AccountsMasterView initialLedgerView="customer" initialHierarchyMode={false} />
@@ -1584,37 +1708,33 @@ function AppContent() {
                 <AccountsMasterView initialLedgerView="supplier" initialHierarchyMode={false} />
               )}
 
-              {/* VOUCHERS & PAYMENTS */}
-              {(activeTab === 'voucher-crv' || activeTab === 'receipt-voucher') && (
-                <VoucherManagementView initialVoucherType="CRV" />
-              )}
-              {(activeTab === 'voucher-cpv' || activeTab === 'payment-voucher') && (
-                <VoucherManagementView initialVoucherType="CPV" />
-              )}
-              {(activeTab === 'voucher-brv' || activeTab === 'bank-receipt') && (
-                <VoucherManagementView initialVoucherType="BRV" />
-              )}
-              {(activeTab === 'voucher-bpv' || activeTab === 'bank-payment') && (
-                <VoucherManagementView initialVoucherType="BPV" />
-              )}
-              {(activeTab === 'voucher-jv' || activeTab === 'journal-voucher') && (
-                <VoucherManagementView initialVoucherType="JV" />
-              )}
-              {(activeTab === 'voucher-cv' || activeTab === 'contra-voucher') && (
-                <VoucherManagementView initialVoucherType="CV" />
+              {/* VOUCHERS & PAYMENTS (Kept mounted once visited to preserve in-progress drafts) */}
+              {(visitedTabs.has('voucher-crv') ||
+                visitedTabs.has('receipt-voucher') ||
+                visitedTabs.has('voucher-cpv') ||
+                visitedTabs.has('payment-voucher') ||
+                visitedTabs.has('voucher-brv') ||
+                visitedTabs.has('bank-receipt') ||
+                visitedTabs.has('voucher-bpv') ||
+                visitedTabs.has('bank-payment') ||
+                visitedTabs.has('voucher-jv') ||
+                visitedTabs.has('journal-voucher') ||
+                visitedTabs.has('voucher-cv') ||
+                visitedTabs.has('contra-voucher')) && (
+                <div className={isVoucherTab ? 'block' : 'hidden'}>
+                  <VoucherManagementView initialVoucherType={lastVoucherType} />
+                </div>
               )}
 
-              {activeTab === 'payment-receive' && (
-                <PaymentsWorkspaceView initialVoucherType="receive_payment" />
-              )}
-              {(activeTab === 'payment-customer-receipt' || activeTab === 'recovery-sheet') && (
-                <PaymentsWorkspaceView initialVoucherType="customer_receipt" />
-              )}
-              {(activeTab === 'payment-cash' || activeTab === 'supplier-payments') && (
-                <PaymentsWorkspaceView initialVoucherType="cash_payment" />
-              )}
-              {activeTab === 'payment-bank' && (
-                <PaymentsWorkspaceView initialVoucherType="bank_payment" />
+              {(visitedTabs.has('payment-receive') ||
+                visitedTabs.has('payment-customer-receipt') ||
+                visitedTabs.has('recovery-sheet') ||
+                visitedTabs.has('payment-cash') ||
+                visitedTabs.has('supplier-payments') ||
+                visitedTabs.has('payment-bank')) && (
+                <div className={isPaymentTab ? 'block' : 'hidden'}>
+                  <PaymentsWorkspaceView initialVoucherType={lastPaymentType} />
+                </div>
               )}
 
               {/* TAX & ADVANCE MANAGEMENT */}
@@ -1713,19 +1833,31 @@ function AppContent() {
               )}
 
               {/* A. ITEM MANAGEMENT & D. PURCHASE MANAGEMENT */}
-              {(activeTab === 'items' ||
-                activeTab === 'items-master' ||
-                activeTab === 'item-categories' ||
-                activeTab === 'item-groups' ||
-                activeTab === 'item-search') && (
-                <ItemsMasterView
-                  initialOpenImport={false}
-                  onOpenVariants={(it) => {
-                    setVariantManagerItemId(it.id);
-                    handleSelectTab('item-variants');
-                  }}
-                  onNavigateToBarcodeGenerator={() => handleSelectTab('item-barcode-generator')}
-                />
+              {(visitedTabs.has('items') ||
+                visitedTabs.has('items-master') ||
+                visitedTabs.has('item-categories') ||
+                visitedTabs.has('item-groups') ||
+                visitedTabs.has('item-search')) && (
+                <div
+                  className={
+                    activeTab === 'items' ||
+                    activeTab === 'items-master' ||
+                    activeTab === 'item-categories' ||
+                    activeTab === 'item-groups' ||
+                    activeTab === 'item-search'
+                      ? 'block'
+                      : 'hidden'
+                  }
+                >
+                  <ItemsMasterView
+                    initialOpenImport={false}
+                    onOpenVariants={(it) => {
+                      setVariantManagerItemId(it.id);
+                      handleSelectTab('item-variants');
+                    }}
+                    onNavigateToBarcodeGenerator={() => handleSelectTab('item-barcode-generator')}
+                  />
+                </div>
               )}
 
               {activeTab === 'item-barcode-generator' && (
@@ -1766,12 +1898,15 @@ function AppContent() {
                 <TradeDealsAndPartyDiscountsWorkspace initialTab="offer-reports" />
               )}
 
-              {/* SUPPLY & DISTRIBUTION MANAGEMENT SYSTEM */}
-              {activeTab.startsWith('supply-') && (
-                <SupplyDistributionWorkspace
-                  initialView={activeTab as SupplySubView}
-                  onNavigate={(view) => setActiveTab(view as NavTabId)}
-                />
+              {/* SUPPLY & DISTRIBUTION MANAGEMENT SYSTEM (Kept mounted once visited) */}
+              {hasVisitedSupply && (
+                <div className={activeTab.startsWith('supply-') ? 'block' : 'hidden'}>
+                  <SupplyDistributionWorkspace
+                    initialView={lastSupplyView}
+                    onNavigate={(view) => setActiveTab(view as NavTabId)}
+                    onOpenMobileApp={() => setActiveTab('mobile-booking-app')}
+                  />
+                </div>
               )}
 
               {/* SALESMAN MOBILE BOOKING PWA */}
@@ -1787,21 +1922,28 @@ function AppContent() {
                     initialSubTab="new-invoice"
                     resumePurchaseId={resumePurchaseId}
                     onClearResume={() => setResumePurchaseId(null)}
+                    onOpenSales={
+                      hasPermission('sales') ? () => handleSelectTab('sales-new') : undefined
+                    }
                     onBackToDashboard={handleCloseFullScreenInvoice}
                   />
                 </div>
               )}
-              {(activeTab === 'purchase-returns' || activeTab === 'purchases-return') && (
-                <PurchasesWorkspaceView
-                  initialSubTab="purchase-return"
-                  onBackToDashboard={handleCloseFullScreenInvoice}
-                />
+              {(visitedTabs.has('purchase-returns') || visitedTabs.has('purchases-return')) && (
+                <div className={isPurchaseReturnTab ? 'block' : 'hidden'}>
+                  <PurchasesWorkspaceView
+                    initialSubTab="purchase-return"
+                    onBackToDashboard={handleCloseFullScreenInvoice}
+                  />
+                </div>
               )}
-              {activeTab === 'purchase-history' && (
-                <PurchasesWorkspaceView
-                  initialSubTab="register"
-                  onBackToDashboard={handleCloseFullScreenInvoice}
-                />
+              {visitedTabs.has('purchase-history') && (
+                <div className={activeTab === 'purchase-history' ? 'block' : 'hidden'}>
+                  <PurchasesWorkspaceView
+                    initialSubTab="register"
+                    onBackToDashboard={handleCloseFullScreenInvoice}
+                  />
+                </div>
               )}
               {activeTab === 'purchase-lookup' && (
                 <InvoiceLookupView
@@ -1825,12 +1967,14 @@ function AppContent() {
                 />
               )}
 
-              {/* F. INVENTORY & WAREHOUSE */}
-              {mappedInventorySubTab && (
-                <InventoryWorkspaceView
-                  initialSubTab={mappedInventorySubTab as any}
-                  onSubTabChange={(tab) => setActiveTab(tab as any)}
-                />
+              {/* F. INVENTORY & WAREHOUSE (Kept mounted once visited) */}
+              {(mappedInventorySubTab || lastInventorySubTab) && (
+                <div className={mappedInventorySubTab ? 'block' : 'hidden'}>
+                  <InventoryWorkspaceView
+                    initialSubTab={(mappedInventorySubTab || lastInventorySubTab) as any}
+                    onSubTabChange={(tab) => setActiveTab(tab as any)}
+                  />
+                </div>
               )}
 
               {/* H. SYSTEM & SETTINGS */}
@@ -1838,9 +1982,9 @@ function AppContent() {
                 activeTab === 'company-settings' ||
                 activeTab === 'printer-setup') && (
                 <SystemSettingsView
-                  key="system-settings"
+                  key={`system-settings-${settingsOpenSeq}`}
                   settings={settings}
-                  initialSubTab="store-printing"
+                  initialSubTab={settingsSubTabOverride || 'store-printing'}
                   hasUnsavedInvoiceItems={hasUnsavedInvoiceItems}
                   onOperatingModeChanged={(st) => setOperatingModeStatus(st)}
                   onSettingsUpdated={(updated) => setSettings(updated)}
@@ -1935,6 +2079,7 @@ function AppContent() {
 
 export default function App() {
   useEffect(() => {
+    initAppTheme();
     return initGlobalDateInputFormatting();
   }, []);
 

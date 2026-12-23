@@ -9,15 +9,19 @@
     <meta property="og:description" content="Professional Medical Store Invoice and Inventory Management System for Abrar Medical Store, Pakistan." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#065f46" />
+    <meta name="theme-color" content="#0b6b4f" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="manifest" id="app-pwa-manifest" href="/manifest.json" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
     <link
       href="https://fonts.googleapis.com/css2?family=Noto+Naskh+Arabic:wght@400;600;700&family=Noto+Nastaliq+Urdu:wght@400;600;700&display=swap"
       rel="stylesheet"
@@ -25,18 +29,47 @@
       onload="this.media='all'"
     />
     <script>
-      // Dynamically adjust title & manifest when opened on /salesman standalone PWA route
+      // Restore saved app theme CSS variables before first paint to prevent flash
+      (function () {
+        try {
+          var themeId = localStorage.getItem('ams_app_theme');
+          if (themeId) {
+            document.documentElement.dataset.theme = themeId;
+          }
+          var rawVars = localStorage.getItem('ams_app_theme_vars');
+          if (rawVars) {
+            var vars = JSON.parse(rawVars);
+            if (vars && typeof vars === 'object') {
+              var keys = Object.keys(vars);
+              for (var i = 0; i < keys.length; i++) {
+                var k = keys[i];
+                if (k.indexOf('--app-') === 0 && typeof vars[k] === 'string') {
+                  document.documentElement.style.setProperty(k, vars[k]);
+                }
+              }
+              if (vars['--app-primary']) {
+                var m = document.querySelector('meta[name="theme-color"]');
+                if (m) m.setAttribute('content', vars['--app-primary']);
+              }
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script>
+      // Dynamically adjust title, manifest & initial splash branding when opened on /salesman standalone PWA route
       (function () {
         try {
           var isSalesmanRoute =
             window.location.pathname.indexOf('/salesman') === 0 ||
             window.location.search.indexOf('app=salesman') !== -1;
           if (isSalesmanRoute) {
-            document.title = 'AMS Salesman Booking App - Abrar Medical Store';
+            document.title = 'AMS Booking - Salesman Field App';
             var manifestEl = document.getElementById('app-pwa-manifest');
             if (manifestEl) {
               manifestEl.setAttribute('href', '/salesman-manifest.json');
             }
+            window.__AMS_IS_SALESMAN_ROUTE = true;
           }
         } catch (e) {}
       })();
@@ -110,17 +143,25 @@
       })();
     </script>
   </head>
-  <body style="margin:0;background:#020617;">
+  <body style="margin:0;background:var(--app-canvas,#f2f6f5);">
     <div id="root">
-      <div style="min-height:100vh;width:100vw;background:#020617;color:#f8fafc;display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:24px;box-sizing:border-box;">
-        <div style="max-width:420px;width:100%;background:#0f172a;border:1px solid #1e293b;border-radius:20px;padding:32px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.5);">
-          <div style="width:56px;height:56px;border-radius:16px;background:linear-gradient(135deg,#059669,#14b8a6);display:inline-flex;align-items:center;justify-content:center;font-weight:900;font-size:26px;color:#ffffff;margin-bottom:14px;">A</div>
-          <h1 style="margin:0;font-size:18px;font-weight:800;letter-spacing:0.04em;text-transform:uppercase;color:#ffffff;">Abrar Medical Store</h1>
-          <p style="margin:6px 0 18px;font-size:12px;color:#94a3b8;">Starting Pharmacy ERP &amp; Local Offline Database Engine...</p>
-          <div style="height:4px;width:100%;background:#1e293b;border-radius:999px;overflow:hidden;">
-            <div style="height:100%;width:45%;background:#10b981;border-radius:999px;"></div>
+      <div style="min-height:100vh;width:100vw;background:var(--app-canvas,#f2f6f5);color:var(--app-text,#0d211b);display:flex;align-items:center;justify-content:center;font-family:'Plus Jakarta Sans',system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:24px;box-sizing:border-box;">
+        <div style="max-width:420px;width:100%;background:var(--app-surface,#ffffff);border:1px solid var(--app-border,#dce5e2);border-radius:20px;padding:32px;text-align:center;box-shadow:0 20px 50px -20px rgba(13,33,27,0.12);">
+          <div style="width:56px;height:56px;border-radius:16px;background:linear-gradient(135deg,var(--app-primary,#0b6b4f),var(--app-primary-2,#0f766e));display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:26px;color:#ffffff;margin-bottom:14px;">A</div>
+          <h1 id="ams-splash-title" style="margin:0;font-size:18px;font-weight:800;letter-spacing:0.03em;text-transform:uppercase;color:var(--app-text,#0d211b);">Abrar Medical Store</h1>
+          <p id="ams-splash-subtitle" style="margin:6px 0 18px;font-size:12px;color:var(--app-text-muted,#47615a);">Starting Pharmacy ERP &amp; Local Offline Database Engine...</p>
+          <div style="height:4px;width:100%;background:var(--app-primary-soft,#eaf5f1);border-radius:999px;overflow:hidden;">
+            <div style="height:100%;width:45%;background:var(--app-primary,#0b6b4f);border-radius:999px;"></div>
           </div>
         </div>
+        <script>
+          if (window.__AMS_IS_SALESMAN_ROUTE) {
+            var st = document.getElementById('ams-splash-title');
+            var ss = document.getElementById('ams-splash-subtitle');
+            if (st) st.textContent = 'AMS Booking App';
+            if (ss) ss.textContent = 'Loading Offline-First Salesman Field Booking App...';
+          }
+        </script>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>

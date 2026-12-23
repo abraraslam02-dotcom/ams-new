@@ -26,6 +26,7 @@ import {
 } from '../services/ledgerIntegrityService.ts';
 import {
   calculateLineTax,
+  calculateLineTaxBreakdown,
   calculateSequentialLineDiscount,
   clampDiscountPercent,
   resolveItemTaxConfig,
@@ -843,268 +844,329 @@ purchasesRouter.get('/returns/:id', (req: Request, res: Response) => {
   }
 });
 
-/**
- * POST /api/purchases/returns
- * Confirm and post a Purchase Return (Debit Note):
- * - Validates original purchase invoice and line eligible quantities (prevents returning > purchased)
- * - Reduces correct batch stock in inventory
- * - Records GST & Advance Tax adjustments
- * - Posts balanced Double-Entry accounting entries
- * - Updates supplier payable balance
- */
-purchasesRouter.post('/returns', (req: Request, res: Response) => {
-  try {
-    const db = getDatabase();
-    const {
-      debit_note_number,
-      return_date,
-      original_purchase_id,
-      supplier_account_id,
-      settlement_mode = 'Account Adjustment',
-      settlement_account_id = null,
-      return_reason = 'Damaged / Near-Expiry Return',
-      items = [],
-    } = req.body;
+function executePurchaseReturn(
+  db: ReturnType<typeof getDatabase>,
+  body: Record<string, any>,
+  existingReturnId?: number
+): {
+  createdReturnId: number;
+  createdReturn: Record<string, unknown>;
+  createdItems: Array<Record<string, unknown>>;
+  status: 'draft' | 'completed';
+} {
+  const {
+    debit_note_number,
+    return_date,
+    original_purchase_id,
+    supplier_account_id,
+    settlement_mode = 'Account Adjustment',
+    settlement_account_id = null,
+    return_reason = 'Damaged / Near-Expiry Return',
+    items = [],
+    status: rawStatus = 'completed',
+  } = body;
 
-    if (!original_purchase_id) {
-      return res.status(400).json({
-        success: false,
-        error: 'Original Purchase Invoice must be selected for a Purchase Return.',
-      });
+  const targetStatus: 'draft' | 'completed' =
+    String(rawStatus || 'completed').trim().toLowerCase() === 'draft' ? 'draft' : 'completed';
+
+  let existingReturnRow: Record<string, any> | undefined;
+  if (existingReturnId && existingReturnId > 0) {
+    existingReturnRow = db
+      .prepare('SELECT * FROM purchase_returns WHERE id = ?')
+      .get(existingReturnId) as Record<string, any> | undefined;
+    if (!existingReturnRow) {
+      throw new Error('Purchase Return draft not found.');
     }
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: 'At least one item with return quantity > 0 is required.',
-      });
+    if (String(existingReturnRow.status || '').toLowerCase() !== 'draft') {
+      throw new Error('Only unposted Draft Purchase Returns can be edited or posted.');
     }
-    if (!return_reason || String(return_reason).trim().length === 0) {
-      return res.status(400).json({
-        success: false,
-        error: 'Return Reason is required.',
-      });
+  }
+
+  const effectiveOrigPurchaseId = original_purchase_id ?? existingReturnRow?.original_purchase_id;
+  if (!effectiveOrigPurchaseId) {
+    throw new Error('Original Purchase Invoice must be selected for a Purchase Return.');
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('At least one item with return quantity > 0 is required.');
+  }
+  if (!return_reason || String(return_reason).trim().length === 0) {
+    throw new Error('Return Reason is required.');
+  }
+
+  const targetReturnDate = String(return_date || existingReturnRow?.return_date || getPakistanDateISO()).slice(0, 10);
+  assertPeriodOpen(targetReturnDate, 'record a purchase return');
+
+  const origPurchase = db
+    .prepare('SELECT * FROM purchases WHERE id = ?')
+    .get(parseInt(String(effectiveOrigPurchaseId), 10)) as Record<string, any> | undefined;
+
+  if (!origPurchase) {
+    throw new Error('Original Purchase Invoice not found.');
+  }
+  if (origPurchase.status === 'cancelled') {
+    throw new Error('Cannot return items against a cancelled Purchase Invoice.');
+  }
+
+  const supplierId = supplier_account_id
+    ? parseInt(String(supplier_account_id), 10)
+    : Number(origPurchase.supplier_account_id);
+
+  if (supplierId !== Number(origPurchase.supplier_account_id)) {
+    throw new Error('Selected Supplier does not match the Supplier on the original Purchase Invoice.');
+  }
+
+  let createdReturnId = existingReturnId ? Number(existingReturnId) : 0;
+
+  const executeReturn = db.transaction(() => {
+    const year = new Date().getFullYear();
+    let dnNumber = debit_note_number
+      ? String(debit_note_number).trim()
+      : existingReturnRow?.debit_note_number
+      ? String(existingReturnRow.debit_note_number).trim()
+      : '';
+    const lastRet = db
+      .prepare('SELECT id FROM purchase_returns ORDER BY id DESC LIMIT 1')
+      .get() as { id: number } | undefined;
+    let retSeq = (lastRet?.id || 0) + 1;
+    if (!dnNumber) {
+      dnNumber = `PRN-${year}-${String(retSeq).padStart(4, '0')}`;
+    }
+    while (
+      existingReturnId
+        ? db
+            .prepare('SELECT id FROM purchase_returns WHERE UPPER(TRIM(debit_note_number)) = UPPER(TRIM(?)) AND id != ?')
+            .get(dnNumber, existingReturnId)
+        : db
+            .prepare('SELECT id FROM purchase_returns WHERE UPPER(TRIM(debit_note_number)) = UPPER(TRIM(?))')
+            .get(dnNumber)
+    ) {
+      dnNumber = `PRN-${year}-${String(retSeq).padStart(4, '0')}`;
+      retSeq++;
     }
 
-    const targetReturnDate = String(return_date || getPakistanDateISO()).slice(0, 10);
-    assertPeriodOpen(targetReturnDate, 'record a purchase return');
+    let grossReturnTotal = 0;
+    let returnDiscountTotal = 0;
+    let taxableReturnTotal = 0;
+    let gstAdjustmentTotal = 0;
+    let advanceTaxAdjustmentTotal = 0;
 
-    const origPurchase = db
-      .prepare('SELECT * FROM purchases WHERE id = ?')
-      .get(parseInt(String(original_purchase_id), 10)) as Record<string, any> | undefined;
+    const invoiceAdvTaxRate = round2(origPurchase.advance_tax_rate || 0);
+    const invoiceAdvTaxBasis = String(origPurchase.advance_tax_basis || 'taxable_plus_gst');
+    const origGrossAfterItemDisc = round2(
+      Number(origPurchase.gross_total || 0) - Number(origPurchase.item_discount_amount || 0)
+    );
+    const origInvDiscRatio =
+      origGrossAfterItemDisc > 0
+        ? Number(origPurchase.invoice_discount_amount || 0) / origGrossAfterItemDisc
+        : 0;
 
-    if (!origPurchase) {
-      return res.status(404).json({
-        success: false,
-        error: 'Original Purchase Invoice not found.',
-      });
-    }
-    if (origPurchase.status === 'cancelled') {
-      return res.status(400).json({
-        success: false,
-        error: 'Cannot return items against a cancelled Purchase Invoice.',
-      });
-    }
+    const preparedLines: Array<Record<string, any>> = [];
 
-    const supplierId = supplier_account_id
-      ? parseInt(String(supplier_account_id), 10)
-      : Number(origPurchase.supplier_account_id);
+    for (const line of items) {
+      const retQty = round2(line.return_quantity);
+      if (retQty <= 0) continue;
 
-    if (supplierId !== Number(origPurchase.supplier_account_id)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Selected Supplier does not match the Supplier on the original Purchase Invoice.',
-      });
-    }
+      const origItemId = parseInt(String(line.original_purchase_item_id), 10);
+      const origItem = db
+        .prepare('SELECT * FROM purchase_items WHERE id = ? AND purchase_id = ?')
+        .get(origItemId, origPurchase.id) as Record<string, any> | undefined;
 
-    let createdReturnId = 0;
-
-    const executeReturn = db.transaction(() => {
-      // Determine debit note number (auto-advance if blank or already exists)
-      const year = new Date().getFullYear();
-      let dnNumber = debit_note_number ? String(debit_note_number).trim() : '';
-      const lastRet = db
-        .prepare('SELECT id FROM purchase_returns ORDER BY id DESC LIMIT 1')
-        .get() as { id: number } | undefined;
-      let retSeq = (lastRet?.id || 0) + 1;
-      if (!dnNumber) {
-        dnNumber = `PRN-${year}-${String(retSeq).padStart(4, '0')}`;
+      if (!origItem) {
+        throw new Error(`Original purchase item line (ID: ${origItemId}) not found on invoice ${origPurchase.bill_number}.`);
       }
-      while (
-        db
-          .prepare('SELECT id FROM purchase_returns WHERE UPPER(TRIM(debit_note_number)) = UPPER(TRIM(?))')
-          .get(dnNumber)
-      ) {
-        dnNumber = `PRN-${year}-${String(retSeq).padStart(4, '0')}`;
-        retSeq++;
+
+      const purchasedQty = round2(origItem.quantity);
+      const alreadyReturnedQty = round2(origItem.returned_quantity || 0);
+      const eligibleQty = round2(purchasedQty - alreadyReturnedQty);
+
+      if (retQty > eligibleQty) {
+        throw new Error(
+          `Cannot return ${retQty} of "${origItem.item_name}" (Batch: ${origItem.batch_number}). Purchased: ${purchasedQty}, Already Returned: ${alreadyReturnedQty}, Maximum Eligible Return: ${eligibleQty}.`
+        );
       }
 
-      let grossReturnTotal = 0;
-      let returnDiscountTotal = 0;
-      let taxableReturnTotal = 0;
-      let gstAdjustmentTotal = 0;
-      let advanceTaxAdjustmentTotal = 0;
+      const origVariantKey = origItem.variant_id ? Number(origItem.variant_id) : 0;
+      let batchRow = origItem.inventory_id
+        ? (db
+            .prepare('SELECT * FROM inventory WHERE id = ?')
+            .get(origItem.inventory_id) as Record<string, any> | undefined)
+        : undefined;
+      if (!batchRow) {
+        batchRow = db
+          .prepare(
+            'SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND batch_number = ?'
+          )
+          .get(origItem.item_id, origVariantKey, origItem.batch_number) as Record<string, any> | undefined;
+      }
 
-      const invoiceAdvTaxRate = round2(origPurchase.advance_tax_rate || 0);
-      const invoiceAdvTaxBasis = String(origPurchase.advance_tax_basis || 'taxable_plus_gst');
-      // Invoice-level discount ratio on original purchase (if invoice discount was applied)
-      const origGrossAfterItemDisc = round2(
-        Number(origPurchase.gross_total || 0) - Number(origPurchase.item_discount_amount || 0)
+      if (targetStatus === 'completed' && (!batchRow || round2(batchRow.current_pack_qty) < retQty)) {
+        const avail = batchRow ? round2(batchRow.current_pack_qty) : 0;
+        throw new Error(
+          `Insufficient batch stock for "${origItem.item_name}${origItem.variant_name ? ` (${origItem.variant_name})` : ''}" (Batch: ${origItem.batch_number}). Available in batch: ${avail}, Requested return: ${retQty}.`
+        );
+      }
+
+      const returnRate =
+        line.debit_unit_rate !== undefined ? round2(line.debit_unit_rate) : round2(origItem.purchase_rate);
+      const origSeq = resolveLineSequentialDiscounts(origItem, returnRate);
+      const hasRetD12 = line.discount_1_percent !== undefined || line.discount_2_percent !== undefined;
+      const retD1 = hasRetD12
+        ? clampDiscountPercent(line.discount_1_percent ?? 0)
+        : line.discount_percent !== undefined
+          ? clampDiscountPercent(line.discount_percent)
+          : origSeq.discount_1_percent;
+      const retD2 = hasRetD12
+        ? clampDiscountPercent(line.discount_2_percent ?? 0)
+        : line.discount_percent !== undefined
+          ? 0
+          : origSeq.discount_2_percent;
+      const origTaxCfg = resolveItemTaxConfig({
+        tax_mode: line.tax_mode !== undefined ? line.tax_mode : origItem.tax_mode,
+        tax_type: line.tax_type !== undefined ? line.tax_type : origItem.tax_type,
+        tax_value:
+          line.tax_value !== undefined
+            ? line.tax_value
+            : line.tax_percent !== undefined
+              ? line.tax_percent
+              : (origItem.tax_value ?? origItem.tax_percent ?? 0),
+        tax_percent: line.tax_percent !== undefined ? line.tax_percent : origItem.tax_percent,
+        further_tax_percent:
+          line.further_tax_percent !== undefined
+            ? line.further_tax_percent
+            : (origItem.further_tax_percent ?? 0),
+      });
+      const gstPct = origTaxCfg.tax_percent;
+      const lineAdvTaxRate =
+        line.advance_tax_rate !== undefined ? round2(line.advance_tax_rate) : invoiceAdvTaxRate;
+
+      const parsedPack = parsePacking(origItem.packing);
+      const lineGross = round2(retQty * returnRate);
+      const retSeq = calculateSequentialLineDiscount({
+        originalRate: returnRate,
+        grossAmount: lineGross,
+        discount1Percent: retD1,
+        discount2Percent: retD2,
+      });
+      const disc1Pct = retSeq.discount_1_percent;
+      const disc2Pct = retSeq.discount_2_percent;
+      const netRate = retSeq.net_rate;
+      const discPct = retSeq.effective_discount_percent;
+      const lineItemDisc = retSeq.discount_amount;
+      const lineAfterItemDisc = round2(lineGross - lineItemDisc);
+      const lineProratedInvDisc = round2(lineAfterItemDisc * origInvDiscRatio);
+      const lineTotalDisc = round2(lineItemDisc + Math.max(0, lineProratedInvDisc));
+      const lineTaxable = round2(lineGross - lineTotalDisc);
+      const retTaxBreakdown = calculateLineTaxBreakdown({
+        grossAmount: lineGross,
+        quantity: retQty,
+        bonusQuantity: 0,
+        looseQuantity: 0,
+        unitsPerPack: parsedPack.unitsPerPack,
+        discountAmount: lineTotalDisc,
+        retailPrice: Number(origItem.mrp_rate || 0),
+        purchasePrice: returnRate,
+        taxMode: origTaxCfg.tax_mode,
+        taxType: origTaxCfg.tax_type,
+        taxValue: origTaxCfg.tax_value,
+        taxPercent: origTaxCfg.tax_percent,
+        furtherTaxPercent: origTaxCfg.further_tax_percent,
+      });
+      const lineGst = retTaxBreakdown.salesTax;
+
+      let lineAdvBase = round2(lineTaxable + lineGst);
+      if (invoiceAdvTaxBasis === 'taxable_amount') {
+        lineAdvBase = lineTaxable;
+      } else if (invoiceAdvTaxBasis === 'gross_amount') {
+        lineAdvBase = lineGross;
+      }
+      const lineAdvTax = round2(lineAdvBase * (lineAdvTaxRate / 100));
+      const lineNetTotal = round2(lineGross + lineGst - lineTotalDisc + lineAdvTax);
+
+      const returnUnits = round2(retQty * parsedPack.unitsPerPack);
+
+      grossReturnTotal = round2(grossReturnTotal + lineGross);
+      returnDiscountTotal = round2(returnDiscountTotal + lineTotalDisc);
+      taxableReturnTotal = round2(taxableReturnTotal + lineTaxable);
+      gstAdjustmentTotal = round2(gstAdjustmentTotal + lineGst);
+      advanceTaxAdjustmentTotal = round2(advanceTaxAdjustmentTotal + lineAdvTax);
+
+      preparedLines.push({
+        origItem,
+        batchRow: batchRow || { id: origItem.inventory_id || null, current_pack_qty: 0, returned_qty: 0, expiry_date: origItem.expiry_date },
+        retQty,
+        returnUnits,
+        returnRate,
+        disc1Pct,
+        disc2Pct,
+        netRate,
+        discPct,
+        lineTotalDisc,
+        lineTaxable,
+        taxMode: origTaxCfg.tax_mode,
+        taxBaseAmount: retTaxBreakdown.taxBase,
+        furtherTaxPercent: origTaxCfg.further_tax_percent,
+        furtherTaxAmount: retTaxBreakdown.furtherTax,
+        gstPct,
+        lineGst,
+        lineAdvTaxRate,
+        lineAdvTax,
+        lineNetTotal,
+        lineReason: line.return_reason ? String(line.return_reason).trim() : String(return_reason).trim(),
+      });
+    }
+
+    if (preparedLines.length === 0) {
+      throw new Error('No valid return items with quantity > 0 were provided.');
+    }
+
+    const totalDebitAmount = round2(
+      taxableReturnTotal + gstAdjustmentTotal + advanceTaxAdjustmentTotal
+    );
+
+    if (createdReturnId > 0) {
+      db.prepare(`
+        UPDATE purchase_returns
+        SET debit_note_number = ?,
+            return_date = ?,
+            original_purchase_id = ?,
+            original_bill_number = ?,
+            supplier_account_id = ?,
+            supplier_filer_status = ?,
+            gross_return_amount = ?,
+            return_discount_amount = ?,
+            taxable_return_amount = ?,
+            gst_adjustment_amount = ?,
+            advance_tax_rate = ?,
+            advance_tax_adjustment_amount = ?,
+            total_debit_amount = ?,
+            settlement_mode = ?,
+            settlement_account_id = ?,
+            return_reason = ?,
+            status = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(
+        dnNumber,
+        targetReturnDate,
+        origPurchase.id,
+        origPurchase.bill_number,
+        supplierId,
+        origPurchase.supplier_filer_status || 'Filer',
+        grossReturnTotal,
+        returnDiscountTotal,
+        taxableReturnTotal,
+        gstAdjustmentTotal,
+        invoiceAdvTaxRate,
+        advanceTaxAdjustmentTotal,
+        totalDebitAmount,
+        settlement_mode,
+        settlement_account_id ? parseInt(String(settlement_account_id), 10) : null,
+        String(return_reason).trim(),
+        targetStatus,
+        createdReturnId
       );
-      const origInvDiscRatio =
-        origGrossAfterItemDisc > 0
-          ? Number(origPurchase.invoice_discount_amount || 0) / origGrossAfterItemDisc
-          : 0;
-
-      const preparedLines: Array<Record<string, any>> = [];
-
-      for (const line of items) {
-        const retQty = round2(line.return_quantity);
-        if (retQty <= 0) continue;
-
-        const origItemId = parseInt(String(line.original_purchase_item_id), 10);
-        const origItem = db
-          .prepare('SELECT * FROM purchase_items WHERE id = ? AND purchase_id = ?')
-          .get(origItemId, origPurchase.id) as Record<string, any> | undefined;
-
-        if (!origItem) {
-          throw new Error(`Original purchase item line (ID: ${origItemId}) not found on invoice ${origPurchase.bill_number}.`);
-        }
-
-        const purchasedQty = round2(origItem.quantity);
-        const alreadyReturnedQty = round2(origItem.returned_quantity || 0);
-        const eligibleQty = round2(purchasedQty - alreadyReturnedQty);
-
-        if (retQty > eligibleQty) {
-          throw new Error(
-            `Cannot return ${retQty} of "${origItem.item_name}" (Batch: ${origItem.batch_number}). Purchased: ${purchasedQty}, Already Returned: ${alreadyReturnedQty}, Maximum Eligible Return: ${eligibleQty}.`
-          );
-        }
-
-        // Verify batch stock availability in inventory (variant-isolated)
-        const origVariantKey = origItem.variant_id ? Number(origItem.variant_id) : 0;
-        let batchRow = origItem.inventory_id
-          ? (db
-              .prepare('SELECT * FROM inventory WHERE id = ?')
-              .get(origItem.inventory_id) as Record<string, any> | undefined)
-          : undefined;
-        if (!batchRow) {
-          batchRow = db
-            .prepare(
-              'SELECT * FROM inventory WHERE item_id = ? AND COALESCE(variant_key, 0) = ? AND batch_number = ?'
-            )
-            .get(origItem.item_id, origVariantKey, origItem.batch_number) as Record<string, any> | undefined;
-        }
-
-        if (!batchRow || round2(batchRow.current_pack_qty) < retQty) {
-          const avail = batchRow ? round2(batchRow.current_pack_qty) : 0;
-          throw new Error(
-            `Insufficient batch stock for "${origItem.item_name}${origItem.variant_name ? ` (${origItem.variant_name})` : ''}" (Batch: ${origItem.batch_number}). Available in batch: ${avail}, Requested return: ${retQty}.`
-          );
-        }
-
-        const returnRate =
-          line.debit_unit_rate !== undefined ? round2(line.debit_unit_rate) : round2(origItem.purchase_rate);
-        const origSeq = resolveLineSequentialDiscounts(origItem, returnRate);
-        const hasRetD12 = line.discount_1_percent !== undefined || line.discount_2_percent !== undefined;
-        const retD1 = hasRetD12
-          ? clampDiscountPercent(line.discount_1_percent ?? 0)
-          : line.discount_percent !== undefined
-            ? clampDiscountPercent(line.discount_percent)
-            : origSeq.discount_1_percent;
-        const retD2 = hasRetD12
-          ? clampDiscountPercent(line.discount_2_percent ?? 0)
-          : line.discount_percent !== undefined
-            ? 0
-            : origSeq.discount_2_percent;
-        const origTaxCfg = resolveItemTaxConfig({
-          tax_type: line.tax_type !== undefined ? line.tax_type : origItem.tax_type,
-          tax_value:
-            line.tax_value !== undefined
-              ? line.tax_value
-              : line.tax_percent !== undefined
-                ? line.tax_percent
-                : (origItem.tax_value ?? origItem.tax_percent ?? 0),
-          tax_percent: line.tax_percent !== undefined ? line.tax_percent : origItem.tax_percent,
-        });
-        const gstPct = origTaxCfg.tax_percent;
-        const lineAdvTaxRate =
-          line.advance_tax_rate !== undefined ? round2(line.advance_tax_rate) : invoiceAdvTaxRate;
-
-        const parsedPack = parsePacking(origItem.packing);
-        const lineGross = round2(retQty * returnRate);
-        const retSeq = calculateSequentialLineDiscount({
-          originalRate: returnRate,
-          grossAmount: lineGross,
-          discount1Percent: retD1,
-          discount2Percent: retD2,
-        });
-        const disc1Pct = retSeq.discount_1_percent;
-        const disc2Pct = retSeq.discount_2_percent;
-        const netRate = retSeq.net_rate;
-        const discPct = retSeq.effective_discount_percent;
-        const lineItemDisc = retSeq.discount_amount;
-        const lineAfterItemDisc = round2(lineGross - lineItemDisc);
-        const lineProratedInvDisc = round2(lineAfterItemDisc * origInvDiscRatio);
-        const lineTotalDisc = round2(lineItemDisc + Math.max(0, lineProratedInvDisc));
-        const lineTaxable = round2(lineGross - lineTotalDisc);
-        // CRITICAL TAX RULE: Tax is ALWAYS calculated on ORIGINAL lineGross BEFORE discounts
-        const lineGst = calculateLineTax({
-          grossAmount: lineGross,
-          quantity: retQty,
-          looseQuantity: 0,
-          unitsPerPack: parsedPack.unitsPerPack,
-          taxType: origTaxCfg.tax_type,
-          taxValue: origTaxCfg.tax_value,
-          taxPercent: origTaxCfg.tax_percent,
-        });
-
-        let lineAdvBase = round2(lineTaxable + lineGst);
-        if (invoiceAdvTaxBasis === 'taxable_amount') {
-          lineAdvBase = lineTaxable;
-        } else if (invoiceAdvTaxBasis === 'gross_amount') {
-          lineAdvBase = lineGross;
-        }
-        const lineAdvTax = round2(lineAdvBase * (lineAdvTaxRate / 100));
-        const lineNetTotal = round2(lineGross + lineGst - lineTotalDisc + lineAdvTax);
-
-        const returnUnits = round2(retQty * parsedPack.unitsPerPack);
-
-        grossReturnTotal = round2(grossReturnTotal + lineGross);
-        returnDiscountTotal = round2(returnDiscountTotal + lineTotalDisc);
-        taxableReturnTotal = round2(taxableReturnTotal + lineTaxable);
-        gstAdjustmentTotal = round2(gstAdjustmentTotal + lineGst);
-        advanceTaxAdjustmentTotal = round2(advanceTaxAdjustmentTotal + lineAdvTax);
-
-        preparedLines.push({
-          origItem,
-          batchRow,
-          retQty,
-          returnUnits,
-          returnRate,
-          disc1Pct,
-          disc2Pct,
-          netRate,
-          discPct,
-          lineTotalDisc,
-          lineTaxable,
-          gstPct,
-          lineGst,
-          lineAdvTaxRate,
-          lineAdvTax,
-          lineNetTotal,
-          lineReason: line.return_reason ? String(line.return_reason).trim() : String(return_reason).trim(),
-        });
-      }
-
-      if (preparedLines.length === 0) {
-        throw new Error('No valid return items with quantity > 0 were provided.');
-      }
-
-      const totalDebitAmount = round2(
-        taxableReturnTotal + gstAdjustmentTotal + advanceTaxAdjustmentTotal
-      );
-
-      // 1. Insert Purchase Return Header
+      db.prepare('DELETE FROM purchase_return_items WHERE purchase_return_id = ?').run(createdReturnId);
+    } else {
       const insertRetResult = db
         .prepare(`
           INSERT INTO purchase_returns (
@@ -1114,11 +1176,11 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
             gst_adjustment_amount, advance_tax_rate, advance_tax_adjustment_amount,
             total_debit_amount, settlement_mode, settlement_account_id,
             return_reason, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed')
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           dnNumber,
-          return_date || getPakistanDateISO(),
+          targetReturnDate,
           origPurchase.id,
           origPurchase.bill_number,
           supplierId,
@@ -1132,68 +1194,71 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
           totalDebitAmount,
           settlement_mode,
           settlement_account_id ? parseInt(String(settlement_account_id), 10) : null,
-          String(return_reason).trim()
+          String(return_reason).trim(),
+          targetStatus
         );
-
       createdReturnId = Number(insertRetResult.lastInsertRowid);
+    }
 
-      // 2. Insert Purchase Return Items, update purchase_items.returned_quantity, and reduce batch stock
-      const insertRetItemStmt = db.prepare(`
-        INSERT INTO purchase_return_items (
-          purchase_return_id, original_purchase_item_id, item_id, inventory_id,
-          variant_id, variant_code, variant_name,
-          item_code, company_name, item_name, packing, units_per_pack,
-          batch_number, manufacturing_date, expiry_date,
-          purchased_quantity, return_quantity, return_units,
-          debit_unit_rate, discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount,
-          taxable_amount, tax_percent, gst_amount,
-          advance_tax_rate, advance_tax_amount, line_total, return_reason
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+    const insertRetItemStmt = db.prepare(`
+      INSERT INTO purchase_return_items (
+        purchase_return_id, original_purchase_item_id, item_id, inventory_id,
+        variant_id, variant_code, variant_name,
+        item_code, company_name, item_name, packing, units_per_pack,
+        batch_number, manufacturing_date, expiry_date,
+        purchased_quantity, return_quantity, return_units,
+        debit_unit_rate, discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount,
+        taxable_amount, tax_mode, tax_base_amount, further_tax_percent, further_tax_amount, tax_percent, gst_amount,
+        advance_tax_rate, advance_tax_amount, line_total, return_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
 
-      for (const pl of preparedLines) {
-        insertRetItemStmt.run(
-          createdReturnId,
-          pl.origItem.id,
-          pl.origItem.item_id,
-          pl.batchRow.id,
-          pl.origItem.variant_id || null,
-          pl.origItem.variant_code || null,
-          pl.origItem.variant_name || null,
-          pl.origItem.item_code,
-          pl.origItem.company_name,
-          pl.origItem.item_name,
-          pl.origItem.packing,
-          pl.origItem.units_per_pack,
-          pl.origItem.batch_number,
-          pl.origItem.manufacturing_date,
-          pl.origItem.expiry_date,
-          pl.origItem.quantity,
-          pl.retQty,
-          pl.returnUnits,
-          pl.returnRate,
-          pl.disc1Pct,
-          pl.disc2Pct,
-          pl.netRate,
-          pl.discPct,
-          pl.lineTotalDisc,
-          pl.lineTaxable,
-          pl.gstPct,
-          pl.lineGst,
-          pl.lineAdvTaxRate,
-          pl.lineAdvTax,
-          pl.lineNetTotal,
-          pl.lineReason
-        );
+    for (const pl of preparedLines) {
+      insertRetItemStmt.run(
+        createdReturnId,
+        pl.origItem.id,
+        pl.origItem.item_id,
+        pl.batchRow.id,
+        pl.origItem.variant_id || null,
+        pl.origItem.variant_code || null,
+        pl.origItem.variant_name || null,
+        pl.origItem.item_code,
+        pl.origItem.company_name,
+        pl.origItem.item_name,
+        pl.origItem.packing,
+        pl.origItem.units_per_pack,
+        pl.origItem.batch_number,
+        pl.origItem.manufacturing_date,
+        pl.origItem.expiry_date,
+        pl.origItem.quantity,
+        pl.retQty,
+        pl.returnUnits,
+        pl.returnRate,
+        pl.disc1Pct,
+        pl.disc2Pct,
+        pl.netRate,
+        pl.discPct,
+        pl.lineTotalDisc,
+        pl.lineTaxable,
+        pl.taxMode,
+        pl.taxBaseAmount,
+        pl.furtherTaxPercent,
+        pl.furtherTaxAmount,
+        pl.gstPct,
+        pl.lineGst,
+        pl.lineAdvTaxRate,
+        pl.lineAdvTax,
+        pl.lineNetTotal,
+        pl.lineReason
+      );
 
-        // Update returned_quantity on original purchase item
+      if (targetStatus === 'completed') {
         db.prepare(`
           UPDATE purchase_items
           SET returned_quantity = ROUND(returned_quantity + ?, 2)
           WHERE id = ?
         `).run(pl.retQty, pl.origItem.id);
 
-        // Reduce batch stock in inventory
         const parsedPack = parsePacking(pl.origItem.packing);
         const newPackQty = round2(Number(pl.batchRow.current_pack_qty) - pl.retQty);
         const newReturnedQty = round2(Number(pl.batchRow.returned_qty || 0) + pl.retQty);
@@ -1221,8 +1286,9 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
           pl.batchRow.id
         );
       }
+    }
 
-      // 3. Post Balanced Double-Entry Accounting Entries for Purchase Return
+    if (targetStatus === 'completed') {
       const purchaseReturnAccId = getSystemAccountId('PUR-5002');
       const inventoryAssetAccId = getSystemAccountId('INV-1030');
       const gstAccId = getSystemAccountId('TAX-1045');
@@ -1247,7 +1313,6 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
         narration: string;
       }> = [];
 
-      // Debit Supplier Payable (reduces liability to supplier)
       jeLines.push({
         account_id: supplierId,
         ledger_type: 'supplier',
@@ -1256,7 +1321,6 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
         narration: `Purchase Return ${dnNumber} against Invoice ${origPurchase.bill_number} (${return_reason})`,
       });
 
-      // Credit Purchase Return Account & Reduce Inventory Asset (INV-1030)
       if (taxableReturnTotal > 0) {
         jeLines.push({
           account_id: purchaseReturnAccId,
@@ -1281,7 +1345,6 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
         });
       }
 
-      // Credit GST / Input Tax Adjustable
       if (gstAdjustmentTotal > 0) {
         jeLines.push({
           account_id: gstAccId,
@@ -1292,7 +1355,6 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
         });
       }
 
-      // Credit Advance Tax Receivable
       if (advanceTaxAdjustmentTotal > 0) {
         jeLines.push({
           account_id: advTaxAccId,
@@ -1303,7 +1365,6 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
         });
       }
 
-      // If Cash Refund or Bank Refund received immediately
       if (refundCashOrBankAccId && totalDebitAmount > 0) {
         jeLines.push({
           account_id: refundCashOrBankAccId,
@@ -1338,7 +1399,7 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
         `)
         .run(
           jeNumber,
-          return_date || getPakistanDateISO(),
+          targetReturnDate,
           createdReturnId,
           `Purchase Return Debit Note ${dnNumber} (Ref Bill: ${origPurchase.bill_number})`,
           sumDr,
@@ -1361,40 +1422,171 @@ purchasesRouter.post('/returns', (req: Request, res: Response) => {
 
       db.prepare('UPDATE purchase_returns SET journal_entry_id = ? WHERE id = ?').run(jeId, createdReturnId);
 
-      // Recalculate all touched account balances
       touchedAccounts.forEach((accId) => recalculateAccountBalance(accId));
-    });
+    }
+  });
 
-    executeReturn();
+  executeReturn();
 
-    const createdReturn = db
-      .prepare(`
-        SELECT pr.*, a.account_name as supplier_name, a.account_code as supplier_code
-        FROM purchase_returns pr
-        INNER JOIN accounts a ON a.id = pr.supplier_account_id
-        WHERE pr.id = ?
-      `)
-      .get(createdReturnId) as Record<string, unknown>;
+  const createdReturn = db
+    .prepare(`
+      SELECT pr.*, a.account_name as supplier_name, a.account_code as supplier_code
+      FROM purchase_returns pr
+      INNER JOIN accounts a ON a.id = pr.supplier_account_id
+      WHERE pr.id = ?
+    `)
+    .get(createdReturnId) as Record<string, unknown>;
 
-    const createdItems = db
-      .prepare('SELECT * FROM purchase_return_items WHERE purchase_return_id = ?')
-      .all(createdReturnId);
+  const createdItems = db
+    .prepare('SELECT * FROM purchase_return_items WHERE purchase_return_id = ?')
+    .all(createdReturnId) as Array<Record<string, unknown>>;
 
-    flagAffectedSnapshotsForBackdatedDate(
-      String(createdReturn?.return_date || ''),
-      'Purchase Return',
-      `Debit Note ${createdReturn?.debit_note_number} (Rs. ${createdReturn?.total_debit_amount})`,
-      'purchase_returns',
-      createdReturnId,
-      Number(createdReturn?.total_debit_amount || 0),
-      req.user?.username || 'System'
-    );
+  return { createdReturnId, createdReturn, createdItems, status: targetStatus };
+}
+
+/**
+ * POST /api/purchases/returns
+ * Create Purchase Return (Draft or Completed/Posted)
+ */
+purchasesRouter.post('/returns', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const result = executePurchaseReturn(db, req.body || {});
+
+    if (result.status === 'completed') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(result.createdReturn?.return_date || ''),
+        'Purchase Return',
+        `Debit Note ${result.createdReturn?.debit_note_number} (Rs. ${result.createdReturn?.total_debit_amount})`,
+        'purchase_returns',
+        result.createdReturnId,
+        Number(result.createdReturn?.total_debit_amount || 0),
+        req.user?.username || 'System'
+      );
+    }
 
     return res.status(201).json({
       success: true,
-      message: 'Purchase Return confirmed. Batch stock reduced and supplier ledger updated.',
-      purchaseReturn: createdReturn,
-      items: createdItems,
+      message:
+        result.status === 'draft'
+          ? 'Purchase Return saved as Draft. Stock and supplier ledger will only update when posted.'
+          : 'Purchase Return confirmed. Batch stock reduced and supplier ledger updated.',
+      purchaseReturn: result.createdReturn,
+      items: result.createdItems,
+    });
+  } catch (error: unknown) {
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+purchasesRouter.put('/returns/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Purchase Return ID.' });
+    }
+    const result = executePurchaseReturn(db, req.body || {}, id);
+
+    if (result.status === 'completed') {
+      flagAffectedSnapshotsForBackdatedDate(
+        String(result.createdReturn?.return_date || ''),
+        'Purchase Return',
+        `Debit Note ${result.createdReturn?.debit_note_number} (Rs. ${result.createdReturn?.total_debit_amount})`,
+        'purchase_returns',
+        result.createdReturnId,
+        Number(result.createdReturn?.total_debit_amount || 0),
+        req.user?.username || 'System'
+      );
+    }
+
+    return res.json({
+      success: true,
+      message:
+        result.status === 'draft'
+          ? 'Purchase Return draft updated.'
+          : 'Purchase Return posted. Batch stock reduced and supplier ledger updated.',
+      purchaseReturn: result.createdReturn,
+      items: result.createdItems,
+    });
+  } catch (error: unknown) {
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+purchasesRouter.post('/returns/:id/post', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Purchase Return ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM purchase_returns WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Purchase Return not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Purchase Returns can be posted.' });
+    }
+
+    const body = req.body && Array.isArray(req.body.items) && req.body.items.length > 0
+      ? { ...req.body, status: 'completed' }
+      : {
+          ...existing,
+          ...(req.body || {}),
+          status: 'completed',
+          items: db.prepare('SELECT * FROM purchase_return_items WHERE purchase_return_id = ? ORDER BY id ASC').all(id),
+        };
+
+    const result = executePurchaseReturn(db, body, id);
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(result.createdReturn?.return_date || ''),
+      'Purchase Return',
+      `Debit Note ${result.createdReturn?.debit_note_number} (Rs. ${result.createdReturn?.total_debit_amount})`,
+      'purchase_returns',
+      result.createdReturnId,
+      Number(result.createdReturn?.total_debit_amount || 0),
+      req.user?.username || 'System'
+    );
+
+    return res.json({
+      success: true,
+      message: 'Purchase Return posted. Batch stock reduced and supplier ledger updated.',
+      purchaseReturn: result.createdReturn,
+      items: result.createdItems,
+    });
+  } catch (error: unknown) {
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
+
+purchasesRouter.delete('/returns/:id', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: 'Invalid Purchase Return ID.' });
+    }
+    const existing = db.prepare('SELECT * FROM purchase_returns WHERE id = ?').get(id) as Record<string, any> | undefined;
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Purchase Return not found.' });
+    }
+    if (String(existing.status || '').toLowerCase() !== 'draft') {
+      return res.status(400).json({ success: false, error: 'Only unposted Draft Purchase Returns can be deleted.' });
+    }
+
+    db.transaction(() => {
+      db.prepare('DELETE FROM purchase_return_items WHERE purchase_return_id = ?').run(id);
+      db.prepare('DELETE FROM purchase_returns WHERE id = ?').run(id);
+    })();
+
+    return res.json({
+      success: true,
+      message: `Purchase Return draft ${existing.debit_note_number} deleted.`,
     });
   } catch (error: unknown) {
     const errorMsg = error instanceof Error ? error.message : String(error);
@@ -1618,7 +1810,7 @@ purchasesRouter.get('/reports/:reportType', (req: Request, res: Response) => {
               (SELECT COUNT(*) FROM purchases p WHERE p.supplier_account_id = a.id AND p.status = 'completed') as total_bills,
               (SELECT COUNT(*) FROM purchase_returns pr WHERE pr.supplier_account_id = a.id AND pr.status = 'completed') as total_returns
             FROM accounts a
-            WHERE a.account_group IN ('Supplier', 'Customer & Supplier')
+            WHERE a.account_group IN ('Supplier', 'Suppliers', 'Customer & Supplier')
               AND a.is_system_account = 0
               ${supplierId && supplierId !== 'all' ? 'AND a.id = ?' : ''}
             ORDER BY net_payable_balance DESC, a.account_name ASC
@@ -1812,8 +2004,8 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
           a.phone as supplier_phone,
           a.address as supplier_address,
           payAcc.account_name as payment_account_name,
-          (SELECT COUNT(*) FROM purchase_items pi WHERE pi.purchase_id = p.id) as item_count,
-          (SELECT COALESCE(SUM(pi.quantity + pi.bonus_quantity), 0) FROM purchase_items pi WHERE pi.purchase_id = p.id) as total_packs
+          0 as item_count,
+          0 as total_packs
         FROM purchases p
         LEFT JOIN accounts a ON a.id = p.supplier_account_id
         LEFT JOIN accounts payAcc ON payAcc.id = p.payment_account_id
@@ -1824,38 +2016,72 @@ purchasesRouter.get('/', (req: Request, res: Response) => {
       .all(...params, limitNum, offset) as Array<Record<string, unknown>>;
 
     const shouldIncludeItems = String(includeItems).trim().toLowerCase() !== 'false';
-    if (purchases.length > 0 && shouldIncludeItems) {
+    if (purchases.length > 0) {
       const purchaseIds = purchases.map((p) => Number(p.id));
       const placeholders = purchaseIds.map(() => '?').join(',');
-      const allPurchaseItems = db
-        .prepare(`
-          SELECT
-            pi.*,
-            COALESCE(NULLIF(TRIM(pi.company_name), ''), i.company_name, '') as company_name,
-            COALESCE(NULLIF(TRIM(pi.item_name), ''), i.item_name, '') as item_name,
-            COALESCE(NULLIF(TRIM(pi.item_code), ''), i.item_code, '') as item_code,
-            COALESCE(NULLIF(TRIM(pi.variant_code), ''), iv.variant_code, NULL) as variant_code,
-            COALESCE(NULLIF(TRIM(pi.variant_name), ''), iv.variant_name, NULL) as variant_name,
-            COALESCE(NULLIF(TRIM(iv.thumbnail_url), ''), NULLIF(TRIM(iv.image_url), ''), i.thumbnail_url, i.image_url, '') as thumbnail_url
-          FROM purchase_items pi
-          LEFT JOIN items i ON pi.item_id = i.id
-          LEFT JOIN item_variants iv ON iv.id = pi.variant_id
-          WHERE pi.purchase_id IN (${placeholders})
-          ORDER BY pi.purchase_id DESC, pi.id ASC
-        `)
-        .all(...purchaseIds) as Array<Record<string, unknown>>;
+      if (shouldIncludeItems) {
+        const allPurchaseItems = db
+          .prepare(`
+            SELECT
+              pi.*,
+              COALESCE(NULLIF(TRIM(pi.company_name), ''), i.company_name, '') as company_name,
+              COALESCE(NULLIF(TRIM(pi.item_name), ''), i.item_name, '') as item_name,
+              COALESCE(NULLIF(TRIM(pi.item_code), ''), i.item_code, '') as item_code,
+              COALESCE(NULLIF(TRIM(pi.variant_code), ''), iv.variant_code, NULL) as variant_code,
+              COALESCE(NULLIF(TRIM(pi.variant_name), ''), iv.variant_name, NULL) as variant_name,
+              COALESCE(NULLIF(TRIM(iv.thumbnail_url), ''), NULLIF(TRIM(iv.image_url), ''), i.thumbnail_url, i.image_url, '') as thumbnail_url
+            FROM purchase_items pi
+            LEFT JOIN items i ON pi.item_id = i.id
+            LEFT JOIN item_variants iv ON iv.id = pi.variant_id
+            WHERE pi.purchase_id IN (${placeholders})
+            ORDER BY pi.purchase_id DESC, pi.id ASC
+          `)
+          .all(...purchaseIds) as Array<Record<string, unknown>>;
 
-      const itemsByPurchaseId = new Map<number, Array<Record<string, unknown>>>();
-      for (const item of allPurchaseItems) {
-        const pid = Number(item.purchase_id);
-        if (!itemsByPurchaseId.has(pid)) {
-          itemsByPurchaseId.set(pid, []);
+        const itemsByPurchaseId = new Map<number, Array<Record<string, unknown>>>();
+        const countByPurchaseId = new Map<number, number>();
+        const packsByPurchaseId = new Map<number, number>();
+        for (const item of allPurchaseItems) {
+          const pid = Number(item.purchase_id);
+          if (!itemsByPurchaseId.has(pid)) {
+            itemsByPurchaseId.set(pid, []);
+          }
+          itemsByPurchaseId.get(pid)!.push(item);
+          countByPurchaseId.set(pid, (countByPurchaseId.get(pid) || 0) + 1);
+          packsByPurchaseId.set(
+            pid,
+            (packsByPurchaseId.get(pid) || 0) +
+              (Number(item.quantity || 0) + Number(item.bonus_quantity || 0))
+          );
         }
-        itemsByPurchaseId.get(pid)!.push(item);
-      }
 
-      for (const p of purchases) {
-        p.items = itemsByPurchaseId.get(Number(p.id)) || [];
+        for (const p of purchases) {
+          const pid = Number(p.id);
+          p.items = itemsByPurchaseId.get(pid) || [];
+          p.item_count = countByPurchaseId.get(pid) || 0;
+          p.total_packs = packsByPurchaseId.get(pid) || 0;
+        }
+      } else {
+        const aggRows = db
+          .prepare(`
+            SELECT
+              purchase_id,
+              COUNT(*) as item_count,
+              COALESCE(SUM(quantity + bonus_quantity), 0) as total_packs
+            FROM purchase_items
+            WHERE purchase_id IN (${placeholders})
+            GROUP BY purchase_id
+          `)
+          .all(...purchaseIds) as Array<{ purchase_id: number; item_count: number; total_packs: number }>;
+        const aggById = new Map<number, { item_count: number; total_packs: number }>();
+        for (const row of aggRows) {
+          aggById.set(Number(row.purchase_id), row);
+        }
+        for (const p of purchases) {
+          const agg = aggById.get(Number(p.id));
+          p.item_count = agg ? Number(agg.item_count || 0) : 0;
+          p.total_packs = agg ? Number(agg.total_packs || 0) : 0;
+        }
       }
     }
 
@@ -2285,14 +2511,18 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
       : Number(dbItem.retail_price);
     const defaultTaxCfg = useVariantCustomPricing
       ? resolveItemTaxConfig({
+          tax_mode: dbVariant?.tax_mode ?? dbItem.tax_mode,
           tax_type: dbVariant?.tax_type ?? dbItem.tax_type,
           tax_value: dbVariant?.tax_value ?? dbVariant?.tax_percent ?? dbItem.tax_value ?? dbItem.tax_percent ?? 0,
           tax_percent: dbVariant?.tax_percent ?? dbItem.tax_percent ?? 0,
+          further_tax_percent: dbVariant?.further_tax_percent ?? dbItem.further_tax_percent ?? 0,
         })
       : resolveItemTaxConfig({
+          tax_mode: dbItem.tax_mode,
           tax_type: dbItem.tax_type,
           tax_value: dbItem.tax_value ?? dbItem.tax_percent ?? 0,
           tax_percent: dbItem.tax_percent ?? 0,
+          further_tax_percent: dbItem.further_tax_percent ?? 0,
         });
 
     const purchaseRate = Math.max(0, round2(raw.purchase_rate ?? defaultPurchasePrice));
@@ -2311,6 +2541,7 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
     const d2Input = hasExplicitD12 ? clampDiscountPercent(raw.discount_2_percent ?? 0) : 0;
 
     const lineTaxCfg = resolveItemTaxConfig({
+      tax_mode: raw.tax_mode !== undefined ? raw.tax_mode : defaultTaxCfg.tax_mode,
       tax_type: raw.tax_type !== undefined ? raw.tax_type : defaultTaxCfg.tax_type,
       tax_value:
         raw.tax_value !== undefined
@@ -2319,10 +2550,16 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
             ? raw.tax_percent
             : defaultTaxCfg.tax_value,
       tax_percent: raw.tax_percent !== undefined ? raw.tax_percent : defaultTaxCfg.tax_percent,
+      further_tax_percent:
+        raw.further_tax_percent !== undefined
+          ? raw.further_tax_percent
+          : defaultTaxCfg.further_tax_percent,
     });
+    const taxMode = lineTaxCfg.tax_mode;
     const taxType = lineTaxCfg.tax_type;
     const taxValue = lineTaxCfg.tax_value;
     const taxPct = lineTaxCfg.tax_percent;
+    const furtherTaxPct = lineTaxCfg.further_tax_percent;
 
     const lineGross = round2(qty * purchaseRate + looseQty * looseRate);
     const seqDisc = calculateSequentialLineDiscount({
@@ -2377,9 +2614,11 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
       discPct,
       lineItemDisc,
       lineAfterItemDisc,
+      taxMode,
       taxType,
       taxValue,
       taxPct,
+      furtherTaxPct,
       updateMasterPurchasePrice: raw.update_master_purchase_price === true,
       updateMasterRetailPrice: raw.update_master_retail_price === true,
       masterRetailPrice:
@@ -2427,18 +2666,28 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
         allocatedTaxable = round2(allocatedTaxable + lineTaxable);
       }
     }
-    const lineTaxAmount = calculateLineTax({
+    const purBreakdown = calculateLineTaxBreakdown({
       grossAmount: line.lineGross,
       quantity: line.qty,
+      bonusQuantity: line.bonusQty,
       looseQuantity: line.looseQty,
       unitsPerPack: line.parsedPack.unitsPerPack,
+      discountAmount: line.lineItemDisc,
+      retailPrice: line.mrpRate || Number(line.dbVariant?.retail_price || line.dbItem.retail_price || 0),
+      tradePrice: Number(line.dbVariant?.trade_price || line.dbItem.trade_price || 0),
+      purchasePrice: line.purchaseRate || Number(line.dbVariant?.purchase_price || line.dbItem.purchase_price || 0),
+      taxMode: line.taxMode,
       taxType: line.taxType,
       taxValue: line.taxValue,
       taxPercent: line.taxPct,
+      furtherTaxPercent: line.furtherTaxPct,
     });
+    const lineTaxAmount = purBreakdown.salesTax;
     const lineNet = round2(line.lineGross + lineTaxAmount - line.lineItemDisc);
 
     line.lineTaxable = lineTaxable;
+    line.taxBaseAmount = purBreakdown.taxBase;
+    line.furtherTaxAmount = purBreakdown.furtherTax;
     line.lineTaxAmount = lineTaxAmount;
     line.lineNet = lineNet;
     gstTotal = round2(gstTotal + lineTaxAmount);
@@ -2515,16 +2764,13 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
   let finalBillNumber: string;
   let allocatedPermanentNow = false;
   if (existingPurchaseId && existingPurRow) {
-    const wasTempOrHeld = isTemporaryOrHeldInvoiceNumber(
-      existingPurRow.bill_number,
-      existingPurRow.status
-    );
-    if (wasTempOrHeld && targetStatus === 'completed') {
+    const hasTempNumber = isTemporaryOrHeldInvoiceNumber(existingPurRow.bill_number, null);
+    if (hasTempNumber && targetStatus === 'completed') {
       finalBillNumber = allocateNextInvoiceNumber('PURCHASE', invoiceDate, existingPurchaseId);
       bindInvoiceNumberRecordId(finalBillNumber, 'PURCHASE', existingPurchaseId);
       allocatedPermanentNow = true;
-    } else if (wasTempOrHeld && (targetStatus === 'held' || targetStatus === 'draft')) {
-      finalBillNumber = isTemporaryOrHeldInvoiceNumber(existingPurRow.bill_number, null)
+    } else if (hasTempNumber && (targetStatus === 'held' || targetStatus === 'draft')) {
+      finalBillNumber = String(existingPurRow.bill_number || '').trim()
         ? String(existingPurRow.bill_number)
         : generateTemporaryHeldInvoiceNumber(
             'PURCHASE',
@@ -2705,8 +2951,8 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
       quantity, bonus_quantity, pack_quantity, loose_quantity, loose_rate, total_units,
       purchase_rate, mrp_rate, gross_amount,
       discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount, taxable_amount,
-      tax_type, tax_value, tax_percent, tax_amount, line_total, returned_quantity, remarks
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      tax_mode, tax_type, tax_value, tax_percent, tax_base_amount, further_tax_percent, further_tax_amount, tax_amount, line_total, returned_quantity, remarks
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
   `);
 
   const insertItemWithIdStmt = db.prepare(`
@@ -2718,8 +2964,8 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
       quantity, bonus_quantity, pack_quantity, loose_quantity, loose_rate, total_units,
       purchase_rate, mrp_rate, gross_amount,
       discount_1_percent, discount_2_percent, net_rate, discount_percent, discount_amount, taxable_amount,
-      tax_type, tax_value, tax_percent, tax_amount, line_total, returned_quantity, remarks
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      tax_mode, tax_type, tax_value, tax_percent, tax_base_amount, further_tax_percent, further_tax_amount, tax_amount, line_total, returned_quantity, remarks
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
   `);
 
   for (const line of processedLines) {
@@ -3064,9 +3310,13 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
         line.discPct,
         line.lineItemDisc,
         line.lineTaxable,
+        line.taxMode,
         line.taxType,
         line.taxValue,
         line.taxPct,
+        line.taxBaseAmount,
+        line.furtherTaxPct,
+        line.furtherTaxAmount,
         line.lineTaxAmount,
         line.lineNet,
         line.remarks || ''
@@ -3102,9 +3352,13 @@ export function executePurchasePosting(payload: Record<string, any>, existingPur
         line.discPct,
         line.lineItemDisc,
         line.lineTaxable,
+        line.taxMode,
         line.taxType,
         line.taxValue,
         line.taxPct,
+        line.taxBaseAmount,
+        line.furtherTaxPct,
+        line.furtherTaxAmount,
         line.lineTaxAmount,
         line.lineNet,
         line.remarks || ''
@@ -3680,23 +3934,23 @@ purchasesRouter.put('/:id', (req: Request, res: Response) => {
       });
     }
 
+    const movingPostedToHold =
+      existingStatus === 'completed' && isHeldOrDraftStatus(req.body?.status);
+
     if (existingStatus === 'completed') {
-      if (isHeldOrDraftStatus(req.body?.status)) {
-        return res.status(400).json({
-          success: false,
-          error: 'A posted Purchase Invoice cannot be downgraded back to Hold or Draft. Use Purchase Return or Cancel instead.',
-        });
-      }
       const role = req.user?.role || '';
       if (role !== 'Super Admin' && role !== 'Administrator') {
         return res.status(403).json({
           success: false,
-          error:
-            'Posted purchase invoices cannot be edited by non-administrative staff. Please use Purchase Return or contact a Super Admin.',
+          error: movingPostedToHold
+            ? 'Posted purchase invoices cannot be moved to Hold by non-administrative staff. Please contact a Super Admin or Administrator.'
+            : 'Posted purchase invoices cannot be edited by non-administrative staff. Please use Purchase Return or contact a Super Admin.',
         });
       }
       triggerPreChangeBackupIfEnabled(
-        `Modify Posted Purchase Invoice ${existing.bill_number}`,
+        movingPostedToHold
+          ? `Hold Posted Purchase Invoice ${existing.bill_number}`
+          : `Modify Posted Purchase Invoice ${existing.bill_number}`,
         req.user?.username || 'Administrator'
       );
     }
@@ -3711,7 +3965,11 @@ purchasesRouter.put('/:id', (req: Request, res: Response) => {
 
     const username = req.user?.username || 'Super Admin';
     const editTx = db.transaction(() => {
-      reverseExistingPurchase(id, 'Invoice Edit & Re-posting', 'edit');
+      reverseExistingPurchase(
+        id,
+        movingPostedToHold ? 'Moved Posted Invoice to Hold' : 'Invoice Edit & Re-posting',
+        'edit'
+      );
       executePurchasePosting(req.body, id);
       db.prepare('UPDATE purchases SET updated_by = ?, client_request_id = COALESCE(?, client_request_id) WHERE id = ?').run(
         username,
@@ -3738,13 +3996,16 @@ purchasesRouter.put('/:id', (req: Request, res: Response) => {
     db.prepare(
       `
       INSERT INTO auth_audit_logs (user_id, username, action, status, ip_address, details)
-      VALUES (?, ?, 'PURCHASE_INVOICE_UPDATED', 'SUCCESS', ?, ?)
+      VALUES (?, ?, ?, 'SUCCESS', ?, ?)
     `
     ).run(
       req.user?.id || null,
       username,
+      movingPostedToHold ? 'PURCHASE_INVOICE_HELD' : 'PURCHASE_INVOICE_UPDATED',
       req.ip || '',
-      `Updated Purchase Invoice ${updated.bill_number} (Net: Rs. ${updated.net_total})`
+      movingPostedToHold
+        ? `Moved posted Purchase Invoice ${updated.bill_number} to Hold (Net: Rs. ${updated.net_total})`
+        : `Updated Purchase Invoice ${updated.bill_number} (Net: Rs. ${updated.net_total})`
     );
 
     const cloudSync = recordCloudMutationCommittedInRoute(res, 'PUT', `/api/purchases/${id}`, {
@@ -3753,11 +4014,13 @@ purchasesRouter.put('/:id', (req: Request, res: Response) => {
       clientTxId: reqClientId || String(updated.client_request_id || ''),
     });
 
-    if (String(updated.status || '').toLowerCase() === 'completed') {
+    if (String(updated.status || '').toLowerCase() === 'completed' || movingPostedToHold) {
       flagAffectedSnapshotsForBackdatedDate(
         String(updated.bill_date || ''),
-        'Purchase Invoice Edit',
-        `Edited Purchase ${updated.bill_number} (Rs. ${updated.net_total})`,
+        movingPostedToHold ? 'Purchase Invoice Hold' : 'Purchase Invoice Edit',
+        movingPostedToHold
+          ? `Held Posted Purchase ${updated.bill_number} (Rs. ${updated.net_total})`
+          : `Edited Purchase ${updated.bill_number} (Rs. ${updated.net_total})`,
         'purchases',
         id,
         Number(updated.net_total || 0),
@@ -3767,7 +4030,9 @@ purchasesRouter.put('/:id', (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      message: 'Purchase Invoice updated with formal double-entry reversal and re-posting.',
+      message: movingPostedToHold
+        ? `Purchase Invoice ${updated.bill_number} moved to Hold with full stock & ledger reversal.`
+        : 'Purchase Invoice updated with formal double-entry reversal and re-posting.',
       cloudSync,
       sync_status: cloudSync.status,
       purchase: { ...updated, sync_status: cloudSync.status },
@@ -3888,6 +4153,115 @@ function handleCancelOrDeletePurchase(req: Request, res: Response) {
     return res.status(400).json({ success: false, error: errorMsg });
   }
 }
+
+/**
+ * POST /api/purchases/:id/hold
+ * Directly moves a posted Purchase Invoice to Hold with full stock & double-entry ledger reversal.
+ */
+purchasesRouter.post('/:id/hold', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const id = parseInt(req.params.id, 10);
+    const existing = db.prepare('SELECT * FROM purchases WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Purchase Invoice not found.' });
+    }
+
+    const existingStatus = String(existing.status || '').trim().toLowerCase();
+    if (existingStatus === 'cancelled') {
+      return res.status(400).json({
+        success: false,
+        error: 'Cancelled purchase invoices are permanently locked and cannot be put on Hold.',
+      });
+    }
+    if (isHeldOrDraftStatus(existingStatus)) {
+      const items = db.prepare('SELECT * FROM purchase_items WHERE purchase_id = ?').all(id);
+      return res.json({
+        success: true,
+        message: `Purchase Invoice ${existing.bill_number} is already on Hold.`,
+        purchase: existing,
+        items,
+      });
+    }
+
+    const role = req.user?.role || '';
+    if (role !== 'Super Admin' && role !== 'Administrator') {
+      return res.status(403).json({
+        success: false,
+        error: 'Posted purchase invoices cannot be moved to Hold by non-administrative staff. Please contact a Super Admin or Administrator.',
+      });
+    }
+
+    assertPeriodOpen(String(existing.bill_date || ''), 'put a posted purchase invoice on hold');
+    const username = req.user?.username || 'Super Admin';
+    triggerPreChangeBackupIfEnabled(`Hold Posted Purchase Invoice ${existing.bill_number}`, username);
+
+    const holdTx = db.transaction(() => {
+      reverseExistingPurchase(id, 'Moved Posted Purchase Invoice to Hold', 'edit');
+      db.prepare(`
+        UPDATE purchases
+        SET status = 'held',
+            journal_entry_id = NULL,
+            updated_by = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(username, id);
+
+      db.prepare(`
+        INSERT INTO auth_audit_logs (user_id, username, action, status, ip_address, details)
+        VALUES (?, ?, 'PURCHASE_INVOICE_HELD', 'SUCCESS', ?, ?)
+      `).run(
+        req.user?.id || null,
+        username,
+        req.ip || '',
+        `Moved posted Purchase Invoice ${existing.bill_number} to Hold (Net: Rs. ${existing.net_total})`
+      );
+    });
+
+    holdTx();
+
+    const updated = db
+      .prepare(`
+        SELECT p.*, COALESCE(a.account_name, 'Unspecified Supplier') as supplier_name, a.account_code as supplier_code
+        FROM purchases p
+        LEFT JOIN accounts a ON a.id = p.supplier_account_id
+        WHERE p.id = ?
+      `)
+      .get(id) as Record<string, unknown>;
+    const items = db.prepare('SELECT * FROM purchase_items WHERE purchase_id = ?').all(id);
+
+    const cloudSync = recordCloudMutationCommittedInRoute(res, 'POST', `/api/purchases/${id}/hold`, {
+      tableName: 'purchases',
+      recordId: String(id),
+      clientTxId: String(updated.client_request_id || ''),
+    });
+
+    flagAffectedSnapshotsForBackdatedDate(
+      String(updated.bill_date || ''),
+      'Purchase Invoice Hold',
+      `Held Posted Purchase ${updated.bill_number} (Rs. ${updated.net_total})`,
+      'purchases',
+      id,
+      Number(updated.net_total || 0),
+      username
+    );
+
+    return res.json({
+      success: true,
+      message: `Purchase Invoice ${updated.bill_number} moved to Hold with full stock & ledger reversal.`,
+      cloudSync,
+      sync_status: cloudSync.status,
+      purchase: { ...updated, sync_status: cloudSync.status },
+      items,
+    });
+  } catch (error: unknown) {
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    return res.status(400).json({ success: false, error: errorMsg });
+  }
+});
 
 purchasesRouter.post('/:id/cancel', handleCancelOrDeletePurchase);
 purchasesRouter.delete('/:id', handleCancelOrDeletePurchase);

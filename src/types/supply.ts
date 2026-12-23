@@ -157,6 +157,9 @@ export interface SupplyBookingItem {
   booking_id: number;
   s_no: number;
   item_id: number;
+  variant_id?: number | null;
+  variant_code?: string;
+  variant_name?: string;
   item_code: string;
   company_name: string;
   item_name: string;
@@ -181,6 +184,7 @@ export interface SupplyBooking {
   id: number;
   booking_number: string;
   booking_date: string;
+  source_type?: string;
   order_form_id: number | null;
   order_number: string;
   salesman_id: number | null;
@@ -199,7 +203,7 @@ export interface SupplyBooking {
   gross_amount: number;
   discount_amount: number;
   total_amount: number;
-  status: 'Booking Pending' | 'Partially Supplied' | 'Supplied' | 'Cancelled';
+  status: 'Booking Pending' | 'Partially Supplied' | 'Supplied' | 'Cancelled' | 'Confirmed' | 'Supply Created';
   remarks: string;
   items: SupplyBookingItem[];
 }
@@ -216,6 +220,9 @@ export interface PartySupplyItem {
   s_no: number;
   item_id: number;
   inventory_id: number | null;
+  variant_id?: number | null;
+  variant_code?: string;
+  variant_name?: string;
   item_code: string;
   company_name: string;
   item_name: string;
@@ -236,6 +243,8 @@ export interface PartySupplyItem {
   trade_price: number;
   discount_percent: number;
   discount_amount: number;
+  tax_amount?: number;
+  further_tax_amount?: number;
   amount: number;
   return_amount: number;
   net_billable_amount: number;
@@ -423,6 +432,7 @@ export interface TownSupplyRecord {
   packing_status: 'Pending' | 'Partial' | 'Packed';
   supply_status: SupplyLifecycleStatus;
   stock_deducted: number;
+  super_admin_reviewed?: number;
   packed_by?: string;
   dispatched_by?: string;
   billed_by?: string;
@@ -471,10 +481,12 @@ export interface EligibleSupplyInvoice {
   supply_status: 'Assigned' | 'Unassigned';
   supply_dispatch_status?: string | null;
   invoice_sequence?: number | null;
+  invoice_supply_ref?: string;
 }
 
 export interface AutoSupplyGroupPreview {
   group_key: string;
+  supply_ref?: string;
   town_id: number | null;
   town_name: string;
   van_number: string;
@@ -498,7 +510,26 @@ export interface AutoSupplyGroupPreview {
     balance_amount: number;
     payment_status: 'Paid' | 'Partial' | 'Unpaid';
     total_items_qty: number;
+    invoice_supply_ref?: string;
   }>;
+}
+
+export interface InvoiceSupplyRefGroup {
+  supply_ref: string;
+  town_id: number | null;
+  town_name: string;
+  van_number?: string;
+  delivery_person_id?: number | null;
+  delivery_person_name?: string;
+  latest_date: string;
+  total_invoices: number;
+  total_customers: number;
+  total_amount: number;
+  total_paid: number;
+  total_outstanding: number;
+  invoice_from: string;
+  invoice_to: string;
+  invoices: EligibleSupplyInvoice[];
 }
 
 export type InvoiceSupplyStatus = 'Draft' | 'Finalized' | 'Dispatched' | 'Delivered' | 'Cancelled';
@@ -513,10 +544,20 @@ export interface InvoiceSupplyRegisterRow {
   van_number: string;
   delivery_person_id: number | null;
   delivery_person_name: string;
+  salesman_id?: number | null;
+  salesman_name?: string;
   creation_method: 'manual' | 'automatic';
   status: InvoiceSupplyStatus;
   dispatch_status: 'Pending' | 'Dispatched' | 'Cancelled';
   delivery_status: 'Pending' | 'In Transit' | 'Delivered' | 'Partial' | 'Cancelled';
+  total_supply_amount?: number;
+  total_return_amount?: number;
+  net_final_amount?: number;
+  total_recovered_amount?: number;
+  total_effective_collected?: number;
+  remaining_balance?: number;
+  finalized_at?: string | null;
+  finalized_by?: string | null;
   dispatched_at: string | null;
   delivered_at: string | null;
   cancelled_at: string | null;
@@ -538,6 +579,8 @@ export interface InvoiceSupplyDetail extends InvoiceSupplyRegisterRow {
   total_sales: number;
   total_items_qty: number;
   invoices: Array<Record<string, any>>;
+  returns?: Array<Record<string, any>>;
+  recoveries?: Array<Record<string, any>>;
   audit_logs: Array<{
     id: number;
     supply_id: number;
