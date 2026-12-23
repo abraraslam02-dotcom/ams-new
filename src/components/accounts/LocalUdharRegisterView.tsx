@@ -72,6 +72,8 @@ interface LocalUdharRawTransaction {
 
 interface LocalUdharLedgerRow {
   id: number;
+  row_key?: string;
+  is_party_ledger_only?: boolean;
   client_tx_id?: string;
   date: string;
   entry_date?: string;
@@ -1881,9 +1883,9 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                   </tr>
                 ) : (
                   ledgerRows.map((row) => (
-                    <tr key={row.id} className="hover:bg-slate-50/80">
+                    <tr key={row.row_key || `${row.entry_type}-${row.id}`} className="hover:bg-slate-50/80">
                       <td className="py-2.5 px-4 font-mono text-slate-600 whitespace-nowrap">
-                        {formatDateTimeDisplay(row.date)}
+                        {row.date ? formatDateTimeDisplay(row.date) : 'Opening'}
                       </td>
                       <td className="py-2.5 px-4 text-slate-800">{row.description}</td>
                       <td className="py-2.5 px-4 text-right font-mono font-semibold text-amber-700">
@@ -1896,30 +1898,34 @@ export const LocalUdharRegisterView: React.FC<LocalUdharRegisterViewProps> = ({
                         {formatPKR(row.balance)}
                       </td>
                       <td className="py-2.5 px-3 text-right no-print">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openEditEntryModal({
-                              id: row.id,
-                              client_tx_id: row.client_tx_id,
-                              person_id: selectedPerson.id,
-                              person_name: selectedPerson.person_name,
-                              entry_type: row.entry_type,
-                              date: row.date,
-                              udhar: Number(row.udhar || 0),
-                              received: Number(row.received || 0),
-                              payment_mode: row.payment_mode,
-                              cash_bank_account_id: row.cash_bank_account_id,
-                              cash_book_voucher_number: row.cash_book_voucher_number,
-                              remarks: row.remarks,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 cursor-pointer"
-                          title="Edit amount or remarks"
-                        >
-                          <Pencil className="w-3 h-3" />
-                          Edit
-                        </button>
+                        {!row.is_party_ledger_only && row.id > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openEditEntryModal({
+                                id: row.id,
+                                client_tx_id: row.client_tx_id,
+                                person_id: selectedPerson.id,
+                                person_name: selectedPerson.person_name,
+                                entry_type: row.entry_type,
+                                date: row.date,
+                                udhar: Number(row.udhar || 0),
+                                received: Number(row.received || 0),
+                                payment_mode: row.payment_mode,
+                                cash_bank_account_id: row.cash_bank_account_id,
+                                cash_book_voucher_number: row.cash_book_voucher_number,
+                                remarks: row.remarks,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 cursor-pointer"
+                            title="Edit amount or remarks"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                        ) : (
+                          <span className="text-[10px] text-slate-400">Party Ledger</span>
+                        )}
                       </td>
                     </tr>
                   ))

@@ -2227,7 +2227,8 @@ systemRouter.get('/dashboard-analytics', authenticateToken, (req: Request, res: 
           `SELECT COALESCE(SUM(CASE WHEN current_balance > 0 THEN current_balance ELSE 0 END), 0) AS total,
                   COUNT(*) AS cnt,
                   COUNT(CASE WHEN current_balance > 0 THEN 1 END) AS active_cnt
-           FROM local_udhar_persons`
+           FROM local_udhar_persons
+           WHERE party_account_id IS NULL`
         )
         .get() as { total: number; cnt: number; active_cnt: number };
     } catch {

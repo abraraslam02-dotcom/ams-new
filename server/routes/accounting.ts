@@ -2,7 +2,7 @@ import { getPakistanDateISO } from '../utils/pakistanTime.ts';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getDatabase } from '../db/connection.ts';
-import { recalculateAccountBalance, POSTED_INVOICE_JE_FILTER_SQL } from './accounts.ts';
+import { recalculateAccountBalance, POSTED_INVOICE_JE_FILTER_SQL, ensureLocalUdharPartyLinkSchema } from './accounts.ts';
 import { round2 } from './purchases.ts';
 import { requireRole, type AuthenticatedRequest } from '../middleware/authMiddleware.ts';
 import { triggerPreChangeBackupIfEnabled } from '../services/backupService.ts';
@@ -2496,6 +2496,7 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
         let localUdharCount = 0;
         if (includeLocalUdhar) {
           try {
+            ensureLocalUdharPartyLinkSchema(db);
             const luRows = db
               .prepare(
                 `SELECT
@@ -2507,6 +2508,7 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
                    ON t.person_id = p.id
                    AND DATE(t.entry_date) <= DATE(?)
                  WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
+                   AND p.party_account_id IS NULL
                  GROUP BY p.id`
               )
               .all(asOfDate) as Array<{ id: number; person_name: string; current_balance: number; tx_count: number; bal: number }>;
@@ -2946,6 +2948,7 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
             luParams.push(endDate.trim().slice(0, 10));
           }
           const luJoinFilter = luConds.length > 0 ? `AND ${luConds.join(' AND ')}` : '';
+          ensureLocalUdharPartyLinkSchema(db);
           const rawLu = db
             .prepare(
               `SELECT
@@ -2962,6 +2965,7 @@ accountingRouter.get('/reports/:reportType', (req: Request, res: Response) => {
                FROM local_udhar_persons p
                LEFT JOIN local_udhar_transactions t ON t.person_id = p.id ${luJoinFilter}
                WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
+                 AND p.party_account_id IS NULL
                GROUP BY p.id
                ORDER BY p.current_balance DESC, p.person_name COLLATE NOCASE ASC`
             )

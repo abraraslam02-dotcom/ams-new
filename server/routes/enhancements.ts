@@ -6291,6 +6291,14 @@ export function ensureLocalUdharTables(db = getDatabase()): { controlAccountId: 
   `);
   ensureLocalUdharPartyLinkSchema(db);
 
+  const txCols = db.prepare('PRAGMA table_info(local_udhar_transactions)').all() as Array<{ name: string }>;
+  if (!txCols.some((c) => c.name === 'journal_entry_id')) {
+    db.exec('ALTER TABLE local_udhar_transactions ADD COLUMN journal_entry_id INTEGER;');
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_local_udhar_tx_je ON local_udhar_transactions(journal_entry_id);'
+  );
+
   let controlAcc = db
     .prepare("SELECT id, account_code FROM accounts WHERE account_code = '1155' OR account_name = 'Local Udhar Register' LIMIT 1")
     .get() as { id: number; account_code: string } | undefined;
@@ -6364,6 +6372,198 @@ export function recalculateLocalUdharPersonBalance(db: ReturnType<typeof getData
   };
 }
 
+function resolveSalesIncomeAccountForUdhar(
+  db: ReturnType<typeof getDatabase>,
+  fallbackControlId: number
+): number {
+  const row = db
+    .prepare(`
+      SELECT id
+      FROM accounts
+      WHERE LOWER(COALESCE(status, 'active')) = 'active'
+        AND (account_code IN ('INC-4010', '4010') OR LOWER(TRIM(COALESCE(account_group, ''))) = 'sales income')
+      ORDER BY CASE WHEN account_code = 'INC-4010' THEN 0 WHEN account_code = '4010' THEN 1 ELSE 2 END, id ASC
+      LIMIT 1
+    `)
+    .get() as { id: number } | undefined;
+  return row ? Number(row.id) : fallbackControlId;
+}
+
+function getLinkedPartyAccount(
+  db: ReturnType<typeof getDatabase>,
+  person: Record<string, any> | undefined
+): Record<string, any> | undefined {
+  const partyAccId = Number(person?.party_account_id || 0);
+  if (partyAccId <= 0) return undefined;
+  return db
+    .prepare('SELECT * FROM accounts WHERE id = ? LIMIT 1')
+    .get(partyAccId) as Record<string, any> | undefined;
+}
+
+function getSignedAccountBalance(acc: Record<string, any> | undefined): number {
+  if (!acc) return 0;
+  const bal = round2(Number(acc.current_balance || 0));
+  const bType = String(acc.current_balance_type || 'Debit').trim().toLowerCase();
+  return bType === 'credit' || bType === 'cr' ? round2(-Math.abs(bal)) : round2(Math.abs(bal));
+}
+
+function reconcileLinkedLocalUdharLedger(db = getDatabase()): void {
+  const { controlAccountId } = ensureLocalUdharTables(db);
+  const salesIncomeAccId = resolveSalesIncomeAccountForUdhar(db, controlAccountId);
+
+  const linkedTxs = db
+    .prepare(`
+      SELECT
+        t.*,
+        p.party_account_id,
+        a.account_code AS party_account_code,
+        a.account_name AS party_account_name
+      FROM local_udhar_transactions t
+      INNER JOIN local_udhar_persons p ON p.id = t.person_id
+      INNER JOIN accounts a ON a.id = p.party_account_id
+      WHERE p.party_account_id IS NOT NULL
+        AND p.party_account_id > 0
+      ORDER BY t.entry_datetime ASC, t.id ASC
+    `)
+    .all() as Array<Record<string, any>>;
+
+  if (linkedTxs.length === 0) return;
+
+  const touchedAccounts = new Set<number>();
+
+  db.transaction(() => {
+    for (const tx of linkedTxs) {
+      const partyAccId = Number(tx.party_account_id);
+      const partyCode = String(tx.party_account_code || '');
+      const partyName = String(tx.party_account_name || tx.person_name || '');
+      const entryType = String(tx.entry_type || 'UDHAR').toUpperCase();
+      const entryDate = String(tx.entry_date || getPakistanDateISO()).slice(0, 10);
+      const remarks = String(tx.remarks || '').trim();
+
+      if (entryType === 'UDHAR') {
+        const udharAmt = round2(Number(tx.udhar_amount || 0));
+        if (udharAmt <= 0) continue;
+        const narration = remarks
+          ? `Local Udhar - ${remarks}`
+          : `Local Udhar (${partyName})`;
+        const existingJeId = Number(tx.journal_entry_id || 0);
+        const existingJe =
+          existingJeId > 0
+            ? (db
+                .prepare('SELECT id FROM journal_entries WHERE id = ?')
+                .get(existingJeId) as { id: number } | undefined)
+            : (db
+                .prepare(
+                  "SELECT id FROM journal_entries WHERE reference_type = 'LOCAL_UDHAR' AND reference_id = ? LIMIT 1"
+                )
+                .get(tx.id) as { id: number } | undefined);
+
+        if (existingJe) {
+          if (existingJeId !== existingJe.id) {
+            db.prepare('UPDATE local_udhar_transactions SET journal_entry_id = ? WHERE id = ?').run(
+              existingJe.id,
+              tx.id
+            );
+          }
+          continue;
+        }
+
+        const jeNumber = `JE-LU-${String(tx.id).padStart(4, '0')}`;
+        const jeRes = db
+          .prepare(`
+            INSERT INTO journal_entries (
+              entry_number, entry_date, reference_type, reference_id, description,
+              total_debit, total_credit, is_balanced, status
+            ) VALUES (?, ?, 'LOCAL_UDHAR', ?, ?, ?, ?, 1, 'posted')
+          `)
+          .run(jeNumber, entryDate, tx.id, narration, udharAmt, udharAmt);
+        const newJeId = Number(jeRes.lastInsertRowid);
+
+        db.prepare(`
+          INSERT INTO journal_entry_lines (
+            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+          ) VALUES (?, ?, 'customer', ?, 0.0, ?)
+        `).run(newJeId, partyAccId, udharAmt, narration);
+
+        db.prepare(`
+          INSERT INTO journal_entry_lines (
+            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+          ) VALUES (?, ?, 'general', 0.0, ?, ?)
+        `).run(newJeId, salesIncomeAccId, udharAmt, narration);
+
+        db.prepare('UPDATE local_udhar_transactions SET journal_entry_id = ? WHERE id = ?').run(
+          newJeId,
+          tx.id
+        );
+        touchedAccounts.add(partyAccId);
+        touchedAccounts.add(salesIncomeAccId);
+      } else if (entryType === 'RECEIVE') {
+        const recvAmt = round2(Number(tx.received_amount || 0));
+        const cbVoucherId = Number(tx.cash_book_voucher_id || 0);
+        if (cbVoucherId <= 0 || recvAmt <= 0) continue;
+
+        const cbVoucher = db
+          .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
+          .get(cbVoucherId) as Record<string, any> | undefined;
+        if (!cbVoucher) continue;
+
+        const jeId = Number(cbVoucher.journal_entry_id || 0);
+        if (jeId > 0 && Number(tx.journal_entry_id || 0) !== jeId) {
+          db.prepare('UPDATE local_udhar_transactions SET journal_entry_id = ? WHERE id = ?').run(
+            jeId,
+            tx.id
+          );
+        }
+
+        if (Number(cbVoucher.head_account_id) === partyAccId) {
+          continue;
+        }
+
+        const prevHeadId = Number(cbVoucher.head_account_id || 0);
+        db.prepare(`
+          UPDATE cash_book_vouchers
+          SET head_account_id = ?,
+              head_account_code = ?,
+              head_account_name = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(partyAccId, partyCode, partyName, cbVoucherId);
+
+        if (jeId > 0) {
+          const narration = String(cbVoucher.narration || `Local Udhar Receipt from ${partyName}`);
+          const cbAccId = Number(cbVoucher.cash_bank_account_id || tx.cash_bank_account_id || 0);
+          db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
+
+          if (cbAccId > 0) {
+            db.prepare(`
+              INSERT INTO journal_entry_lines (
+                journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+              ) VALUES (?, ?, 'general', ?, 0.0, ?)
+            `).run(jeId, cbAccId, recvAmt, narration);
+            touchedAccounts.add(cbAccId);
+          }
+
+          db.prepare(`
+            INSERT INTO journal_entry_lines (
+              journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+            ) VALUES (?, ?, 'customer', 0.0, ?, ?)
+          `).run(jeId, partyAccId, recvAmt, narration);
+        }
+
+        if (prevHeadId > 0) touchedAccounts.add(prevHeadId);
+        touchedAccounts.add(partyAccId);
+        touchedAccounts.add(controlAccountId);
+      }
+    }
+  })();
+
+  touchedAccounts.forEach((accId) => {
+    if (accId > 0) {
+      recalculateAccountBalance(accId);
+    }
+  });
+}
+
 export function getLocalUdharReceivableSummary(db = getDatabase()): {
   monthlyCustomerReceivable: number;
   formalCustomerCount: number;
@@ -6386,12 +6586,13 @@ export function getLocalUdharReceivableSummary(db = getDatabase()): {
     `)
     .get() as { total: number; cnt: number } | undefined;
 
+  // Exclude linked Party Master accounts from localUdharReceivable to prevent double-counting
   const localRow = db
     .prepare(`
       SELECT
-        COALESCE(SUM(CASE WHEN current_balance > 0 THEN current_balance ELSE 0 END), 0) AS total,
+        COALESCE(SUM(CASE WHEN party_account_id IS NULL AND current_balance > 0 THEN current_balance ELSE 0 END), 0) AS total,
         COUNT(*) AS total_persons,
-        COUNT(CASE WHEN current_balance > 0 THEN 1 END) AS active_persons
+        COUNT(CASE WHEN party_account_id IS NULL AND current_balance > 0 THEN 1 END) AS active_persons
       FROM local_udhar_persons
       WHERE LOWER(COALESCE(status, 'active')) = 'active'
     `)
@@ -6495,7 +6696,7 @@ export function executeAddLocalUdharEntry(
     created_by?: string;
   }
 ): { transaction: Record<string, any>; person: Record<string, any> } {
-  ensureLocalUdharTables(db);
+  const { controlAccountId } = ensureLocalUdharTables(db);
 
   const clientTxId = String(
     payload.client_tx_id || `LUT-U-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -6538,6 +6739,10 @@ export function executeAddLocalUdharEntry(
   const entryDate = String(payload.entry_date || entryDatetime.slice(0, 10) || getPakistanDateISO()).slice(0, 10);
   const remarks = String(payload.remarks || '').trim();
   const createdBy = String(payload.created_by || 'Super Admin').trim() || 'Super Admin';
+  const linkedPartyAcc = getLinkedPartyAccount(db, person);
+  const salesIncomeAccId = linkedPartyAcc
+    ? resolveSalesIncomeAccountForUdhar(db, controlAccountId)
+    : 0;
 
   const txId = db.transaction(() => {
     const ins = db
@@ -6559,8 +6764,48 @@ export function executeAddLocalUdharEntry(
         createdBy
       );
 
+    const insertedTxId = Number(ins.lastInsertRowid);
+
+    // If linked to a registered Party Master customer, post directly to their real Customer Ledger
+    if (linkedPartyAcc) {
+      const partyAccId = Number(linkedPartyAcc.id);
+      const narration = remarks
+        ? `Local Udhar - ${remarks}`
+        : `Local Udhar (${linkedPartyAcc.account_name || person!.person_name})`;
+      const jeNumber = `JE-LU-${String(insertedTxId).padStart(4, '0')}`;
+      const jeRes = db
+        .prepare(`
+          INSERT INTO journal_entries (
+            entry_number, entry_date, reference_type, reference_id, description,
+            total_debit, total_credit, is_balanced, status
+          ) VALUES (?, ?, 'LOCAL_UDHAR', ?, ?, ?, ?, 1, 'posted')
+        `)
+        .run(jeNumber, entryDate, insertedTxId, narration, udharAmount, udharAmount);
+      const jeId = Number(jeRes.lastInsertRowid);
+
+      db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, 'customer', ?, 0.0, ?)
+      `).run(jeId, partyAccId, udharAmount, narration);
+
+      db.prepare(`
+        INSERT INTO journal_entry_lines (
+          journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+        ) VALUES (?, ?, 'general', 0.0, ?, ?)
+      `).run(jeId, salesIncomeAccId, udharAmount, narration);
+
+      db.prepare('UPDATE local_udhar_transactions SET journal_entry_id = ? WHERE id = ?').run(
+        jeId,
+        insertedTxId
+      );
+
+      recalculateAccountBalance(partyAccId);
+      if (salesIncomeAccId > 0) recalculateAccountBalance(salesIncomeAccId);
+    }
+
     recalculateLocalUdharPersonBalance(db, Number(person!.id));
-    return Number(ins.lastInsertRowid);
+    return insertedTxId;
   })();
 
   const createdTx = db
@@ -6569,6 +6814,17 @@ export function executeAddLocalUdharEntry(
   const updatedPerson = db
     .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
     .get(person.id) as Record<string, any>;
+
+  if (linkedPartyAcc) {
+    const freshParty = db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .get(linkedPartyAcc.id) as Record<string, any> | undefined;
+    if (freshParty) {
+      updatedPerson.current_balance = getSignedAccountBalance(freshParty);
+      updatedPerson.party_account_code = freshParty.account_code;
+      updatedPerson.party_account_group = freshParty.account_group;
+    }
+  }
 
   return { transaction: createdTx, person: updatedPerson };
 }
@@ -6727,10 +6983,18 @@ export function executeReceiveLocalUdharPayment(
   const entryDate = String(payload.entry_date || entryDatetime.slice(0, 10) || getPakistanDateISO()).slice(0, 10);
   const remarks = String(payload.remarks || '').trim();
   const createdBy = String(payload.created_by || 'Super Admin').trim() || 'Super Admin';
+  const linkedPartyAcc = getLinkedPartyAccount(db, person);
+  const creditAccountId = linkedPartyAcc ? Number(linkedPartyAcc.id) : controlAccountId;
+  const creditAccountCode = linkedPartyAcc
+    ? String(linkedPartyAcc.account_code || '')
+    : controlAccountCode;
+  const creditLedgerType = linkedPartyAcc ? 'customer' : 'general';
+  const headDisplayName = linkedPartyAcc
+    ? String(linkedPartyAcc.account_name || person.person_name)
+    : `${person.person_name} (Local Udhar)`;
   const narration = remarks
     ? `Local Udhar Receipt from ${person.person_name} (${paymentModeLabel}) - ${remarks}`
     : `Local Udhar Receipt from ${person.person_name} (${paymentModeLabel})`;
-  const headDisplayName = `${person.person_name} (Local Udhar)`;
 
   const result = db.transaction(() => {
     // Check if a Cashbook voucher with this client_tx_id already exists (e.g. from prior sync retry)
@@ -6747,12 +7011,13 @@ export function executeReceiveLocalUdharPayment(
 
     let cbVoucherId = Number(existingCb?.id || 0);
     let cbVoucherNumber = String(existingCb?.voucher_number || '');
+    let jeId = Number(existingCb?.journal_entry_id || 0);
 
     if (!existingCb) {
       const { nextSequence, nextVoucherNumber } = getNextContinuousCashBookVoucherNumber(db);
       cbVoucherNumber = nextVoucherNumber;
 
-      // 1. Post Double-Entry Journal Entry (Debit Cash/Bank, Credit Local Udhar Register Control Account)
+      // 1. Post Double-Entry Journal Entry (Debit Cash/Bank, Credit linked Party Customer Account OR Local Udhar Control Account)
       const jeNumber = `JE-CB-${nextVoucherNumber}`;
       const jeRes = db
         .prepare(`
@@ -6763,7 +7028,7 @@ export function executeReceiveLocalUdharPayment(
         `)
         .run(jeNumber, entryDate, narration, receivedAmount, receivedAmount);
 
-      const jeId = Number(jeRes.lastInsertRowid);
+      jeId = Number(jeRes.lastInsertRowid);
 
       // Debit Cash / Bank Account
       db.prepare(`
@@ -6772,12 +7037,12 @@ export function executeReceiveLocalUdharPayment(
         ) VALUES (?, ?, 'general', ?, 0.0, ?)
       `).run(jeId, cbAcc!.id, receivedAmount, narration);
 
-      // Credit Local Udhar Control Account
+      // Credit Customer Account (when linked to Party Master) or Local Udhar Control Account
       db.prepare(`
         INSERT INTO journal_entry_lines (
           journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-        ) VALUES (?, ?, 'general', 0.0, ?, ?)
-      `).run(jeId, controlAccountId, receivedAmount, narration);
+        ) VALUES (?, ?, ?, 0.0, ?, ?)
+      `).run(jeId, creditAccountId, creditLedgerType, receivedAmount, narration);
 
       // 2. Insert linked Receipt voucher into cash_book_vouchers
       const cbInsert = db
@@ -6794,8 +7059,8 @@ export function executeReceiveLocalUdharPayment(
           nextVoucherNumber,
           nextSequence,
           entryDate,
-          controlAccountId,
-          controlAccountCode,
+          creditAccountId,
+          creditAccountCode,
           headDisplayName,
           cbAcc!.id,
           cbAcc!.account_code,
@@ -6827,7 +7092,7 @@ export function executeReceiveLocalUdharPayment(
       `).run(nextSequence);
 
       recalculateAccountBalance(Number(cbAcc!.id));
-      recalculateAccountBalance(controlAccountId);
+      recalculateAccountBalance(creditAccountId);
     }
 
     // 3. Insert linked payment row into local_udhar_transactions
@@ -6836,8 +7101,8 @@ export function executeReceiveLocalUdharPayment(
         INSERT INTO local_udhar_transactions (
           client_tx_id, person_id, person_name, entry_type, entry_date, entry_datetime,
           udhar_amount, received_amount, payment_mode, cash_bank_account_id, cash_bank_account_name,
-          cash_book_voucher_id, cash_book_voucher_number, remarks, created_by
-        ) VALUES (?, ?, ?, 'RECEIVE', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+          cash_book_voucher_id, cash_book_voucher_number, journal_entry_id, remarks, created_by
+        ) VALUES (?, ?, ?, 'RECEIVE', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         clientTxId,
@@ -6851,6 +7116,7 @@ export function executeReceiveLocalUdharPayment(
         cbAcc!.account_name,
         cbVoucherId,
         cbVoucherNumber,
+        jeId > 0 ? jeId : null,
         remarks,
         createdBy
       );
@@ -6870,6 +7136,16 @@ export function executeReceiveLocalUdharPayment(
   const updatedPerson = db
     .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
     .get(person.id) as Record<string, any>;
+  if (linkedPartyAcc) {
+    const freshParty = db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .get(linkedPartyAcc.id) as Record<string, any> | undefined;
+    if (freshParty) {
+      updatedPerson.current_balance = getSignedAccountBalance(freshParty);
+      updatedPerson.party_account_code = freshParty.account_code;
+      updatedPerson.party_account_group = freshParty.account_group;
+    }
+  }
   const createdVoucher = db
     .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
     .get(result.cbVoucherId) as Record<string, any> | undefined;
@@ -6891,19 +7167,32 @@ enhancementsRouter.get('/local-udhar', authenticateToken, (_req, res) => {
     const db = getDatabase();
     ensureLocalUdharTables(db);
     syncAllFlaggedPartyAccountsToLocalUdhar(db);
+    reconcileLinkedLocalUdharLedger(db);
 
-    const persons = db
+    const rawPersons = db
       .prepare(`
         SELECT
           p.*,
           a.account_code AS party_account_code,
-          a.account_group AS party_account_group
+          a.account_group AS party_account_group,
+          a.current_balance AS party_current_balance,
+          a.current_balance_type AS party_current_balance_type
         FROM local_udhar_persons p
         LEFT JOIN accounts a ON a.id = p.party_account_id
         WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
         ORDER BY p.person_name COLLATE NOCASE ASC, p.id ASC
       `)
       .all() as Array<Record<string, any>>;
+
+    const persons = rawPersons.map((p) => {
+      if (Number(p.party_account_id || 0) > 0 && p.party_current_balance !== undefined && p.party_current_balance !== null) {
+        const bal = round2(Number(p.party_current_balance || 0));
+        const bType = String(p.party_current_balance_type || 'Debit').trim().toLowerCase();
+        const signed = bType === 'credit' || bType === 'cr' ? round2(-Math.abs(bal)) : round2(Math.abs(bal));
+        return { ...p, current_balance: signed };
+      }
+      return p;
+    });
 
     const transactions = db
       .prepare(`
@@ -6951,10 +7240,23 @@ enhancementsRouter.get('/local-udhar/persons/:id/ledger', authenticateToken, (re
   try {
     const db = getDatabase();
     ensureLocalUdharTables(db);
+    reconcileLinkedLocalUdharLedger(db);
     const personId = Number(req.params.id);
 
     const person = db
-      .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
+      .prepare(`
+        SELECT
+          p.*,
+          a.account_code AS party_account_code,
+          a.account_group AS party_account_group,
+          a.opening_balance AS party_opening_balance,
+          a.opening_balance_type AS party_opening_balance_type,
+          a.current_balance AS party_current_balance,
+          a.current_balance_type AS party_current_balance_type
+        FROM local_udhar_persons p
+        LEFT JOIN accounts a ON a.id = p.party_account_id
+        WHERE p.id = ?
+      `)
       .get(personId) as Record<string, any> | undefined;
     if (!person) {
       return res.status(404).json({ success: false, error: 'Person not found.' });
@@ -6968,6 +7270,121 @@ enhancementsRouter.get('/local-udhar/persons/:id/ledger', authenticateToken, (re
         ORDER BY entry_datetime ASC, id ASC
       `)
       .all(personId) as Array<Record<string, any>>;
+
+    const partyAccId = Number(person.party_account_id || 0);
+    if (partyAccId > 0) {
+      const luByJeId = new Map<number, Record<string, any>>();
+      for (const tx of rawTx) {
+        const jid = Number(tx.journal_entry_id || 0);
+        if (jid > 0) luByJeId.set(jid, tx);
+      }
+
+      const openAmt = round2(Number(person.party_opening_balance || 0));
+      const openType = String(person.party_opening_balance_type || 'Debit').trim().toLowerCase();
+      let runningBalance =
+        openType === 'credit' || openType === 'cr' ? round2(-Math.abs(openAmt)) : round2(Math.abs(openAmt));
+
+      const ledger: Array<Record<string, any>> = [];
+      if (openAmt > 0) {
+        ledger.push({
+          id: 0,
+          row_key: `opening-${partyAccId}`,
+          is_party_ledger_only: true,
+          entry_type: 'OPENING',
+          date: '',
+          entry_date: '',
+          description: `Opening Balance (${openType === 'credit' || openType === 'cr' ? 'Cr' : 'Dr'})`,
+          udhar: runningBalance > 0 ? runningBalance : 0,
+          received: runningBalance < 0 ? Math.abs(runningBalance) : 0,
+          balance: runningBalance,
+          remarks: '',
+        });
+      }
+
+      const jeLines = db
+        .prepare(`
+          SELECT
+            jl.id AS jl_id,
+            jl.journal_entry_id,
+            jl.debit_amount,
+            jl.credit_amount,
+            jl.narration,
+            je.entry_date,
+            je.entry_number,
+            je.reference_type,
+            je.reference_id,
+            je.description AS header_description
+          FROM journal_entry_lines jl
+          INNER JOIN journal_entries je ON je.id = jl.journal_entry_id
+          WHERE jl.account_id = ?
+            AND LOWER(COALESCE(je.status, 'posted')) = 'posted'
+            AND (
+              je.reference_type NOT IN ('SALE', 'SALES', 'PURCHASE')
+              OR (
+                je.reference_type IN ('SALE', 'SALES')
+                AND EXISTS (
+                  SELECT 1 FROM sales s_chk
+                  WHERE s_chk.id = je.reference_id
+                    AND LOWER(TRIM(COALESCE(s_chk.status, ''))) = 'completed'
+                )
+              )
+              OR (
+                je.reference_type = 'PURCHASE'
+                AND EXISTS (
+                  SELECT 1 FROM purchases p_chk
+                  WHERE p_chk.id = je.reference_id
+                    AND LOWER(TRIM(COALESCE(p_chk.status, ''))) = 'completed'
+                )
+              )
+            )
+          ORDER BY je.entry_date ASC, je.id ASC, jl.id ASC
+        `)
+        .all(partyAccId) as Array<Record<string, any>>;
+
+      for (const l of jeLines) {
+        const dr = round2(Number(l.debit_amount || 0));
+        const cr = round2(Number(l.credit_amount || 0));
+        runningBalance = round2(runningBalance + dr - cr);
+        const linkedLu = luByJeId.get(Number(l.journal_entry_id));
+        const refLabel = l.reference_type && l.reference_type !== 'LOCAL_UDHAR' ? `[${l.entry_number}] ` : '';
+        ledger.push({
+          id: linkedLu ? Number(linkedLu.id) : 0,
+          row_key: linkedLu ? `lu-${linkedLu.id}` : `je-${l.jl_id}`,
+          is_party_ledger_only: !linkedLu,
+          client_tx_id: linkedLu?.client_tx_id,
+          entry_type: linkedLu ? linkedLu.entry_type : dr >= cr ? 'UDHAR' : 'RECEIVE',
+          date: linkedLu?.entry_datetime || l.entry_date,
+          entry_date: l.entry_date,
+          entry_datetime: linkedLu?.entry_datetime || l.entry_date,
+          description: linkedLu
+            ? linkedLu.entry_type === 'UDHAR'
+              ? linkedLu.remarks
+                ? `Udhar - ${linkedLu.remarks}`
+                : 'Udhar'
+              : `Payment Received${linkedLu.payment_mode ? ` (${linkedLu.payment_mode})` : ''}${linkedLu.cash_book_voucher_number ? ` [Voucher #${linkedLu.cash_book_voucher_number}]` : ''}${linkedLu.remarks ? ` - ${linkedLu.remarks}` : ''}`
+            : `${refLabel}${l.narration || l.header_description || ''}`.trim(),
+          udhar: dr,
+          received: cr,
+          balance: runningBalance,
+          payment_mode: linkedLu?.payment_mode || '',
+          cash_bank_account_id: linkedLu?.cash_bank_account_id || null,
+          cash_book_voucher_id: linkedLu?.cash_book_voucher_id || null,
+          cash_book_voucher_number: linkedLu?.cash_book_voucher_number || '',
+          remarks: linkedLu?.remarks || '',
+        });
+      }
+
+      person.current_balance = getSignedAccountBalance({
+        current_balance: person.party_current_balance,
+        current_balance_type: person.party_current_balance_type,
+      });
+
+      return res.json({
+        success: true,
+        person,
+        ledger,
+      });
+    }
 
     let runningBalance = 0;
     const ledger = rawTx.map((tx) => {
@@ -6988,6 +7405,8 @@ enhancementsRouter.get('/local-udhar/persons/:id/ledger', authenticateToken, (re
 
       return {
         id: tx.id,
+        row_key: `lu-${tx.id}`,
+        is_party_ledger_only: false,
         client_tx_id: tx.client_tx_id,
         entry_type: tx.entry_type,
         date: tx.entry_datetime || tx.entry_date,
@@ -7156,6 +7575,15 @@ export function executeUpdateLocalUdharTransaction(
       ? String(payload.remarks || '').trim()
       : String(existing.remarks || '').trim();
 
+  const linkedPartyAcc = getLinkedPartyAccount(db, person);
+  const creditAccountId = linkedPartyAcc ? Number(linkedPartyAcc.id) : controlAccountId;
+  const creditAccountCode = linkedPartyAcc ? String(linkedPartyAcc.account_code || '') : '';
+  const creditAccountName = linkedPartyAcc ? String(linkedPartyAcc.account_name || person.person_name) : '';
+  const creditLedgerType = linkedPartyAcc ? 'customer' : 'general';
+  const salesIncomeAccId = linkedPartyAcc
+    ? resolveSalesIncomeAccountForUdhar(db, controlAccountId)
+    : 0;
+
   if (entryType === 'UDHAR') {
     const nextAmount = round2(Number(payload.amount ?? payload.udhar_amount ?? existing.udhar_amount));
     if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
@@ -7172,6 +7600,68 @@ export function executeUpdateLocalUdharTransaction(
             updated_at = datetime('now')
         WHERE id = ?
       `).run(nextAmount, nextRemarks, existing!.id);
+
+      if (linkedPartyAcc) {
+        const partyAccId = Number(linkedPartyAcc.id);
+        const narration = nextRemarks
+          ? `Local Udhar - ${nextRemarks}`
+          : `Local Udhar (${linkedPartyAcc.account_name || person.person_name})`;
+        let jeId = Number(existing!.journal_entry_id || 0);
+        if (jeId <= 0) {
+          const byRef = db
+            .prepare(
+              "SELECT id FROM journal_entries WHERE reference_type = 'LOCAL_UDHAR' AND reference_id = ? LIMIT 1"
+            )
+            .get(existing!.id) as { id: number } | undefined;
+          jeId = Number(byRef?.id || 0);
+        }
+
+        if (jeId > 0) {
+          db.prepare(`
+            UPDATE journal_entries
+            SET description = ?, total_debit = ?, total_credit = ?
+            WHERE id = ?
+          `).run(narration, nextAmount, nextAmount, jeId);
+          db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
+        } else {
+          const jeNumber = `JE-LU-${String(existing!.id).padStart(4, '0')}`;
+          const jeRes = db
+            .prepare(`
+              INSERT INTO journal_entries (
+                entry_number, entry_date, reference_type, reference_id, description,
+                total_debit, total_credit, is_balanced, status
+              ) VALUES (?, ?, 'LOCAL_UDHAR', ?, ?, ?, ?, 1, 'posted')
+            `)
+            .run(
+              jeNumber,
+              String(existing!.entry_date || getPakistanDateISO()).slice(0, 10),
+              existing!.id,
+              narration,
+              nextAmount,
+              nextAmount
+            );
+          jeId = Number(jeRes.lastInsertRowid);
+          db.prepare('UPDATE local_udhar_transactions SET journal_entry_id = ? WHERE id = ?').run(
+            jeId,
+            existing!.id
+          );
+        }
+
+        db.prepare(`
+          INSERT INTO journal_entry_lines (
+            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+          ) VALUES (?, ?, 'customer', ?, 0.0, ?)
+        `).run(jeId, partyAccId, nextAmount, narration);
+
+        db.prepare(`
+          INSERT INTO journal_entry_lines (
+            journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
+          ) VALUES (?, ?, 'general', 0.0, ?, ?)
+        `).run(jeId, salesIncomeAccId, nextAmount, narration);
+
+        recalculateAccountBalance(partyAccId);
+        if (salesIncomeAccId > 0) recalculateAccountBalance(salesIncomeAccId);
+      }
 
       recalculateLocalUdharPersonBalance(db, Number(existing!.person_id));
     })();
@@ -7194,6 +7684,14 @@ export function executeUpdateLocalUdharTransaction(
     const updatedPerson = db
       .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
       .get(existing.person_id) as Record<string, any>;
+    if (linkedPartyAcc) {
+      const freshParty = db
+        .prepare('SELECT * FROM accounts WHERE id = ?')
+        .get(linkedPartyAcc.id) as Record<string, any> | undefined;
+      if (freshParty) {
+        updatedPerson.current_balance = getSignedAccountBalance(freshParty);
+      }
+    }
 
     return {
       transaction: updatedTx,
@@ -7261,10 +7759,14 @@ export function executeUpdateLocalUdharTransaction(
         const voucherCbId = Number(cbAcc?.id || existingVoucher.cash_bank_account_id || 0);
         const voucherCbCode = String(cbAcc?.account_code || existingVoucher.cash_bank_account_code || '');
         const voucherCbName = String(cbAcc?.account_name || existingVoucher.cash_bank_account_name || '');
+        const prevHeadId = Number(existingVoucher.head_account_id || 0);
 
         db.prepare(`
           UPDATE cash_book_vouchers
-          SET cash_bank_account_id = ?,
+          SET head_account_id = ?,
+              head_account_code = ?,
+              head_account_name = ?,
+              cash_bank_account_id = ?,
               cash_bank_account_code = ?,
               cash_bank_account_name = ?,
               receipt_amount = ?,
@@ -7272,7 +7774,18 @@ export function executeUpdateLocalUdharTransaction(
               narration = ?,
               updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
-        `).run(voucherCbId, voucherCbCode, voucherCbName, nextAmount, nextAmount, narration, voucherId);
+        `).run(
+          linkedPartyAcc ? creditAccountId : existingVoucher.head_account_id,
+          linkedPartyAcc ? creditAccountCode : existingVoucher.head_account_code,
+          linkedPartyAcc ? creditAccountName : existingVoucher.head_account_name,
+          voucherCbId,
+          voucherCbCode,
+          voucherCbName,
+          nextAmount,
+          nextAmount,
+          narration,
+          voucherId
+        );
 
         const jeId = Number(existingVoucher.journal_entry_id || 0);
         if (jeId > 0) {
@@ -7293,13 +7806,15 @@ export function executeUpdateLocalUdharTransaction(
           db.prepare(`
             INSERT INTO journal_entry_lines (
               journal_entry_id, account_id, ledger_type, debit_amount, credit_amount, narration
-            ) VALUES (?, ?, 'general', 0.0, ?, ?)
-          `).run(jeId, controlAccountId, nextAmount, narration);
+            ) VALUES (?, ?, ?, 0.0, ?, ?)
+          `).run(jeId, creditAccountId, creditLedgerType, nextAmount, narration);
         }
 
         const touched = new Set<number>([
           Number(existingVoucher.cash_bank_account_id || 0),
           voucherCbId,
+          prevHeadId,
+          creditAccountId,
           controlAccountId,
         ]);
         touched.forEach((accId) => {
@@ -7337,6 +7852,14 @@ export function executeUpdateLocalUdharTransaction(
   const updatedPerson = db
     .prepare('SELECT * FROM local_udhar_persons WHERE id = ?')
     .get(existing.person_id) as Record<string, any>;
+  if (linkedPartyAcc) {
+    const freshParty = db
+      .prepare('SELECT * FROM accounts WHERE id = ?')
+      .get(linkedPartyAcc.id) as Record<string, any> | undefined;
+    if (freshParty) {
+      updatedPerson.current_balance = getSignedAccountBalance(freshParty);
+    }
+  }
   const updatedVoucher = updatedTx.cash_book_voucher_id
     ? (db
         .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')

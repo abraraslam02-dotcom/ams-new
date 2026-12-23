@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { getDatabase } from '../db/connection.ts';
 import { getPakistanDateISO } from '../utils/pakistanTime.ts';
-import { POSTED_INVOICE_JE_FILTER_SQL, recalculateAccountBalance } from '../routes/accounts.ts';
+import { POSTED_INVOICE_JE_FILTER_SQL, recalculateAccountBalance, ensureLocalUdharPartyLinkSchema } from '../routes/accounts.ts';
 import { parsePacking, round2 } from '../routes/purchases.ts';
 import { resolveFinancialPillar, type FinancialPillar } from '../routes/accounting.ts';
 import { triggerPreChangeBackupIfEnabled } from './backupService.ts';
@@ -1989,6 +1989,7 @@ export function computeFinancialPositionAsOf(asOfDateInput?: string): FinancialP
   let localUdharReceivables = 0;
   let localUdharPartyCount = 0;
   if (settings.include_local_udhar_in_assets) {
+    ensureLocalUdharPartyLinkSchema(db);
     const luRows = db
       .prepare(
         `
@@ -2001,6 +2002,7 @@ export function computeFinancialPositionAsOf(asOfDateInput?: string): FinancialP
           ON t.person_id = p.id
           AND DATE(t.entry_date) <= DATE(?)
         WHERE LOWER(COALESCE(p.status, 'active')) = 'active'
+          AND p.party_account_id IS NULL
         GROUP BY p.id
       `
       )
