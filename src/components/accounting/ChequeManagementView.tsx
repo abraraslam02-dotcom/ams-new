@@ -1,6 +1,12 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { api } from '../../services/api';
 import { getPakistanDateISO } from '../../utils/formatters';
+import { useAuth } from '../../context/AuthContext';
+import {
+  ChequePrintModal,
+  PrintableChequeData,
+  ChequePrintCompanyInfo,
+} from './ChequePrintModal';
 import {
   Plus,
   Search,
@@ -18,6 +24,7 @@ import {
   Ban,
   X,
   AlertTriangle,
+  CreditCard,
 } from 'lucide-react';
 
 type ChequeDirection = 'received' | 'issued';
@@ -130,6 +137,12 @@ function formatMoney(val: number): string {
 }
 
 export function ChequeManagementView() {
+  const { hasPermission } = useAuth();
+  const canCreate = hasPermission('cheque_management', 'create');
+  const canEdit = hasPermission('cheque_management', 'edit');
+  const canDelete = hasPermission('cheque_management', 'delete');
+  const canPrint = hasPermission('cheque_management', 'print');
+
   const [cheques, setCheques] = useState<ChequeRecord[]>([]);
   const [summary, setSummary] = useState<ChequeSummary>(EMPTY_SUMMARY);
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
@@ -137,6 +150,8 @@ export function ChequeManagementView() {
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [printCheque, setPrintCheque] = useState<PrintableChequeData | null>(null);
+  const [companyInfo, setCompanyInfo] = useState<ChequePrintCompanyInfo | undefined>(undefined);
 
   // Filters
   const [directionFilter, setDirectionFilter] = useState<'all' | ChequeDirection>('all');
@@ -248,6 +263,20 @@ export function ChequeManagementView() {
 
   useEffect(() => {
     loadAccounts();
+    api
+      .getCompanySettings()
+      .then((res: any) => {
+        const d = res?.data || res;
+        if (d && (d.store_name || d.company_name)) {
+          setCompanyInfo({
+            name: String(d.store_name || d.company_name || 'ABRAR MEDICAL STORE'),
+            tagline: d.tagline ? String(d.tagline) : undefined,
+            address: d.address ? String(d.address) : undefined,
+            phone: d.phone ? String(d.phone) : undefined,
+          });
+        }
+      })
+      .catch(() => {});
   }, [loadAccounts]);
 
   useEffect(() => {
@@ -339,8 +368,25 @@ export function ChequeManagementView() {
     setFormOpen(true);
   };
 
-  const handleSaveCheque = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const openBlankChequePrint = () => {
+    const today = getPakistanDateISO();
+    const firstBank = bankOnlyFirst[0];
+    setPrintCheque({
+      id: 0,
+      chequeNumber: '',
+      direction: 'issued',
+      partyAccountName: '',
+      bankAccountName: firstBank ? firstBank.accountName : 'HBL',
+      drawerBankName: firstBank ? firstBank.accountName : 'HBL',
+      chequeDate: today,
+      maturityDate: today,
+      amount: 0,
+      status: 'Pending',
+      remarks: '',
+    });
+  };
+
+  const saveChequeRecord = async (openPrintAfterSave: boolean) => {
     setFormError(null);
     const amountNum = Number(formData.amount);
     if (!formData.chequeNumber.trim()) {
@@ -392,6 +438,10 @@ export function ChequeManagementView() {
         return;
       }
 
+      const selectedBank = bankOnlyFirst.find(
+        (b) => String(b.id) === String(formData.bankAccountId)
+      );
+
       setFormOpen(false);
       setSuccessMsg(
         editingCheque
@@ -400,6 +450,24 @@ export function ChequeManagementView() {
           ? `Cheque #${formData.chequeNumber.trim()} registered and cleared via ${res.voucherNumber}.`
           : `Cheque #${formData.chequeNumber.trim()} added to PDC Register.`
       );
+
+      if (openPrintAfterSave) {
+        setPrintCheque({
+          id: Number(res.id || res.chequeId || editingCheque?.id || 0),
+          chequeNumber: payload.chequeNumber,
+          direction: payload.direction,
+          partyAccountName: selectedPartyAccount?.accountName || editingCheque?.partyAccountName || '',
+          bankAccountName: selectedBank?.accountName || editingCheque?.bankAccountName || '',
+          drawerBankName: payload.drawerBankName || selectedBank?.accountName || '',
+          chequeDate: payload.chequeDate,
+          maturityDate: payload.maturityDate,
+          amount: payload.amount,
+          status: editingCheque ? editingCheque.status : formData.initialStatus,
+          voucherNumber: res.voucherNumber || editingCheque?.voucherNumber || '',
+          remarks: payload.remarks,
+        });
+      }
+
       await loadCheques();
       await loadAccounts();
     } catch (err: any) {
@@ -407,6 +475,11 @@ export function ChequeManagementView() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSaveCheque = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveChequeRecord(false);
   };
 
   const openStatusAction = (cheque: ChequeRecord, targetStatus: ChequeStatus) => {
@@ -555,31 +628,47 @@ export function ChequeManagementView() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 print:hidden">
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap shrink-0"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            Print Register
-          </button>
-          <button
-            type="button"
-            onClick={() => openAddModal('issued')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100 whitespace-nowrap shrink-0"
-          >
-            <ArrowUpRight className="w-3.5 h-3.5 text-amber-600" />
-            Issue Cheque
-          </button>
-          <button
-            type="button"
-            onClick={() => openAddModal('received')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Receive Cheque
-          </button>
+        <div className="flex items-center gap-2 flex-wrap shrink-0 print:hidden">
+          {canPrint && (
+            <>
+              <button
+                type="button"
+                onClick={openBlankChequePrint}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <CreditCard className="w-3.5 h-3.5 text-emerald-700" />
+                Print Cheque Leaf
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print Register
+              </button>
+            </>
+          )}
+          {canCreate && (
+            <>
+              <button
+                type="button"
+                onClick={() => openAddModal('issued')}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100 whitespace-nowrap shrink-0"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5 text-amber-600" />
+                Issue Cheque
+              </button>
+              <button
+                type="button"
+                onClick={() => openAddModal('received')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Receive Cheque
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -1034,7 +1123,7 @@ export function ChequeManagementView() {
 
                       <td className="py-2.5 px-3 text-right print:hidden">
                         <div className="inline-flex items-center justify-end gap-1 flex-wrap">
-                          {chq.status === 'Pending' && chq.direction === 'received' && (
+                          {canEdit && chq.status === 'Pending' && chq.direction === 'received' && (
                             <button
                               type="button"
                               onClick={() => openStatusAction(chq, 'Deposited')}
@@ -1045,7 +1134,7 @@ export function ChequeManagementView() {
                             </button>
                           )}
 
-                          {(chq.status === 'Pending' || chq.status === 'Deposited' || chq.status === 'Bounced') && (
+                          {canEdit && (chq.status === 'Pending' || chq.status === 'Deposited' || chq.status === 'Bounced') && (
                             <button
                               type="button"
                               onClick={() => openStatusAction(chq, 'Cleared')}
@@ -1056,7 +1145,7 @@ export function ChequeManagementView() {
                             </button>
                           )}
 
-                          {(chq.status === 'Pending' || chq.status === 'Deposited' || chq.status === 'Cleared') && (
+                          {canEdit && (chq.status === 'Pending' || chq.status === 'Deposited' || chq.status === 'Cleared') && (
                             <button
                               type="button"
                               onClick={() => openStatusAction(chq, 'Bounced')}
@@ -1067,7 +1156,7 @@ export function ChequeManagementView() {
                             </button>
                           )}
 
-                          {(chq.status === 'Cleared' || chq.status === 'Bounced' || chq.status === 'Cancelled' || chq.status === 'Deposited') && (
+                          {canEdit && (chq.status === 'Cleared' || chq.status === 'Bounced' || chq.status === 'Cancelled' || chq.status === 'Deposited') && (
                             <button
                               type="button"
                               onClick={() => openStatusAction(chq, 'Pending')}
@@ -1078,7 +1167,7 @@ export function ChequeManagementView() {
                             </button>
                           )}
 
-                          {(chq.status === 'Pending' || chq.status === 'Deposited') && (
+                          {canEdit && (chq.status === 'Pending' || chq.status === 'Deposited') && (
                             <button
                               type="button"
                               onClick={() => openStatusAction(chq, 'Cancelled')}
@@ -1089,14 +1178,27 @@ export function ChequeManagementView() {
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(chq)}
-                            className="p-1 text-slate-500 hover:text-slate-900 border border-slate-200 rounded"
-                            title="Edit Cheque"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
+                          {canPrint && (
+                            <button
+                              type="button"
+                              onClick={() => setPrintCheque(chq)}
+                              className="p-1 text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50 border border-emerald-200 rounded"
+                              title="Print Cheque Leaf or Advice Slip"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(chq)}
+                              className="p-1 text-slate-500 hover:text-slate-900 border border-slate-200 rounded"
+                              title="Edit Cheque"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
 
                           <button
                             type="button"
@@ -1107,7 +1209,7 @@ export function ChequeManagementView() {
                             <History className="w-3.5 h-3.5" />
                           </button>
 
-                          {confirmDeleteId === chq.id ? (
+                          {canDelete && (confirmDeleteId === chq.id ? (
                             <span className="inline-flex items-center gap-1 ml-1">
                               <button
                                 type="button"
@@ -1134,7 +1236,7 @@ export function ChequeManagementView() {
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
-                          )}
+                          ))}
                         </div>
                       </td>
                     </tr>
@@ -1405,6 +1507,17 @@ export function ChequeManagementView() {
                 >
                   Cancel
                 </button>
+                {canPrint && (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => saveChequeRecord(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100 disabled:opacity-50"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    {submitting ? 'Saving...' : 'Save & Print'}
+                  </button>
+                )}
                 <button
                   type="submit"
                   disabled={submitting}
@@ -1659,6 +1772,13 @@ export function ChequeManagementView() {
           </div>
         </div>
       )}
+
+      {/* Cheque Leaf & Advice Print Modal */}
+      <ChequePrintModal
+        cheque={printCheque}
+        onClose={() => setPrintCheque(null)}
+        companyInfo={companyInfo}
+      />
     </div>
   );
 }

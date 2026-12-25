@@ -1099,24 +1099,22 @@ export const SalesmanMobileBookingApp: React.FC<{
         further_tax_percent: variant?.further_tax_percent ?? item.further_tax_percent ?? 0,
       });
 
-      const taxBreakdown = isTaxExempt
-        ? { salesTax: 0, furtherTax: 0, totalTax: 0 }
-        : calculateLineTaxBreakdown({
-            grossAmount: gross,
-            quantity: qty,
-            bonusQuantity: bestBonusQty,
-            unitsPerPack: Math.max(1, Number(item.units_per_pack || 1)),
-            discountAmount: totalDiscAmt,
-            retailPrice: Number(variant?.retail_price ?? item.retail_price ?? 0),
-            tradePrice,
-            purchasePrice: Number(variant?.purchase_price ?? item.purchase_price ?? 0),
-            taxMode: taxCfg.tax_mode,
-            taxType: taxCfg.tax_type,
-            taxValue: taxCfg.tax_value,
-            taxPercent: taxCfg.tax_percent,
-            furtherTaxPercent: taxCfg.further_tax_percent,
-            isUnregisteredBuyer,
-          });
+      const taxBreakdown = calculateLineTaxBreakdown({
+        grossAmount: gross,
+        quantity: qty,
+        bonusQuantity: bestBonusQty,
+        unitsPerPack: Math.max(1, Number(item.units_per_pack || 1)),
+        discountAmount: totalDiscAmt,
+        retailPrice: Number(variant?.retail_price ?? item.retail_price ?? 0),
+        tradePrice,
+        purchasePrice: Number(variant?.purchase_price ?? item.purchase_price ?? 0),
+        taxMode: taxCfg.tax_mode,
+        taxType: taxCfg.tax_type,
+        taxValue: taxCfg.tax_value,
+        taxPercent: taxCfg.tax_percent,
+        furtherTaxPercent: taxCfg.further_tax_percent,
+        isUnregisteredBuyer,
+      });
 
       const lineTotal = round2(netAmt + taxBreakdown.salesTax + taxBreakdown.furtherTax);
 

@@ -734,8 +734,11 @@ export const ChromeWorkspaceTabs: React.FC<ChromeWorkspaceTabsProps> = ({
           accessibleRemaining[0];
         if (fallback) {
           onSelectTab(fallback.id);
-        } else {
+        } else if (canAccessTab('dashboard')) {
           onSelectTab('dashboard');
+        } else {
+          const firstCatalog = CHROME_TAB_CATALOG.find((entry) => canAccessTab(entry.id));
+          onSelectTab(firstCatalog ? firstCatalog.id : 'quick-access');
         }
       }
       return remaining.length > 0 ? remaining : DEFAULT_PINNED_TABS;
@@ -760,6 +763,7 @@ export const ChromeWorkspaceTabs: React.FC<ChromeWorkspaceTabsProps> = ({
 
   const handleOpenOrAddTab = (tabId: NavTabId, pinIt: boolean = false) => {
     const cid = canonicalizeChromeTabId(tabId);
+    if (!canAccessTab(cid)) return;
     setTabs((prev) => {
       const existing = prev.find((t) => t.id === cid);
       if (existing) {

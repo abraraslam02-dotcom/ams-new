@@ -1612,8 +1612,15 @@ accountingRouter.get('/ledgers/general', (req: Request, res: Response) => {
  * GET /api/accounting/ledgers/cash-book
  * Cash Book: Opening Cash, Cash Receipts, Cash Payments, Closing Cash & Daily Cash Balance
  */
-accountingRouter.get('/ledgers/cash-book', (req: Request, res: Response) => {
+accountingRouter.get('/ledgers/cash-book', (req: AuthenticatedRequest, res: Response) => {
   try {
+    if (req.user?.role !== 'Super Admin' && !req.permissions?.cashbook?.can_view) {
+      return res.status(403).json({
+        success: false,
+        error: "Permission denied: Your account is not authorized to access Cashbook ('cashbook:view').",
+        code: 'INSUFFICIENT_PERMISSIONS',
+      });
+    }
     const db = getDatabase();
     const { accountId, startDate, endDate, q } = req.query;
 

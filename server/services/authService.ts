@@ -47,37 +47,104 @@ export interface SessionRecord {
   created_at: string;
 }
 
-export const PERMISSION_MODULES: Array<{ key: string; label: string; description: string }> = [
-  { key: 'dashboard', label: 'Dashboard', description: 'Store executive dashboard and KPIs' },
-  { key: 'items', label: 'Items / Inventory', description: 'Item master catalog, batches, and stock management' },
-  { key: 'accounts', label: 'Accounts', description: 'Customer & supplier chart of accounts and ledgers' },
-  { key: 'sales', label: 'Sales', description: 'Sales invoices and sales register' },
-  { key: 'purchases', label: 'Purchases', description: 'Purchase bills and supplier invoices' },
-  { key: 'sale_returns', label: 'Sales Return', description: 'Customer sales returns and credit notes' },
-  { key: 'purchase_returns', label: 'Purchase Return', description: 'Supplier purchase returns and debit notes' },
-  { key: 'cashbook', label: 'Cashbook', description: 'Daily cash book receipts and payments' },
-  { key: 'expenses', label: 'Expenses', description: 'Operational expense vouchers' },
-  { key: 'reports', label: 'Reports', description: 'Financial statements, sales, and inventory analytics' },
-  { key: 'closing', label: 'Closing Management', description: 'Daily, Monthly, Yearly & Stock closing, carry-forward, and period locking' },
-  { key: 'backup', label: 'Backup & Restore', description: 'Database backup creation and recovery' },
-  { key: 'settings', label: 'Application Settings', description: 'Store settings, printer setup, and more options' },
-  { key: 'users', label: 'User Management', description: 'Super Admin user accounts and individual permissions' },
-  { key: 'supply_booking', label: 'Supply: Order & Booking', description: 'Order forms, order booking, salesmen, and Towns/Areas' },
-  { key: 'supply_packing', label: 'Supply: Town Supply & Packing', description: 'Town-wise supply creation and packing management' },
-  { key: 'supply_dispatch', label: 'Supply: Dispatch & Delivery', description: 'Supply dispatch challans and stock deduction' },
-  { key: 'supply_returns', label: 'Supply: Salesman Returns', description: 'Salesman stock returns, saleable & damaged stock' },
-  { key: 'supply_billing', label: 'Supply: Final Billing', description: 'Final sales invoice generation from delivered supplies' },
-  { key: 'supply_recovery', label: 'Supply: Recovery & Settlement', description: 'Party/Town/Supply recovery receipts and salesman settlement' },
-  { key: 'supply_reports', label: 'Supply: Distribution Reports', description: 'Booking, supply, return, billing, and recovery reports' },
-  { key: 'payroll', label: 'Payroll & HR Management', description: 'Payroll & HR dashboard, employee management, and salary operations' },
-  { key: 'payroll_employees', label: 'Payroll: Employee Management', description: 'Add, edit, view, and manage employees and salary structures' },
-  { key: 'payroll_attendance', label: 'Payroll: Attendance Management', description: 'Daily attendance, check-in/out, overtime, and attendance correction' },
-  { key: 'payroll_leave', label: 'Payroll: Leave Management', description: 'Employee leave requests, approvals, and annual leave quotas' },
-  { key: 'payroll_process', label: 'Payroll: Process Payroll', description: 'Calculate, preview, and process monthly payroll sheets' },
-  { key: 'payroll_approve', label: 'Payroll: Approve & Reopen Payroll', description: 'Finalize monthly payrolls, post accounting journals, and reopen payrolls' },
-  { key: 'payroll_payments', label: 'Payroll: Record Salary Payments', description: 'Record partial or full salary payments and print salary slips' },
-  { key: 'payroll_advances_loans', label: 'Payroll: Advances & Loans', description: 'Disburse employee salary advances/loans and manage installment recoveries' },
-  { key: 'payroll_reports', label: 'Payroll: HR & Payroll Reports', description: 'View, print, and export all 25 Employee, Attendance, and Payroll reports' },
+export const PERMISSION_MODULES: Array<{ key: string; label: string; description: string; category: string }> = [
+  // General
+  { key: 'dashboard', category: 'General', label: 'Dashboard Overview', description: 'Store executive dashboard, KPIs, and summary charts' },
+  { key: 'quick_access', category: 'General', label: 'Quick Access / Shortcuts', description: 'Personalized Quick Access shortcut hub' },
+
+  // A. Item Management
+  { key: 'items', category: 'Items', label: 'Item Master & Categories', description: 'Item master catalog, categories, groups, search, and import/export' },
+  { key: 'item_variants', category: 'Items', label: 'Variant Management', description: 'Item variants setup and variant stock reports' },
+  { key: 'item_barcode', category: 'Items', label: 'Item Barcode Generator', description: 'Generate and print item barcode stickers' },
+  { key: 'item_offers', category: 'Items', label: 'Trade Deals & Gift Items', description: 'Trade offers, bonus schemes, gift items, and offer reports' },
+  { key: 'item_claims', category: 'Items', label: 'Item Claims', description: 'Damaged/expired supplier item claims' },
+
+  // F. Inventory & Warehouse
+  { key: 'inventory', category: 'Inventory', label: 'Stock Overview & Valuation', description: 'Current stock datasheet, stock statement, valuation, and physical verification' },
+  { key: 'batch_expiry', category: 'Inventory', label: 'Batch, Expiry & FIFO Queue', description: 'Batch & expiry management, near expiry, expired items, and FIFO queue' },
+  { key: 'stock_adjustment', category: 'Inventory', label: 'Stock Adjustment', description: 'Manual stock quantity adjustments and variance entries' },
+  { key: 'stock_transfer', category: 'Inventory', label: 'Stock Transfer & Warehouses', description: 'Inter-warehouse stock transfers and warehouse master' },
+  { key: 'item_ledger', category: 'Inventory', label: 'Item Ledger & Movement Log', description: 'Item-wise stock ledger, item log, and movement history' },
+  { key: 'low_stock', category: 'Inventory', label: 'Low Stock & Demand Orders', description: '45-day demand alerts and company product order sheets' },
+
+  // B. Party & Accounts
+  { key: 'accounts', category: 'Party & Accounts', label: 'Accounts Master & COA', description: 'Chart of accounts, account groups, and general account management' },
+  { key: 'party_customers', category: 'Party & Accounts', label: 'Customers & Receivables', description: 'Customer directory and customer outstanding aging' },
+  { key: 'party_suppliers', category: 'Party & Accounts', label: 'Suppliers & Payables', description: 'Supplier directory and supplier outstanding aging' },
+  { key: 'party_ledger', category: 'Party & Accounts', label: 'Party & Account Ledgers', description: 'Customer ledger, supplier ledger, general ledger, and account statements' },
+  { key: 'recovery_payments', category: 'Party & Accounts', label: 'Recovery & Supplier Payments', description: 'Customer recovery receipts and supplier payment settlements' },
+  { key: 'party_special_discounts', category: 'Party & Accounts', label: 'Party Special Discounts', description: 'Customer-specific item discount rules' },
+  { key: 'staff_salesmen', category: 'Party & Accounts', label: 'Salesman Management', description: 'Salesman directory and area assignments' },
+
+  // C. Sales Management
+  { key: 'sales', category: 'Sales', label: 'Sales Invoice (POS / Access)', description: 'Create/edit sales invoices and invoice lookup' },
+  { key: 'sales_register', category: 'Sales', label: 'Sales History / Register', description: 'View, filter, and reprint posted sales invoices' },
+  { key: 'sale_returns', category: 'Sales', label: 'Sales Return & Return Register', description: 'Customer sales returns, credit notes, and return history' },
+  { key: 'sales_held', category: 'Sales', label: 'Held / Draft Invoices', description: 'Manage held, pending, and draft sales invoices' },
+  { key: 'sales_availability', category: 'Sales', label: 'Availability Bills', description: 'Availability estimates and quotation bills' },
+  { key: 'sales_hand_carry', category: 'Sales', label: 'Hand Carry Register', description: 'Hand carry cash sales slips and settlement register' },
+  { key: 'delivery_dispatch', category: 'Sales', label: 'Deliveryman & Dispatch', description: 'Deliveryman directory and delivery tracking' },
+
+  // D. Purchase Management
+  { key: 'purchases', category: 'Purchases', label: 'Purchase Invoice & Lookup', description: 'Create/edit purchase bills and purchase lookup' },
+  { key: 'purchase_register', category: 'Purchases', label: 'Purchase History & Reports', description: 'Purchase register, supplier purchase reports, and analysis' },
+  { key: 'purchase_returns', category: 'Purchases', label: 'Purchase Return', description: 'Supplier purchase returns and debit notes' },
+
+  // E. Financial & Cashbook
+  { key: 'cashbook', category: 'Financial & Cash', label: 'Cashbook & Cash Drawer', description: 'Daily cash book receipts/payments and cash drawer ledger' },
+  { key: 'local_udhar', category: 'Financial & Cash', label: 'Local Udhar Register', description: 'Local credit/udhar khata register' },
+  { key: 'bank_book', category: 'Financial & Cash', label: 'Bank Book & Bank Ledger', description: 'Bank accounts ledger, deposits, and withdrawals' },
+  { key: 'expenses', category: 'Financial & Cash', label: 'Expenses & Income', description: 'Operational expense vouchers and other income summaries' },
+  { key: 'vouchers', category: 'Financial & Cash', label: 'Accounting Vouchers', description: 'CRV, CPV, BRV, BPV, JV, and Contra vouchers' },
+  { key: 'cheque_management', category: 'Financial & Cash', label: 'Cheque & PDC Register', description: 'Post-dated cheques (PDC) and cheque clearing management' },
+  { key: 'committees', category: 'Financial & Cash', label: 'Committee (BC) Management', description: 'Committee (BC) pools, installments, and payouts' },
+  { key: 'loans_investments', category: 'Financial & Cash', label: 'Loans & Investments', description: 'Loans, RF advances, and investment tracking' },
+  { key: 'tax_management', category: 'Financial & Cash', label: 'Advance Tax & Tax Reports', description: 'Advance tax accounting, tax summary, and invoice tax history' },
+  { key: 'tax_settings', category: 'Financial & Cash', label: 'Advance Tax Rate Settings', description: 'Configure Filer/Non-Filer/Exempt advance tax rates' },
+
+  // G. Reports & Analytics
+  { key: 'reports', category: 'Reports & Analytics', label: 'Sales & Financial Reports', description: 'Sales summaries, trial balance, balance sheet, cash flow, and statements' },
+  { key: 'profit_reports', category: 'Reports & Analytics', label: 'Profit & Margin Reports', description: 'Item-wise, invoice-wise, detailed, and account profit & P&L reports' },
+  { key: 'crosstab_analytics', category: 'Reports & Analytics', label: 'Crosstab & Top Performance', description: 'Pivot crosstab analytics and top performance reports' },
+
+  // S. Supply & Distribution
+  { key: 'supply_booking', category: 'Supply & Distribution', label: 'Supply: Order Booking & Towns', description: 'Order forms, order booking, import bookings, towns, and mobile app' },
+  { key: 'supply_packing', category: 'Supply & Distribution', label: 'Supply: Town Supply & Packing', description: 'Town-wise supply creation and packing management' },
+  { key: 'supply_dispatch', category: 'Supply & Distribution', label: 'Supply: Dispatch & Delivery', description: 'Supply dispatch challans and stock deduction' },
+  { key: 'supply_returns', category: 'Supply & Distribution', label: 'Supply: Salesman Returns', description: 'Salesman stock returns, saleable & damaged stock' },
+  { key: 'supply_billing', category: 'Supply & Distribution', label: 'Supply: Final Billing (SUP)', description: 'Final sales invoice generation from delivered supplies' },
+  { key: 'supply_recovery', category: 'Supply & Distribution', label: 'Supply: Recovery & Settlement', description: 'Party/Town/Supply recovery receipts and salesman settlement' },
+  { key: 'supply_reports', category: 'Supply & Distribution', label: 'Supply: Distribution Reports', description: 'Booking, supply, return, billing, and recovery reports' },
+
+  // M/FP. Closing & Financial Position
+  { key: 'closing', category: 'Closing & Growth', label: 'Closing Management', description: 'Daily, Monthly, Yearly & Stock closing, carry-forward, and history' },
+  { key: 'closing_reopen', category: 'Closing & Growth', label: 'Reopen Closed Period', description: 'Unlock and reopen closed accounting periods' },
+  { key: 'financial_position', category: 'Closing & Growth', label: 'Financial Position & Growth', description: 'Assets, liabilities, daily position, growth, and financial audit' },
+
+  // P. Payroll & HR Management
+  { key: 'payroll', category: 'Payroll & HR', label: 'Payroll Dashboard & Structure', description: 'Payroll & HR dashboard and salary structures' },
+  { key: 'payroll_employees', category: 'Payroll & HR', label: 'Payroll: Employee Management', description: 'Add, edit, view, and manage employees' },
+  { key: 'payroll_attendance', category: 'Payroll & HR', label: 'Payroll: Attendance Management', description: 'Daily attendance, check-in/out, and overtime' },
+  { key: 'payroll_leave', category: 'Payroll & HR', label: 'Payroll: Leave Management', description: 'Employee leave requests, approvals, and annual quotas' },
+  { key: 'payroll_process', category: 'Payroll & HR', label: 'Payroll: Process Payroll', description: 'Calculate, preview, and process monthly payroll sheets' },
+  { key: 'payroll_approve', category: 'Payroll & HR', label: 'Payroll: Approve & Reopen', description: 'Finalize monthly payrolls, post journals, and reopen payrolls' },
+  { key: 'payroll_payments', category: 'Payroll & HR', label: 'Payroll: Salary Payments & Slips', description: 'Record salary payments and print salary slips' },
+  { key: 'payroll_advances_loans', category: 'Payroll & HR', label: 'Payroll: Advances & Loans', description: 'Disburse employee salary advances/loans and recoveries' },
+  { key: 'payroll_reports', category: 'Payroll & HR', label: 'Payroll: HR & Payroll Reports', description: 'View, print, and export Employee, Attendance, and Payroll reports' },
+
+  // MR. Medical Representative Management
+  { key: 'mr', category: 'MR Management', label: 'MR Dashboard & Performance', description: 'MR registration, principals, groups, hierarchy, and performance reports' },
+  { key: 'mr_targets_closing', category: 'MR Management', label: 'MR Targets, Closing & WhatsApp', description: 'Monthly targets, MR monthly closing, and WhatsApp reports' },
+  { key: 'mr_settings', category: 'MR Management', label: 'MR Settings', description: 'Configure Medical Representative module rules' },
+
+  // H. System & Administration
+  { key: 'settings', category: 'System & Admin', label: 'Store & Printer Settings', description: 'Company profile, store preferences, and printer setup' },
+  { key: 'more_options', category: 'System & Admin', label: 'Sales Invoice More Options', description: 'Advanced invoice behavior and customization options' },
+  { key: 'backup', category: 'System & Admin', label: 'Backup & Restore', description: 'Database backup creation, verification, and recovery' },
+  { key: 'audit_logs', category: 'System & Admin', label: 'System & Security Logs', description: 'View user login history and security audit logs' },
+  { key: 'database_tools', category: 'System & Admin', label: 'Database Status & System Info', description: 'Database health, diagnostics, and system information' },
+  { key: 'master_reset', category: 'System & Admin', label: 'Master Reset (Restricted)', description: 'Reset demo or transaction data (Super Admin recommended)' },
+  { key: 'users', category: 'System & Admin', label: 'User Management', description: 'Manage user accounts, passwords, and individual permissions' },
 ];
 
 const initializedDbHandles = new WeakSet<Database.Database>();
@@ -291,11 +358,23 @@ export function initializeUserPermissions(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
   `);
 
+  const sensitiveKeys = new Set([
+    'users',
+    'settings',
+    'backup',
+    'more_options',
+    'master_reset',
+    'audit_logs',
+    'closing_reopen',
+    'tax_settings',
+    'database_tools',
+    'mr_settings',
+  ]);
+
   const tx = db.transaction(() => {
     for (const mod of PERMISSION_MODULES) {
       const p = permissions?.[mod.key];
-      // By default, regular users cannot access User Management or Application Settings unless explicitly granted
-      const isSensitive = mod.key === 'users' || mod.key === 'settings' || mod.key === 'backup';
+      const isSensitive = sensitiveKeys.has(mod.key);
       const defaultCanView = isSensitive ? 0 : 1;
 
       insertStmt.run(
@@ -305,7 +384,7 @@ export function initializeUserPermissions(
         p?.can_create !== undefined ? (p.can_create ? 1 : 0) : (isSensitive ? 0 : 1),
         p?.can_edit !== undefined ? (p.can_edit ? 1 : 0) : (isSensitive ? 0 : 1),
         p?.can_delete !== undefined ? (p.can_delete ? 1 : 0) : 0,
-        p?.can_print !== undefined ? (p.can_print ? 1 : 0) : 1,
+        p?.can_print !== undefined ? (p.can_print ? 1 : 0) : (isSensitive ? 0 : 1),
         p?.can_export !== undefined ? (p.can_export ? 1 : 0) : (isSensitive ? 0 : 1)
       );
     }
@@ -495,19 +574,81 @@ export function getUserPermissions(
     };
   }
 
-  // Ensure all standard modules exist in the returned map
+  const sensitiveKeys = new Set([
+    'users',
+    'settings',
+    'backup',
+    'more_options',
+    'master_reset',
+    'audit_logs',
+    'closing_reopen',
+    'tax_settings',
+    'database_tools',
+    'mr_settings',
+  ]);
+
+  const legacyParentMap: Record<string, string> = {
+    item_variants: 'items',
+    item_barcode: 'items',
+    item_offers: 'items',
+    item_claims: 'items',
+    inventory: 'items',
+    batch_expiry: 'items',
+    stock_adjustment: 'items',
+    stock_transfer: 'items',
+    item_ledger: 'items',
+    low_stock: 'items',
+    party_customers: 'accounts',
+    party_suppliers: 'accounts',
+    party_ledger: 'accounts',
+    recovery_payments: 'accounts',
+    party_special_discounts: 'sales',
+    staff_salesmen: 'sales',
+    sales_register: 'sales',
+    sales_held: 'sales',
+    sales_availability: 'sales',
+    sales_hand_carry: 'sales',
+    delivery_dispatch: 'sales',
+    purchase_register: 'purchases',
+    local_udhar: 'accounts',
+    bank_book: 'accounts',
+    vouchers: 'accounts',
+    cheque_management: 'accounts',
+    committees: 'accounts',
+    loans_investments: 'accounts',
+    tax_management: 'accounts',
+    profit_reports: 'reports',
+    crosstab_analytics: 'reports',
+    financial_position: 'closing',
+  };
+
+  // Ensure all standard modules exist in the returned map with backward-compatible inheritance
   for (const mod of PERMISSION_MODULES) {
     if (!map[mod.key]) {
-      const isSensitive = mod.key === 'users' || mod.key === 'settings' || mod.key === 'backup';
-      map[mod.key] = {
-        module_key: mod.key,
-        can_view: !isSensitive,
-        can_create: !isSensitive,
-        can_edit: !isSensitive,
-        can_delete: false,
-        can_print: true,
-        can_export: !isSensitive,
-      };
+      const parentKey = legacyParentMap[mod.key];
+      const parentPerm = parentKey ? map[parentKey] : undefined;
+      if (parentPerm) {
+        map[mod.key] = {
+          module_key: mod.key,
+          can_view: Boolean(parentPerm.can_view),
+          can_create: Boolean(parentPerm.can_create),
+          can_edit: Boolean(parentPerm.can_edit),
+          can_delete: Boolean(parentPerm.can_delete),
+          can_print: Boolean(parentPerm.can_print),
+          can_export: Boolean(parentPerm.can_export),
+        };
+      } else {
+        const isSensitive = sensitiveKeys.has(mod.key);
+        map[mod.key] = {
+          module_key: mod.key,
+          can_view: !isSensitive,
+          can_create: !isSensitive,
+          can_edit: !isSensitive,
+          can_delete: false,
+          can_print: !isSensitive,
+          can_export: !isSensitive,
+        };
+      }
     }
   }
 

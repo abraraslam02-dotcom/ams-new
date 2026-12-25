@@ -4024,25 +4024,23 @@ supplyRouter.post('/supplies/:id/finalize-billing', (req: Request, res: Response
           further_tax_percent: Number(itemRow?.further_tax_percent ?? 0),
         });
 
-        const taxBreakdown = isCustomerTaxExempt
-          ? { taxMode: resolvedLineTax.tax_mode, taxBase: 0, salesTax: 0, furtherTax: 0, totalTax: 0, isInclusive: false }
-          : calculateLineTaxBreakdown({
-              grossAmount,
-              quantity: billQty,
-              bonusQuantity: bonusQty,
-              looseQuantity: 0,
-              unitsPerPack: parsed.unitsPerPack,
-              discountAmount: discAmount,
-              retailPrice: Number((useVarCustom ? variantRow?.retail_price : undefined) || itemRow?.retail_price || 0),
-              tradePrice: Number((useVarCustom ? variantRow?.trade_price : undefined) || itemRow?.trade_price || unitPrice),
-              purchasePrice: Number((useVarCustom ? variantRow?.purchase_price : undefined) || itemRow?.purchase_price || 0),
-              taxMode: resolvedLineTax.tax_mode,
-              taxType: resolvedLineTax.tax_type,
-              taxValue: resolvedLineTax.tax_value,
-              taxPercent: resolvedLineTax.tax_percent,
-              furtherTaxPercent: resolvedLineTax.further_tax_percent,
-              isUnregisteredBuyer,
-            });
+        const taxBreakdown = calculateLineTaxBreakdown({
+          grossAmount,
+          quantity: billQty,
+          bonusQuantity: bonusQty,
+          looseQuantity: 0,
+          unitsPerPack: parsed.unitsPerPack,
+          discountAmount: discAmount,
+          retailPrice: Number((useVarCustom ? variantRow?.retail_price : undefined) || itemRow?.retail_price || 0),
+          tradePrice: Number((useVarCustom ? variantRow?.trade_price : undefined) || itemRow?.trade_price || unitPrice),
+          purchasePrice: Number((useVarCustom ? variantRow?.purchase_price : undefined) || itemRow?.purchase_price || 0),
+          taxMode: resolvedLineTax.tax_mode,
+          taxType: resolvedLineTax.tax_type,
+          taxValue: resolvedLineTax.tax_value,
+          taxPercent: resolvedLineTax.tax_percent,
+          furtherTaxPercent: resolvedLineTax.further_tax_percent,
+          isUnregisteredBuyer,
+        });
 
         const lineTotal = round2(grossAmount + taxBreakdown.salesTax + taxBreakdown.furtherTax - discAmount);
         const totalUnits = round2((billQty + bonusQty) * parsed.unitsPerPack);

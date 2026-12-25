@@ -137,6 +137,7 @@ function AppContent() {
     isAuthenticated,
     loading: authLoading,
     user,
+    permissions,
     hasPermission,
     isSuperAdmin,
     refreshAuth,
@@ -209,8 +210,364 @@ function AppContent() {
   const isFullScreenInvoice = isSalesInvoiceTab || isPurchaseInvoiceTab;
   const isCashBookTab = activeTab === 'cash-book-unified' || activeTab === 'cash-book-Daily';
 
+  // Enforce Super Admin and Individual User RBAC Permissions across all modules
+  const canAccessTab = useCallback(
+    (tab: NavTabId): boolean => {
+      if (isSuperAdmin) return true;
+
+      // Strictly isolated financial tabs (check BEFORE broad group prefixes like ledger- or fin-)
+      if (
+        tab === 'cash-book-unified' ||
+        tab === 'cash-book-Daily' ||
+        tab === 'cash-book' ||
+        tab === 'ledger-cash'
+      ) {
+        return hasPermission('cashbook');
+      }
+      if (tab === 'local-udhar-register') return hasPermission('local_udhar');
+      if (tab === 'bank-ledger' || tab === 'ledger-bank') return hasPermission('bank_book');
+      if (
+        tab === 'expense-entry' ||
+        tab === 'fin-expense-summary' ||
+        tab === 'financial-income' ||
+        tab === 'fin-income-summary'
+      ) {
+        return hasPermission('expenses');
+      }
+      if (
+        tab === 'receipt-voucher' ||
+        tab === 'payment-voucher' ||
+        tab === 'bank-receipt' ||
+        tab === 'bank-payment' ||
+        tab === 'journal-voucher' ||
+        tab === 'contra-voucher' ||
+        tab.startsWith('voucher-')
+      ) {
+        return hasPermission('vouchers');
+      }
+      if (tab === 'cheque-management') return hasPermission('cheque_management');
+      if (tab === 'committee-management') return hasPermission('committees');
+      if (tab === 'loans-investments-management') return hasPermission('loans_investments');
+      if (
+        tab === 'advance-management' ||
+        tab === 'tax-advance-accounting' ||
+        tab === 'tax-summary' ||
+        tab === 'tax-invoice-history' ||
+        tab === 'tax-history' ||
+        tab === 'fin-advance-tax-report'
+      ) {
+        return hasPermission('tax_management');
+      }
+      if (tab === 'tax-settings') return hasPermission('tax_settings');
+
+      // General
+      if (tab === 'dashboard') return hasPermission('dashboard');
+      if (tab === 'quick-access') return hasPermission('quick_access');
+
+      // System & Admin
+      if (tab === 'users' || tab === 'users-manage') return isSuperAdmin || hasPermission('users');
+      if (tab === 'more-options') return hasPermission('more_options');
+      if (tab === 'backup-restore') return hasPermission('backup');
+      if (tab === 'audit-logs') return hasPermission('audit_logs');
+      if (tab === 'database' || tab === 'system-admin' || tab === 'system-info') {
+        return hasPermission('database_tools');
+      }
+      if (tab === 'master-reset') return hasPermission('master_reset');
+      if (tab === 'company-settings' || tab === 'system-settings' || tab === 'printer-setup') {
+        return hasPermission('settings');
+      }
+
+      // Items & Inventory
+      if (
+        tab === 'items' ||
+        tab === 'items-master' ||
+        tab === 'item-categories' ||
+        tab === 'item-groups' ||
+        tab === 'item-search' ||
+        tab === 'item-import-export' ||
+        tab === 'data-import-export'
+      ) {
+        return hasPermission('items');
+      }
+      if (tab === 'item-variants' || tab === 'inv-variant-reports') {
+        return hasPermission('item_variants');
+      }
+      if (tab === 'item-barcode-generator') return hasPermission('item_barcode');
+      if (
+        tab === 'item-offers' ||
+        tab === 'trade-deals-offers' ||
+        tab === 'offer-discount-reports'
+      ) {
+        return hasPermission('item_offers');
+      }
+      if (tab === 'item-claims') return hasPermission('item_claims');
+      if (
+        tab === 'batch-expiry' ||
+        tab === 'fifo-batch-control' ||
+        tab === 'expiry-alerts' ||
+        tab === 'near-expiry' ||
+        tab === 'expired-items' ||
+        tab === 'inv-datasheet' ||
+        tab === 'inv-expiry' ||
+        tab === 'inv-near-expiry' ||
+        tab === 'inv-expired'
+      ) {
+        return hasPermission('batch_expiry');
+      }
+      if (tab === 'stock-adjustment' || tab === 'inv-adjustment') {
+        return hasPermission('stock_adjustment');
+      }
+      if (tab === 'stock-transfer' || tab === 'warehouses-master' || tab === 'inv-transfer') {
+        return hasPermission('stock_transfer');
+      }
+      if (
+        tab === 'item-ledger' ||
+        tab === 'item-log' ||
+        tab === 'stock-movement' ||
+        tab === 'inv-ledger'
+      ) {
+        return hasPermission('item_ledger');
+      }
+      if (
+        tab === 'low-stock' ||
+        tab === 'inv-low-stock' ||
+        tab === 'inv-company-product-order'
+      ) {
+        return hasPermission('low_stock');
+      }
+      if (
+        tab === 'inventory' ||
+        tab === 'inventory-overview' ||
+        tab === 'inv-overview' ||
+        tab === 'inv-current' ||
+        tab === 'stock-datasheet' ||
+        tab === 'stock-statement' ||
+        tab === 'inv-stock-statement' ||
+        tab === 'stock-valuation' ||
+        tab === 'physical-verification' ||
+        tab === 'inv-verification' ||
+        tab === 'detailed-stock-report' ||
+        tab === 'inv-detailed-stock' ||
+        tab === 'report-item-reports'
+      ) {
+        return hasPermission('inventory');
+      }
+
+      // Party & Accounts
+      if (
+        tab === 'party-customers' ||
+        tab === 'aging-receivables' ||
+        tab === 'fin-customer-outstanding'
+      ) {
+        return hasPermission('party_customers');
+      }
+      if (
+        tab === 'party-suppliers' ||
+        tab === 'aging-payables' ||
+        tab === 'fin-supplier-outstanding'
+      ) {
+        return hasPermission('party_suppliers');
+      }
+      if (
+        tab === 'party-ledger' ||
+        tab === 'ledger-customer' ||
+        tab === 'ledger-supplier' ||
+        tab === 'general-ledger' ||
+        tab === 'ledger-general' ||
+        tab === 'account-statement' ||
+        tab === 'ledger-statement'
+      ) {
+        return hasPermission('party_ledger');
+      }
+      if (
+        tab === 'recovery-sheet' ||
+        tab === 'supplier-payments' ||
+        tab === 'payment-receive' ||
+        tab === 'payment-customer-receipt' ||
+        tab === 'payment-cash' ||
+        tab === 'payment-bank'
+      ) {
+        return hasPermission('recovery_payments');
+      }
+      if (tab === 'party-special-discounts') return hasPermission('party_special_discounts');
+      if (tab === 'staff-salesmen') return hasPermission('staff_salesmen');
+      if (
+        tab === 'party-master' ||
+        tab === 'accounts-master' ||
+        tab === 'accounts' ||
+        tab === 'account-groups' ||
+        tab === 'coa-hierarchy'
+      ) {
+        return hasPermission('accounts');
+      }
+
+      // Sales
+      if (
+        tab === 'sales' ||
+        tab === 'sales-new' ||
+        tab === 'sales-pos' ||
+        tab === 'sales-lookup'
+      ) {
+        return hasPermission('sales');
+      }
+      if (tab === 'sales-register') return hasPermission('sales_register');
+      if (
+        tab === 'sales-return' ||
+        tab === 'sale-returns' ||
+        tab === 'sales-return-register'
+      ) {
+        return hasPermission('sale_returns');
+      }
+      if (tab === 'sales-held') return hasPermission('sales_held');
+      if (tab === 'sales-availability') return hasPermission('sales_availability');
+      if (tab === 'sales-hand-carry') return hasPermission('sales_hand_carry');
+      if (
+        tab === 'deliveryman-master' ||
+        tab === 'delivery-tracking' ||
+        tab === 'staff-deliverymen' ||
+        tab === 'staff-deliveries'
+      ) {
+        return hasPermission('delivery_dispatch');
+      }
+
+      // Purchases
+      if (tab === 'purchases' || tab === 'purchases-bill' || tab === 'purchase-lookup') {
+        return hasPermission('purchases');
+      }
+      if (
+        tab === 'purchase-history' ||
+        tab === 'purchase-reports' ||
+        tab === 'purchase-supplier-report' ||
+        tab === 'report-item-purchases' ||
+        tab === 'report-purchase-analysis'
+      ) {
+        return hasPermission('purchase_register');
+      }
+      if (tab === 'purchase-returns' || tab === 'purchases-return') {
+        return hasPermission('purchase_returns');
+      }
+
+      // Profit & Analytics & Financial Reports
+      if (
+        tab === 'sales-profit-report' ||
+        tab === 'invoice-profit-report' ||
+        tab === 'detailed-profit-report' ||
+        tab === 'report-profit' ||
+        tab === 'report-account-profit' ||
+        tab === 'profit-loss' ||
+        tab === 'fin-profit-loss'
+      ) {
+        return hasPermission('profit_reports');
+      }
+      if (tab === 'crosstab-analytics' || tab === 'top-performance-reports') {
+        return hasPermission('crosstab_analytics');
+      }
+      if (
+        tab === 'sales-reports' ||
+        tab === 'sales-customer-wise' ||
+        tab === 'sales-salesman-wise' ||
+        tab === 'sales-daily-summary' ||
+        tab === 'sales-discount-report' ||
+        tab === 'sales-return-report' ||
+        tab === 'financial-reports' ||
+        tab === 'trial-balance' ||
+        tab === 'balance-sheet' ||
+        tab === 'fin-trial-balance' ||
+        tab === 'fin-balance-sheet' ||
+        tab === 'fin-cash-flow' ||
+        tab === 'fin-day-book' ||
+        tab === 'fin-account-summary' ||
+        tab === 'report-daily-sales' ||
+        tab === 'report-monthly-sales' ||
+        tab === 'report-item-sales' ||
+        tab === 'report-customer-sales' ||
+        tab === 'report-quarterly' ||
+        tab === 'report-discount' ||
+        tab === 'report-sales-return'
+      ) {
+        return hasPermission('reports');
+      }
+
+      // Supply & Distribution
+      if (
+        tab === 'supply-dashboard' ||
+        tab === 'supply-salesmen' ||
+        tab === 'supply-towns' ||
+        tab === 'supply-order-forms' ||
+        tab === 'supply-bookings' ||
+        tab === 'supply-import-bookings' ||
+        tab === 'mobile-booking-app'
+      ) {
+        return hasPermission('supply_booking');
+      }
+      if (tab === 'supply-creation' || tab === 'supply-packing') {
+        return hasPermission('supply_packing');
+      }
+      if (tab === 'supply-dispatch') return hasPermission('supply_dispatch');
+      if (tab === 'supply-returns') return hasPermission('supply_returns');
+      if (tab === 'supply-billing' || tab === 'supply-invoice-register') {
+        return hasPermission('supply_billing');
+      }
+      if (tab === 'supply-recovery' || tab === 'supply-settlement') {
+        return hasPermission('supply_recovery');
+      }
+      if (tab === 'supply-reports') return hasPermission('supply_reports');
+
+      // Closing & Financial Position
+      if (tab === 'closing-reopen') return hasPermission('closing_reopen');
+      if (tab.startsWith('closing-')) return hasPermission('closing');
+      if (tab.startsWith('fin-pos-')) return hasPermission('financial_position');
+
+      // Payroll & HR
+      if (tab === 'payroll-employees') return hasPermission('payroll_employees');
+      if (tab === 'payroll-attendance') return hasPermission('payroll_attendance');
+      if (tab === 'payroll-leaves') return hasPermission('payroll_leave');
+      if (tab === 'payroll-processing') return hasPermission('payroll_process');
+      if (tab === 'payroll-payments' || tab === 'payroll-slips') {
+        return hasPermission('payroll_payments');
+      }
+      if (tab === 'payroll-advances-loans') return hasPermission('payroll_advances_loans');
+      if (tab === 'payroll-reports') return hasPermission('payroll_reports');
+      if (tab.startsWith('payroll-')) return hasPermission('payroll');
+
+      // MR Management
+      if (
+        tab === 'mr-targets' ||
+        tab === 'mr-monthly-closing' ||
+        tab === 'mr-whatsapp-reports'
+      ) {
+        return hasPermission('mr_targets_closing');
+      }
+      if (tab === 'mr-settings') return hasPermission('mr_settings');
+      if (tab.startsWith('mr-')) return hasPermission('mr');
+
+      return false;
+    },
+    [isSuperAdmin, hasPermission]
+  );
+
+  const getFirstPermittedTab = useCallback((): NavTabId => {
+    const candidates: NavTabId[] = [
+      'dashboard',
+      'quick-access',
+      'sales-new',
+      'sales-register',
+      'purchases',
+      'items-master',
+      'party-customers',
+      'sales-reports',
+      'financial-reports',
+      'company-settings',
+    ];
+    for (const c of candidates) {
+      if (canAccessTab(c)) return c;
+    }
+    return 'quick-access';
+  }, [canAccessTab]);
+
   const handleSelectTab = useCallback(
     (nextTab: NavTabId) => {
+      if (!canAccessTab(nextTab)) return;
       if (
         !['sales-new', 'sales-pos', 'sales', 'purchases', 'purchases-bill'].includes(activeTab)
       ) {
@@ -222,13 +579,14 @@ function AppContent() {
       }
       setActiveTab(nextTab);
     },
-    [activeTab]
+    [activeTab, canAccessTab]
   );
 
   const handleNavigateFromCashbookToLedger = useCallback(
     (partyType: 'customer' | 'supplier', partyId: number) => {
       if (!partyId) return;
       const targetTab: NavTabId = partyType === 'customer' ? 'party-ledger' : 'ledger-supplier';
+      if (!canAccessTab(targetTab)) return;
       const navKey = `${partyType}:${partyId}`;
       const now = Date.now();
       if (
@@ -246,7 +604,13 @@ function AppContent() {
       }
       cashbookLedgerNavRef.current = { key: navKey, ts: now };
       setQuickShortcut(null);
-      setCashbookReturnTab(isCashBookTab ? activeTab : 'cash-book-unified');
+      setCashbookReturnTab(
+        isCashBookTab && canAccessTab(activeTab)
+          ? activeTab
+          : canAccessTab('cash-book-unified')
+            ? 'cash-book-unified'
+            : null
+      );
       setLedgerPreselect((prev) => ({
         tab: partyType,
         accountId: partyId,
@@ -254,23 +618,28 @@ function AppContent() {
       }));
       setActiveTab(targetTab);
     },
-    [activeTab, isCashBookTab, ledgerPreselect]
+    [activeTab, isCashBookTab, ledgerPreselect, canAccessTab]
   );
 
   const handleBackToCashbook = useCallback(() => {
     const target = cashbookReturnTab || 'cash-book-unified';
     setCashbookReturnTab(null);
-    setActiveTab(target);
-  }, [cashbookReturnTab]);
+    if (canAccessTab(target)) {
+      setActiveTab(target);
+    } else {
+      setActiveTab(getFirstPermittedTab());
+    }
+  }, [cashbookReturnTab, canAccessTab, getFirstPermittedTab]);
 
   const handleCloseFullScreenInvoice = useCallback(() => {
-    const target =
+    const candidate =
       previousTab &&
-      !['sales-new', 'sales-pos', 'sales', 'purchases', 'purchases-bill'].includes(previousTab)
+      !['sales-new', 'sales-pos', 'sales', 'purchases', 'purchases-bill'].includes(previousTab) &&
+      canAccessTab(previousTab)
         ? previousTab
-        : 'dashboard';
-    setActiveTab(target);
-  }, [previousTab]);
+        : getFirstPermittedTab();
+    setActiveTab(candidate);
+  }, [previousTab, canAccessTab, getFirstPermittedTab]);
 
   useEffect(() => {
     setVisitedTabs((prev) => {
@@ -339,141 +708,7 @@ function AppContent() {
     });
   }, []);
 
-  // Enforce Super Admin and Individual User RBAC Permissions
-  const canAccessTab = useCallback(
-    (tab: NavTabId): boolean => {
-      if (isSuperAdmin) return true;
-      if (tab === 'users' || tab === 'users-manage' || tab === 'more-options') {
-        return false; // Only Super Admin has access to User Management and More Options
-      }
-      if (tab === 'quick-access') return true;
-      if (tab === 'dashboard') return hasPermission('dashboard');
-      if (
-        tab === 'items' ||
-        tab === 'items-master' ||
-        tab === 'item-variants' ||
-        tab === 'item-barcode-generator' ||
-        tab === 'item-categories' ||
-        tab === 'item-groups' ||
-        tab === 'item-search' ||
-        tab === 'item-offers' ||
-        tab === 'item-import-export' ||
-        tab === 'item-claims' ||
-        tab.startsWith('inv-') ||
-        tab.startsWith('stock-') ||
-        tab === 'detailed-stock-report' ||
-        tab === 'inventory' ||
-        tab === 'batch-expiry'
-      ) {
-        return hasPermission('items');
-      }
-      if (tab.startsWith('fin-pos-')) {
-        return (
-          hasPermission('closing') ||
-          hasPermission('accounts') ||
-          hasPermission('reports')
-        );
-      }
-      if (
-        tab.startsWith('party-') ||
-        tab.startsWith('accounts') ||
-        tab.startsWith('voucher-') ||
-        tab.startsWith('payment-') ||
-        tab.startsWith('fin-') ||
-        tab.startsWith('ledger-') ||
-        tab.startsWith('aging-') ||
-        tab === 'recovery-sheet' ||
-        tab === 'supplier-payments' ||
-        tab === 'local-udhar-register' ||
-        tab === 'cheque-management' ||
-        tab === 'staff-salesmen'
-      ) {
-        return (
-          hasPermission('accounts') ||
-          hasPermission('cashbook') ||
-          (tab === 'staff-salesmen' && hasPermission('sales'))
-        );
-      }
-      if (
-        tab === 'sales' ||
-        tab === 'sales-new' ||
-        tab === 'sales-pos' ||
-        tab === 'sales-register' ||
-        tab === 'sales-lookup'
-      ) {
-        return hasPermission('sales');
-      }
-      if (tab === 'sales-return' || tab === 'sale-returns') {
-        return hasPermission('sale_returns');
-      }
-      if (
-        tab === 'purchases' ||
-        tab === 'purchases-bill' ||
-        tab === 'purchase-history' ||
-        tab === 'purchase-lookup'
-      ) {
-        return hasPermission('purchases');
-      }
-      if (tab === 'purchase-returns' || tab === 'purchases-return') {
-        return hasPermission('purchase_returns');
-      }
-      if (tab === 'cash-book' || tab === 'ledger-cash') {
-        return hasPermission('cashbook');
-      }
-      if (tab.includes('expense')) {
-        return hasPermission('expenses');
-      }
-      if (
-        tab === 'crosstab-analytics' ||
-        tab.includes('report') ||
-        tab.startsWith('report-') ||
-        tab.startsWith('sales-')
-      ) {
-        return hasPermission('reports') || hasPermission('sales');
-      }
-      if (tab === 'backup-restore') {
-        return isSuperAdmin || hasPermission('backup') || hasPermission('settings');
-      }
-      if (tab === 'system-settings' || tab === 'company-settings' || tab === 'printer-setup') {
-        return hasPermission('settings');
-      }
-      if (tab.startsWith('closing-')) {
-        if (tab === 'closing-reopen') {
-          return isSuperAdmin || hasPermission('closing') || hasPermission('accounts');
-        }
-        return (
-          hasPermission('closing') ||
-          hasPermission('accounts') ||
-          hasPermission('reports')
-        );
-      }
-      if (tab.startsWith('payroll-')) {
-        return (
-          hasPermission('payroll') ||
-          hasPermission('payroll_employees') ||
-          hasPermission('payroll_attendance') ||
-          hasPermission('payroll_leave') ||
-          hasPermission('payroll_process') ||
-          hasPermission('payroll_approve') ||
-          hasPermission('payroll_payments') ||
-          hasPermission('payroll_advances_loans') ||
-          hasPermission('payroll_reports') ||
-          hasPermission('accounts')
-        );
-      }
-      if (tab.startsWith('mr-')) {
-        return (
-          isSuperAdmin ||
-          hasPermission('reports') ||
-          hasPermission('sales') ||
-          hasPermission('settings') ||
-          true
-        );
-      }
-      return true;
-    },
-    [isSuperAdmin, hasPermission]
-  );
+
 
   // Clean up only obsolete legacy draft keys; NEVER discard active unposted transaction drafts on reload or date change
   useEffect(() => {
@@ -628,13 +863,14 @@ function AppContent() {
     };
   }, [isAuthenticated, fetchSystemData]);
 
-  // Default to Dashboard or Quick Access (if enabled) on fresh login
+  // Default to permitted Dashboard or Quick Access (if enabled) on fresh login
   useEffect(() => {
     if (user) {
       let active = true;
-      setActiveTab(getInitialLandingTab());
+      const initial = getInitialLandingTab();
+      setActiveTab(canAccessTab(initial) ? initial : getFirstPermittedTab());
       void hydrateQuickAccessConfig().then((cfg) => {
-        if (active && cfg.defaultAfterLogin) {
+        if (active && cfg.defaultAfterLogin && canAccessTab('quick-access')) {
           setActiveTab('quick-access');
         }
       });
@@ -643,6 +879,16 @@ function AppContent() {
       };
     }
   }, [user?.id]);
+
+  // If permissions are updated or current tab becomes unpermitted, leave it automatically
+  useEffect(() => {
+    if (isAuthenticated && user && !canAccessTab(activeTab)) {
+      const fallback = getFirstPermittedTab();
+      if (fallback !== activeTab) {
+        setActiveTab(fallback);
+      }
+    }
+  }, [isAuthenticated, user, permissions, activeTab, canAccessTab, getFirstPermittedTab]);
 
   // Global Auto Hourly D: Backup watcher (runs across all tabs for authorized admins)
   useEffect(() => {
@@ -1294,6 +1540,8 @@ function AppContent() {
         <Sidebar
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
+          permissions={permissions}
+          canAccessTab={canAccessTab}
           roleName={user?.role}
           databaseConnected={Boolean(diagnostics?.connected || syncOnline)}
           totalTables={tables.length}
@@ -1361,17 +1609,31 @@ function AppContent() {
             operatingModeStatus={operatingModeStatus}
             loading={loading}
             onRefresh={fetchSystemData}
-            onNavigateToUsers={() => handleSelectTab('users')}
-            onNavigateToMoreOptions={() => handleSelectTab('more-options')}
-            onNavigateToBackupRestore={() => handleSelectTab('backup-restore')}
-            onNavigateToThemes={() => {
-              setSettingsSubTabOverride('color-themes');
-              setSettingsOpenSeq((n) => n + 1);
-              handleSelectTab('company-settings');
-            }}
-            onNavigateToOperatingMode={() => handleSelectTab('system-admin')}
-            onNavigateToAudit={() => handleSelectTab('audit-logs')}
-            onNavigateToClearDemoData={() => handleSelectTab('database')}
+            onNavigateToUsers={canAccessTab('users') ? () => handleSelectTab('users') : undefined}
+            onNavigateToMoreOptions={
+              canAccessTab('more-options') ? () => handleSelectTab('more-options') : undefined
+            }
+            onNavigateToBackupRestore={
+              canAccessTab('backup-restore') ? () => handleSelectTab('backup-restore') : undefined
+            }
+            onNavigateToThemes={
+              canAccessTab('company-settings')
+                ? () => {
+                    setSettingsSubTabOverride('color-themes');
+                    setSettingsOpenSeq((n) => n + 1);
+                    handleSelectTab('company-settings');
+                  }
+                : undefined
+            }
+            onNavigateToOperatingMode={
+              canAccessTab('system-admin') ? () => handleSelectTab('system-admin') : undefined
+            }
+            onNavigateToAudit={
+              canAccessTab('audit-logs') ? () => handleSelectTab('audit-logs') : undefined
+            }
+            onNavigateToClearDemoData={
+              canAccessTab('database') ? () => handleSelectTab('database') : undefined
+            }
             compact={false}
           />
         )}
@@ -1452,11 +1714,11 @@ function AppContent() {
               </p>
               <button
                 type="button"
-                onClick={() => handleSelectTab('dashboard')}
+                onClick={() => handleSelectTab(getFirstPermittedTab())}
                 className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <LayoutDashboard className="w-3.5 h-3.5" />
-                <span>Return to Executive Dashboard</span>
+                <span>Return to Permitted Workspace</span>
               </button>
             </div>
           ) : (
@@ -1589,23 +1851,24 @@ function AppContent() {
                 <StaffAndDeliveryWorkspaceView initialTab="deliveries" />
               )}
 
-              {/* B. PARTY & ACCOUNTS + E. FINANCIAL MANAGEMENT (Keep CashBook mounted once visited) */}
-              {(visitedTabs.has('cash-book-unified') ||
-                visitedTabs.has('cash-book-Daily') ||
-                isCashBookTab ||
-                cashbookReturnTab !== null) && (
-                <div className={isCashBookTab ? 'block' : 'hidden'}>
-                  <CashBookModuleView
-                    isActive={isCashBookTab}
-                    onNavigateToCustomerLedger={(customerId) =>
-                      handleNavigateFromCashbookToLedger('customer', customerId)
-                    }
-                    onNavigateToSupplierLedger={(supplierId) =>
-                      handleNavigateFromCashbookToLedger('supplier', supplierId)
-                    }
-                  />
-                </div>
-              )}
+              {/* B. PARTY & ACCOUNTS + E. FINANCIAL MANAGEMENT (Keep CashBook mounted only if permitted) */}
+              {hasPermission('cashbook') &&
+                (visitedTabs.has('cash-book-unified') ||
+                  visitedTabs.has('cash-book-Daily') ||
+                  isCashBookTab ||
+                  cashbookReturnTab !== null) && (
+                  <div className={isCashBookTab ? 'block' : 'hidden'}>
+                    <CashBookModuleView
+                      isActive={isCashBookTab}
+                      onNavigateToCustomerLedger={(customerId) =>
+                        handleNavigateFromCashbookToLedger('customer', customerId)
+                      }
+                      onNavigateToSupplierLedger={(supplierId) =>
+                        handleNavigateFromCashbookToLedger('supplier', supplierId)
+                      }
+                    />
+                  </div>
+                )}
               {(activeTab === 'coa-hierarchy' || activeTab === 'account-groups') && (
                 <ChartOfAccountsView />
               )}
@@ -1665,15 +1928,16 @@ function AppContent() {
                   <LedgersWorkspaceView initialTab="general" />
                 </div>
               )}
-              {(visitedTabs.has('ledger-cash') || visitedTabs.has('cash-book')) && (
-                <div
-                  className={
-                    activeTab === 'ledger-cash' || activeTab === 'cash-book' ? 'block' : 'hidden'
-                  }
-                >
-                  <LedgersWorkspaceView initialTab="cash-book" />
-                </div>
-              )}
+              {hasPermission('cashbook') &&
+                (visitedTabs.has('ledger-cash') || visitedTabs.has('cash-book')) && (
+                  <div
+                    className={
+                      activeTab === 'ledger-cash' || activeTab === 'cash-book' ? 'block' : 'hidden'
+                    }
+                  >
+                    <LedgersWorkspaceView initialTab="cash-book" />
+                  </div>
+                )}
               {(visitedTabs.has('ledger-bank') || visitedTabs.has('bank-ledger')) && (
                 <div
                   className={
@@ -1903,8 +2167,8 @@ function AppContent() {
                 <div className={activeTab.startsWith('supply-') ? 'block' : 'hidden'}>
                   <SupplyDistributionWorkspace
                     initialView={lastSupplyView}
-                    onNavigate={(view) => setActiveTab(view as NavTabId)}
-                    onOpenMobileApp={() => setActiveTab('mobile-booking-app')}
+                    onNavigate={(view) => handleSelectTab(view as NavTabId)}
+                    onOpenMobileApp={() => handleSelectTab('mobile-booking-app')}
                   />
                 </div>
               )}
@@ -1912,7 +2176,7 @@ function AppContent() {
               {/* SALESMAN MOBILE BOOKING PWA */}
               {activeTab === 'mobile-booking-app' && (
                 <SalesmanMobileBookingApp
-                  onExitMobileMode={() => setActiveTab('supply-dashboard')}
+                  onExitMobileMode={() => handleSelectTab('supply-dashboard')}
                 />
               )}
 
@@ -1972,7 +2236,7 @@ function AppContent() {
                 <div className={mappedInventorySubTab ? 'block' : 'hidden'}>
                   <InventoryWorkspaceView
                     initialSubTab={(mappedInventorySubTab || lastInventorySubTab) as any}
-                    onSubTabChange={(tab) => setActiveTab(tab as any)}
+                    onSubTabChange={(tab) => handleSelectTab(tab as any)}
                   />
                 </div>
               )}
@@ -1988,7 +2252,7 @@ function AppContent() {
                   hasUnsavedInvoiceItems={hasUnsavedInvoiceItems}
                   onOperatingModeChanged={(st) => setOperatingModeStatus(st)}
                   onSettingsUpdated={(updated) => setSettings(updated)}
-                  onNavigateToAuditLogs={() => setActiveTab('audit-logs')}
+                  onNavigateToAuditLogs={() => handleSelectTab('audit-logs')}
                 />
               )}
               {activeTab === 'backup-restore' && (
@@ -1999,10 +2263,10 @@ function AppContent() {
                   hasUnsavedInvoiceItems={hasUnsavedInvoiceItems}
                   onOperatingModeChanged={(st) => setOperatingModeStatus(st)}
                   onSettingsUpdated={(updated) => setSettings(updated)}
-                  onNavigateToAuditLogs={() => setActiveTab('audit-logs')}
+                  onNavigateToAuditLogs={() => handleSelectTab('audit-logs')}
                 />
               )}
-              {activeTab === 'master-reset' && isSuperAdmin && (
+              {activeTab === 'master-reset' && (isSuperAdmin || hasPermission('master_reset')) && (
                 <MasterResetAndLocalBackupPanel
                   initialSection="master-reset"
                   onDataChanged={fetchSystemData}
@@ -2018,12 +2282,14 @@ function AppContent() {
                   hasUnsavedInvoiceItems={hasUnsavedInvoiceItems}
                   onOperatingModeChanged={(st) => setOperatingModeStatus(st)}
                   onSettingsUpdated={(updated) => setSettings(updated)}
-                  onNavigateToAuditLogs={() => setActiveTab('audit-logs')}
+                  onNavigateToAuditLogs={() => handleSelectTab('audit-logs')}
                 />
               )}
 
-              {/* SUPER ADMIN: MORE OPTIONS */}
-              {activeTab === 'more-options' && isSuperAdmin && <MoreOptionsView />}
+              {/* MORE OPTIONS */}
+              {activeTab === 'more-options' && (isSuperAdmin || hasPermission('more_options')) && (
+                <MoreOptionsView />
+              )}
 
               {/* SUPER ADMIN: USER MANAGEMENT */}
               {(activeTab === 'users' || activeTab === 'users-manage') && isSuperAdmin && (

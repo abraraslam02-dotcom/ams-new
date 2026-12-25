@@ -4377,24 +4377,22 @@ function validateAndEnrichMobileBookings(
         });
         const packStr = String((useVarCustom ? variantRow?.packing : undefined) || itemRow.packing || '1x1');
         const unitsPerPack = Math.max(1, parsePacking(packStr).unitsPerPack);
-        const taxBreakdown = isCustomerTaxExempt
-          ? { taxMode: taxCfg.tax_mode, taxBase: 0, salesTax: 0, furtherTax: 0, totalTax: 0, isInclusive: false }
-          : calculateLineTaxBreakdown({
-              grossAmount: evalRes.gross_amount,
-              quantity: evalRes.sale_quantity,
-              bonusQuantity: evalRes.bonus_quantity,
-              unitsPerPack,
-              discountAmount: evalRes.total_discount_amount,
-              retailPrice: Number((useVarCustom ? variantRow?.retail_price : undefined) || itemRow.retail_price || 0),
-              tradePrice: Number((useVarCustom ? variantRow?.trade_price : undefined) || itemRow.trade_price || baseTradePrice),
-              purchasePrice: Number((useVarCustom ? variantRow?.purchase_price : undefined) || itemRow.purchase_price || 0),
-              taxMode: taxCfg.tax_mode,
-              taxType: taxCfg.tax_type,
-              taxValue: taxCfg.tax_value,
-              taxPercent: taxCfg.tax_percent,
-              furtherTaxPercent: taxCfg.further_tax_percent,
-              isUnregisteredBuyer,
-            });
+        const taxBreakdown = calculateLineTaxBreakdown({
+          grossAmount: evalRes.gross_amount,
+          quantity: evalRes.sale_quantity,
+          bonusQuantity: evalRes.bonus_quantity,
+          unitsPerPack,
+          discountAmount: evalRes.total_discount_amount,
+          retailPrice: Number((useVarCustom ? variantRow?.retail_price : undefined) || itemRow.retail_price || 0),
+          tradePrice: Number((useVarCustom ? variantRow?.trade_price : undefined) || itemRow.trade_price || baseTradePrice),
+          purchasePrice: Number((useVarCustom ? variantRow?.purchase_price : undefined) || itemRow.purchase_price || 0),
+          taxMode: taxCfg.tax_mode,
+          taxType: taxCfg.tax_type,
+          taxValue: taxCfg.tax_value,
+          taxPercent: taxCfg.tax_percent,
+          furtherTaxPercent: taxCfg.further_tax_percent,
+          isUnregisteredBuyer,
+        });
 
         const lineTaxTotal = round2(taxBreakdown.salesTax + taxBreakdown.furtherTax);
         const lineNetBeforeTax = evalRes.net_amount;

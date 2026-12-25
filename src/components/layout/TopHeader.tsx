@@ -21,8 +21,8 @@ interface TopHeaderProps {
   onNavigateToBackupRestore?: () => void;
   onNavigateToThemes?: () => void;
   onNavigateToOperatingMode?: () => void;
-  onNavigateToAudit: () => void;
-  onNavigateToClearDemoData: () => void;
+  onNavigateToAudit?: () => void;
+  onNavigateToClearDemoData?: () => void;
   compact?: boolean;
 }
 
@@ -158,8 +158,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
               {isSuperAdmin && onNavigateToUsers && item(<Users2 className="w-4 h-4 text-[var(--app-secondary)]" />, 'User Management', onNavigateToUsers)}
               {isSuperAdmin && onNavigateToMoreOptions && item(<SlidersHorizontal className="w-4 h-4 text-[var(--app-primary)]" />, 'Sales Invoice More Options', onNavigateToMoreOptions)}
               {onNavigateToBackupRestore && item(<HardDrive className="w-4 h-4 text-[var(--app-secondary)]" />, 'Backup & Restore', onNavigateToBackupRestore)}
-              {item(<ShieldCheck className="w-4 h-4 text-[var(--app-text-muted)]" />, 'System Logs', onNavigateToAudit)}
-              {item(<Database className="w-4 h-4 text-[var(--app-text-muted)]" />, 'Database Status', onNavigateToClearDemoData)}
+              {onNavigateToAudit && item(<ShieldCheck className="w-4 h-4 text-[var(--app-text-muted)]" />, 'System Logs', onNavigateToAudit)}
+              {onNavigateToClearDemoData && item(<Database className="w-4 h-4 text-[var(--app-text-muted)]" />, 'Database Status', onNavigateToClearDemoData)}
 
               <div className="my-1 border-t border-[var(--app-border)]" />
               {item(<LogOut className="w-4 h-4 text-rose-600" />, 'Log Out', () => { logout(); }, true)}

@@ -4974,6 +4974,34 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
 
   // Export Purchase Invoices to Formatted Multi-Sheet Excel (.xlsx)
   const [exportingExcel, setExportingExcel] = useState<boolean>(false);
+  const [selectedPurchaseExcelAction, setSelectedPurchaseExcelAction] = useState<
+    'current' | 'custom' | 'import' | 'all'
+  >('current');
+  const [selectedPurchasePrintAction, setSelectedPurchasePrintAction] = useState<
+    'print' | 'pdf' | 'preview'
+  >('print');
+
+  const handleRunGroupedPurchaseExcelAction = () => {
+    if (selectedPurchaseExcelAction === 'import') {
+      setShowImageImportModal(true);
+    } else if (selectedPurchaseExcelAction === 'custom') {
+      void handleOpenCustomPurchaseExcelExport(subTab !== 'new-invoice');
+    } else if (selectedPurchaseExcelAction === 'all') {
+      void handleExportAllPurchasesToExcel();
+    } else {
+      void handleExportCurrentPurchaseToExcel();
+    }
+  };
+
+  const handleRunGroupedPurchasePrintAction = () => {
+    if (selectedPurchasePrintAction === 'pdf') {
+      handleExportCurrentPurchasePdf();
+    } else if (selectedPurchasePrintAction === 'preview') {
+      handlePreviewInvoice();
+    } else {
+      void handleSavePurchaseInvoice(undefined, true);
+    }
+  };
 
   const [showPurchaseSmsModal, setShowPurchaseSmsModal] = useState<boolean>(false);
   const [purchaseSmsPhone, setPurchaseSmsPhone] = useState<string>('');
@@ -6233,20 +6261,21 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     >
       {/* Top Full-Screen Header & Sub-Navigation Bar */}
       <div
-        className={`bg-slate-900 text-white border border-slate-700/90 shadow-xs flex flex-wrap items-center justify-between gap-1.5 shrink-0 print:hidden ${
+        className={`bg-slate-900 text-white border border-slate-700/90 shadow-xs flex flex-wrap items-center justify-between gap-2 shrink-0 print:hidden ${
           subTab === 'new-invoice'
             ? purchaseViewMode === 'pos'
               ? 'px-3 py-1.5 rounded-xl mb-2 text-xs'
-              : 'ams-pos-compact-chrome px-2 py-0.5 rounded-md mb-1'
+              : 'ams-pos-compact-chrome px-2.5 py-1 rounded-md mb-1'
             : 'px-3 py-2 rounded-xl'
         }`}
       >
-        <div className="flex flex-wrap items-center gap-1">
+        {/* Left Navigation & Title Group */}
+        <div className="flex flex-wrap items-center gap-1.5">
           {onBackToDashboard && (
             <button
               type="button"
               onClick={onBackToDashboard}
-              className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
               title="Return to Previous Dashboard / Menu"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -6257,42 +6286,48 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
             <button
               type="button"
               onClick={onOpenSales}
-              className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 text-white border border-sky-500/60 font-bold flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1 rounded-md bg-sky-700 hover:bg-sky-600 text-white border border-sky-500/60 text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
               title="Open Sales Invoice (current purchase draft stays safely saved)"
             >
               <ShoppingCart className="w-3.5 h-3.5 text-sky-100" />
               <span>Sales</span>
             </button>
           )}
-          {navItems.map((tab) => {
-            const Icon = tab.icon;
-            const active = subTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setSubTab(tab.id)}
-                className={`rounded font-bold flex items-center gap-1 transition-all cursor-pointer px-2 py-0.5 ${
-                  active
-                    ? 'bg-emerald-600 text-white ring-1 ring-emerald-400'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700'
-                }`}
-              >
-                <Icon className="w-3 h-3" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
+          {subTab === 'new-invoice' ? (
+            <span className="font-black uppercase tracking-wider text-xs text-emerald-400 pl-2 ml-0.5 border-l border-slate-700 whitespace-nowrap">
+              {editingPurchaseId ? `Editing ${billNumber}` : 'Purchase Invoice'}
+            </span>
+          ) : (
+            navItems.map((tab) => {
+              const Icon = tab.icon;
+              const active = subTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setSubTab(tab.id)}
+                  className={`rounded-md text-xs font-bold flex items-center gap-1 transition-all cursor-pointer px-2.5 py-1 whitespace-nowrap ${
+                    active
+                      ? 'bg-emerald-600 text-white ring-1 ring-emerald-400'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white border border-slate-700'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })
+          )}
         </div>
 
-        {/* Inline Two Independent Invoice Interfaces Selector & Excel Export Actions */}
-        <div className="flex flex-wrap items-center gap-1">
+        {/* Right Organized Toolbars: View Mode | Import/Export | Send Order | Utility */}
+        <div className="flex flex-wrap items-center gap-1.5">
           {subTab === 'new-invoice' && (
-            <div className="inline-flex items-center gap-1 bg-slate-800 text-white p-0.5 rounded border border-slate-700">
+            <div className="inline-flex items-center gap-1 bg-slate-800 text-white p-0.5 rounded-md border border-slate-700 text-xs shrink-0">
               <button
                 type="button"
                 onClick={() => togglePurchaseViewMode('pos')}
-                className={`px-2 py-0 rounded font-bold transition-all flex items-center gap-1 cursor-pointer ${
+                className={`px-2 py-0.5 rounded font-bold transition-all flex items-center gap-1 cursor-pointer whitespace-nowrap ${
                   purchaseViewMode === 'pos'
                     ? 'bg-emerald-600 text-white'
                     : 'text-slate-300 hover:text-white hover:bg-slate-700/60'
@@ -6300,12 +6335,12 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 title="Switch to POS Purchase Interface"
               >
                 <ShoppingBag className="w-3 h-3" />
-                <span>1. POS View</span>
+                <span>POS View</span>
               </button>
               <button
                 type="button"
                 onClick={() => togglePurchaseViewMode('access')}
-                className={`px-2 py-0 rounded font-bold transition-all flex items-center gap-1 cursor-pointer ${
+                className={`px-2 py-0.5 rounded font-bold transition-all flex items-center gap-1 cursor-pointer whitespace-nowrap ${
                   purchaseViewMode === 'access'
                     ? 'bg-blue-600 text-white'
                     : 'text-slate-300 hover:text-white hover:bg-slate-700/60'
@@ -6313,73 +6348,66 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                 title="Switch to Microsoft Access Datasheet Form"
               >
                 <FileSpreadsheet className="w-3 h-3" />
-                <span>2. MS Access View</span>
+                <span>MS Access View</span>
               </button>
-              <span className="bg-slate-900 px-1.5 py-0 rounded text-emerald-400 font-mono font-bold">
+              <span className="bg-slate-900 px-1.5 py-0.5 rounded text-[11px] text-emerald-400 font-mono font-bold whitespace-nowrap">
                 {validLines.length} Items
               </span>
             </div>
           )}
 
-          <button
-            type="button"
-            disabled={exportingExcel}
-            onClick={handleExportCurrentPurchaseToExcel}
-            className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-            title="Export Current Purchase Invoice to Excel (.xlsx)"
-          >
-            <Download className="w-3 h-3" />
-            <span>{exportingExcel ? 'Exporting...' : 'Excel'}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={exportingExcel}
-            onClick={handleExportAllPurchasesToExcel}
-            className="px-2 py-0.5 rounded bg-teal-700 hover:bg-teal-600 disabled:opacity-50 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-            title="Export All Saved Purchase Invoices to Excel (.xlsx)"
-          >
-            <FileSpreadsheet className="w-3 h-3" />
-            <span>All Excel</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowImageImportModal(true)}
-            className="px-2.5 py-0.5 rounded bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-white font-extrabold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 shadow-xs"
-            title="Import Purchase from Image / PDF (OCR + AI Matching)"
-          >
-            <Upload className="w-3 h-3" />
-            <span>Import from Image / PDF</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={exportingExcel}
-            onClick={() => handleOpenCustomPurchaseExcelExport(false)}
-            className="px-2 py-0.5 rounded bg-indigo-700 hover:bg-indigo-600 disabled:opacity-50 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-            title="Purchase Invoice → Custom Excel Export (Choose Fields & Saved Templates)"
-          >
-            <FileSpreadsheet className="w-3 h-3" />
-            <span>Custom Excel Export</span>
-          </button>
+          {/* Grouped Import / Export Dropdown + Go */}
+          <div className="inline-flex items-center rounded-md bg-slate-800 border border-slate-700 p-0.5 gap-1 shrink-0">
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400 ml-1 shrink-0" />
+            <select
+              value={selectedPurchaseExcelAction}
+              onChange={(e) =>
+                setSelectedPurchaseExcelAction(
+                  e.target.value as 'current' | 'custom' | 'import' | 'all'
+                )
+              }
+              aria-label="Purchase Import Export Action Group"
+              className="bg-slate-900 text-white font-bold text-xs px-2 py-0.5 rounded border border-slate-700 focus:outline-none cursor-pointer"
+            >
+              <option value="current">Excel Export</option>
+              <option value="custom">Custom Excel Export</option>
+              <option value="import">Import from Image / PDF</option>
+              <option value="all">All Purchases Excel</option>
+            </select>
+            <button
+              type="button"
+              disabled={exportingExcel && selectedPurchaseExcelAction !== 'import'}
+              onClick={handleRunGroupedPurchaseExcelAction}
+              className="px-2.5 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              title="Execute selected Import / Export action"
+            >
+              {selectedPurchaseExcelAction === 'import' ? (
+                <Upload className="w-3 h-3" />
+              ) : (
+                <Download className="w-3 h-3" />
+              )}
+              <span>
+                {exportingExcel && selectedPurchaseExcelAction !== 'import' ? 'Working...' : 'Go'}
+              </span>
+            </button>
+          </div>
 
           {subTab === 'new-invoice' && (
-            <>
+            <div className="inline-flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700 shrink-0">
               <button
                 type="button"
                 onClick={handleSendPurchaseOrderSms}
-                className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 title="Send Order via SMS for Current Purchase Invoice"
               >
                 <MessageSquare className="w-3 h-3" />
-                <span>Send Order via SMS</span>
+                <span>SMS Order</span>
               </button>
-              <div className="inline-flex items-center gap-0.5 shrink-0">
+              <div className="inline-flex items-center gap-0.5">
                 <button
                   type="button"
                   onClick={() => void handleSendPurchaseOrderWhatsApp(false)}
-                  className="px-2 py-0.5 rounded bg-green-600 hover:bg-green-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  className="px-2 py-1 rounded-md bg-green-600 hover:bg-green-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   title={
                     normalizeWhatsAppNumber(selectedSupplier?.phone || (selectedSupplier as any)?.mobile)
                       ? `Send Order via WhatsApp (${selectedSupplier?.phone || (selectedSupplier as any)?.mobile})`
@@ -6387,42 +6415,44 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                   }
                 >
                   <MessageCircle className="w-3 h-3" />
-                  <span>Send Order via WhatsApp</span>
+                  <span>WhatsApp</span>
                 </button>
                 {normalizeWhatsAppNumber(selectedSupplier?.phone || (selectedSupplier as any)?.mobile) && (
                   <button
                     type="button"
                     onClick={() => void handleSendPurchaseOrderWhatsApp(true)}
-                    className="px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold flex items-center cursor-pointer shrink-0"
+                    className="p-1 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold flex items-center cursor-pointer"
                     title={`Send Order to a different WhatsApp number (Registered: ${selectedSupplier?.phone || (selectedSupplier as any)?.mobile})`}
                   >
                     <Pencil className="w-3 h-3" />
                   </button>
                 )}
               </div>
-            </>
+            </div>
           )}
 
-          <button
-            type="button"
-            onClick={fetchWorkspaceData}
-            className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-300 cursor-pointer"
-            title="Refresh Purchase & Inventory Data"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-
-          {onBackToDashboard && (
+          <div className="inline-flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700 shrink-0">
             <button
               type="button"
-              onClick={onBackToDashboard}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white border border-slate-600 font-bold flex items-center gap-1 cursor-pointer"
-              title="Close Purchase Invoice and Return to Dashboard"
+              onClick={fetchWorkspaceData}
+              className="p-1 rounded-md bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
+              title="Refresh Purchase & Inventory Data"
             >
-              <X className="w-3.5 h-3.5" />
-              <span>Close</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             </button>
-          )}
+
+            {onBackToDashboard && (
+              <button
+                type="button"
+                onClick={onBackToDashboard}
+                className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white border border-slate-600 text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                title="Close Purchase Invoice and Return to Dashboard"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Close</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -6608,20 +6638,6 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                           <Clock className="w-3.5 h-3.5 text-amber-600" />
                           <span>
                             Held ({heldPurchases.filter((h) => !isOnlyDraftPurchaseStatus(h.status)).length})
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={openHeldPurchasesModal}
-                          className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="View Draft Purchase Invoices"
-                        >
-                          <FileClock className="w-3.5 h-3.5 text-indigo-600" />
-                          <span>
-                            Drafts (
-                            {heldPurchases.filter((h) => isOnlyDraftPurchaseStatus(h.status)).length +
-                              localPurchaseDrafts.length}
-                            )
                           </span>
                         </button>
                         {purchases.length > 0 && (
@@ -8475,30 +8491,30 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
               className="ams-pos-compact-chrome flex-1 min-h-0 flex flex-col overflow-hidden bg-slate-200 border border-slate-400 rounded-md shadow-xs select-none"
             >
               {/* SECTION A (TOP): COMPACT MS ACCESS FORM HEADER */}
-              <div className="bg-slate-800 text-white px-2 py-0.5 flex flex-wrap items-center justify-between gap-1 border-b border-slate-700 shrink-0">
-                <div className="flex items-center gap-1.5 font-mono">
+              <div className="bg-slate-800 text-white px-2.5 py-1 flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
+                <div className="flex items-center gap-2 font-mono text-xs">
                   <FileSpreadsheet className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                  <span className="font-bold text-slate-200">frm_PurchaseInvoice</span>
-                  <span className="bg-emerald-700 px-1.5 py-0 rounded text-white font-bold uppercase">
+                  <span className="font-bold text-slate-200">Purchase Form</span>
+                  <span className="bg-emerald-700 px-1.5 py-0.5 rounded text-[10px] text-white font-bold uppercase tracking-wide">
                     Goods Receipt
                   </span>
                   <span className="font-bold text-amber-300">{billNumber}</span>
                   {editingPurchaseId && (
-                    <span className="bg-amber-600 text-white px-1.5 py-0 rounded font-bold">
-                      EDIT #{editingPurchaseId}
+                    <span className="bg-amber-600 text-white px-1.5 py-0.5 rounded text-[10px] font-bold uppercase">
+                      Edit #{editingPurchaseId}
                     </span>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <button
                     type="button"
                     onClick={() => void handleStartNewPurchase()}
-                    className="px-1.5 py-0 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                    className="px-2 py-0.5 rounded-md bg-slate-700 hover:bg-slate-600 border border-slate-600 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
                     title="Auto-save current bill to Draft and start New Purchase Bill (Ctrl+N)"
                   >
                     <Plus className="w-3 h-3 text-emerald-400" />
-                    <span>New</span>
+                    <span>New Bill</span>
                   </button>
                   <button
                     type="button"
@@ -8511,67 +8527,47 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                         returnFocusId: activeEl?.id || '',
                       });
                     }}
-                    className="px-1.5 py-0 rounded bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/60 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                    className="px-2 py-0.5 rounded-md bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/60 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
                     title="Open Item Registration to add a new item"
                   >
                     <Plus className="w-3 h-3 text-emerald-200" />
-                    <span>Item Registration</span>
+                    <span>Add Item</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handlePreviewInvoice}
-                    className="px-1.5 py-0 rounded bg-sky-700 hover:bg-sky-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
-                    title="Preview A4 Invoice (F4)"
-                  >
-                    <Printer className="w-3 h-3 text-sky-200" />
-                    <span>Preview</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={openHeldPurchasesModal}
-                    className="px-1.5 py-0 rounded bg-amber-700 hover:bg-amber-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
-                    title="View Held Purchase Invoices"
-                  >
-                    <Clock className="w-3 h-3 text-amber-200" />
-                    <span>
-                      Held ({heldPurchases.filter((h) => !isOnlyDraftPurchaseStatus(h.status)).length})
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={openHeldPurchasesModal}
-                    className="px-1.5 py-0 rounded bg-indigo-700 hover:bg-indigo-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
-                    title="View Draft Purchase Invoices"
-                  >
-                    <FileClock className="w-3 h-3 text-indigo-200" />
-                    <span>
-                      Drafts (
-                      {heldPurchases.filter((h) => isOnlyDraftPurchaseStatus(h.status)).length +
-                        localPurchaseDrafts.length}
-                      )
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleOpenSupplierLedger}
-                    className={`px-1.5 py-0 rounded font-bold flex items-center gap-0.5 cursor-pointer ${
-                      selectedSupplier
-                        ? 'bg-teal-700 hover:bg-teal-600 text-white'
-                        : 'bg-slate-600 hover:bg-slate-500 text-slate-200'
-                    }`}
-                    title="Open Selected Supplier Ledger (All or Last 30 Days)"
-                  >
-                    <Scale className="w-3 h-3 text-teal-200" />
-                    <span>Ledger</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSubTab('advance-tax')}
-                    className="px-1.5 py-0 rounded bg-slate-700 hover:bg-slate-600 border border-slate-600 text-slate-200 font-bold flex items-center gap-0.5 cursor-pointer"
-                  >
-                    <ShieldCheck className="w-3 h-3 text-amber-400" />
-                    <span>Adv Tax ({appliedAdvanceTaxRate}%)</span>
-                  </button>
+                  <div className="inline-flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-600">
+                    <button
+                      type="button"
+                      onClick={openHeldPurchasesModal}
+                      className="px-2 py-0.5 rounded-md bg-amber-700 hover:bg-amber-600 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      title="View Held & Draft Purchase Invoices"
+                    >
+                      <Clock className="w-3 h-3 text-amber-200" />
+                      <span>
+                        Held ({heldPurchases.filter((h) => !isOnlyDraftPurchaseStatus(h.status)).length})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenSupplierLedger}
+                      className={`px-2 py-0.5 rounded-md font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                        selectedSupplier
+                          ? 'bg-teal-700 hover:bg-teal-600 text-white'
+                          : 'bg-slate-600 hover:bg-slate-500 text-slate-200'
+                      }`}
+                      title="Open Selected Supplier Ledger (All or Last 30 Days)"
+                    >
+                      <Scale className="w-3 h-3 text-teal-200" />
+                      <span>Ledger</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('advance-tax')}
+                      className="px-2 py-0.5 rounded-md bg-slate-700 hover:bg-slate-600 border border-slate-600 text-slate-200 font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      title="Configure Advance Tax Settings"
+                    >
+                      <ShieldCheck className="w-3 h-3 text-amber-400" />
+                      <span>Adv Tax ({appliedAdvanceTaxRate}%)</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -10183,15 +10179,16 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                   </div>
                 </div>
 
-                {/* Row 2: Compact Action Buttons Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-1">
-                  <div className="flex flex-wrap items-center gap-1">
+                {/* Row 2: Organized Action Buttons Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  {/* Left: Save & Status Actions */}
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="submit"
                       disabled={savingInvoice}
-                      className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-black flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      className="px-3 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-black flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
-                      <Save className="w-3 h-3" />
+                      <Save className="w-3.5 h-3.5" />
                       <span>
                         {savingInvoice
                           ? 'Posting...'
@@ -10203,36 +10200,10 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                     <button
                       type="button"
                       disabled={savingInvoice}
-                      onClick={() => handleSavePurchaseInvoice(undefined, true)}
-                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 font-bold flex items-center gap-1 cursor-pointer"
-                    >
-                      <Printer className="w-3 h-3 text-emerald-400" />
-                      <span>A4 Print</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportCurrentPurchasePdf}
-                      className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 text-white font-bold flex items-center gap-1 cursor-pointer"
-                      title="Save Purchase Invoice to PDF (supplier_invno:123_date)"
-                    >
-                      <Download className="w-3 h-3 text-sky-200" />
-                      <span>Export PDF</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handlePreviewInvoice}
-                      className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 text-white font-bold flex items-center gap-1 cursor-pointer"
-                    >
-                      <Printer className="w-3 h-3 text-sky-200" />
-                      <span>Preview (F4)</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={savingInvoice}
                       onClick={() => handleSavePurchaseInvoice(undefined, false, 'held')}
-                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-600 font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-600 font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
-                      <PauseCircle className="w-3 h-3 text-amber-400" />
+                      <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
                       <span>Hold (F3)</span>
                     </button>
                     <button
@@ -10246,9 +10217,9 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                         }
                       }}
                       title="Save current purchase bill to Drafts without affecting stock or ledger"
-                      className="px-2 py-0.5 rounded bg-indigo-700 hover:bg-indigo-600 text-white border border-indigo-500/70 font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      className="px-2.5 py-1 rounded-md bg-indigo-700 hover:bg-indigo-600 text-white border border-indigo-500/70 font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
-                      <FileClock className="w-3 h-3 text-indigo-200" />
+                      <FileClock className="w-3.5 h-3.5 text-indigo-200" />
                       <span>
                         Draft (
                         {heldPurchases.filter((h) => isOnlyDraftPurchaseStatus(h.status)).length +
@@ -10257,24 +10228,60 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                       </span>
                     </button>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={resetInvoiceForm}
-                      className="px-2 py-0.5 rounded border border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer"
-                    >
-                      Reset
-                    </button>
-                    {onBackToDashboard && (
+
+                  {/* Right: Print / PDF Export Dropdown + Go | Reset | Close */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center rounded-md bg-slate-800 border border-slate-600 p-0.5 gap-1 shrink-0">
+                      <Printer className="w-3.5 h-3.5 text-sky-400 ml-1 shrink-0" />
+                      <select
+                        value={selectedPurchasePrintAction}
+                        onChange={(e) =>
+                          setSelectedPurchasePrintAction(
+                            e.target.value as 'print' | 'pdf' | 'preview'
+                          )
+                        }
+                        aria-label="Purchase Print and PDF Action Group"
+                        className="bg-slate-900 text-white font-bold text-xs px-2 py-0.5 rounded border border-slate-700 focus:outline-none cursor-pointer"
+                      >
+                        <option value="print">Print (A4)</option>
+                        <option value="pdf">Export PDF</option>
+                        <option value="preview">Preview (F4)</option>
+                      </select>
                       <button
                         type="button"
-                        onClick={onBackToDashboard}
-                        className="px-2 py-0.5 rounded bg-rose-700 hover:bg-rose-600 text-white font-bold flex items-center gap-1 cursor-pointer"
+                        disabled={savingInvoice && selectedPurchasePrintAction === 'print'}
+                        onClick={handleRunGroupedPurchasePrintAction}
+                        className="px-2.5 py-0.5 rounded bg-sky-700 hover:bg-sky-600 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        title="Execute selected Print / PDF action"
                       >
-                        <ArrowLeft className="w-3 h-3" />
-                        <span>Close</span>
+                        {selectedPurchasePrintAction === 'pdf' ? (
+                          <Download className="w-3 h-3" />
+                        ) : (
+                          <Printer className="w-3 h-3" />
+                        )}
+                        <span>Go</span>
                       </button>
-                    )}
+                    </div>
+
+                    <div className="inline-flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-600">
+                      <button
+                        type="button"
+                        onClick={resetInvoiceForm}
+                        className="px-2.5 py-1 rounded-md border border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer whitespace-nowrap"
+                      >
+                        Reset
+                      </button>
+                      {onBackToDashboard && (
+                        <button
+                          type="button"
+                          onClick={onBackToDashboard}
+                          className="px-2.5 py-1 rounded-md bg-rose-700 hover:bg-rose-600 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          <ArrowLeft className="w-3 h-3" />
+                          <span>Close</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>

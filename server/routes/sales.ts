@@ -1172,7 +1172,7 @@ salesRouter.get('/', (req: Request, res: Response) => {
                COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.advance_tax_amount ELSE 0 END), 0) as totalAdvanceTax,
                COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.net_total ELSE 0 END), 0) as totalNet,
                COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.paid_amount ELSE 0 END), 0) as totalPaid,
-               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN s.balance_amount ELSE 0 END), 0) as totalBalance
+               COALESCE(SUM(CASE WHEN ${postedSaleStatusSql} THEN (COALESCE(s.net_total, 0) - COALESCE(s.paid_amount, 0)) ELSE 0 END), 0) as totalBalance
         FROM sales s
         LEFT JOIN accounts a ON s.customer_account_id = a.id
         LEFT JOIN supply_invoice_links sil ON sil.invoice_id = s.id AND sil.is_active = 1
@@ -2802,10 +2802,8 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
         (useVarCustom ? variantRow?.purchase_price : undefined) || itemRow.purchase_price || 0
       );
       const isUnregisteredBuyer = customerFilerStatus === 'Non-Filer';
-      // CRITICAL TAX RULE: If Customer is Tax Exempted, SalesTax & FurtherTax = 0.
-      const taxBreakdown = isCustomerTaxExempt
-        ? { taxMode, taxBase: 0, salesTax: 0, furtherTax: 0, totalTax: 0, isInclusive: false }
-        : calculateLineTaxBreakdown({
+      // Customer exemption applies strictly to Advance Tax u/s 236G/236H; items GST or sales tax must always be applied
+      const taxBreakdown = calculateLineTaxBreakdown({
             grossAmount,
             quantity,
             bonusQuantity,
@@ -2826,7 +2824,6 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
       const taxBaseAmount = taxBreakdown.taxBase;
       const furtherTaxAmount = taxBreakdown.furtherTax;
       if (
-        !isCustomerTaxExempt &&
         isExcelImport &&
         line.exact_tax_amount !== undefined &&
         line.exact_tax_amount !== null &&
@@ -2980,8 +2977,8 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
 
       grossTotal = round2(grossTotal + grossAmount);
       itemDiscountTotal = round2(itemDiscountTotal + discountAmount);
-      totalGst = isCustomerTaxExempt ? 0 : round2(totalGst + taxAmount);
-      totalFurtherTax = isCustomerTaxExempt ? 0 : round2(totalFurtherTax + furtherTaxAmount);
+      totalGst = round2(totalGst + taxAmount);
+      totalFurtherTax = round2(totalFurtherTax + furtherTaxAmount);
 
       processedLines.push({
         itemId,
@@ -3173,13 +3170,11 @@ export function processSaleUpsert(saleId: number | null, body: Record<string, un
     }
 
     if (isCustomerTaxExempt) {
-      totalGst = 0;
-      totalFurtherTax = 0;
       advanceTaxRate = 0;
       advanceTaxAmount = 0;
     }
 
-    const totalTaxAmount = isCustomerTaxExempt ? 0 : round2(totalGst + totalFurtherTax + advanceTaxAmount);
+    const totalTaxAmount = round2(totalGst + totalFurtherTax + advanceTaxAmount);
     const netTotal = round2(taxableAmount + totalTaxAmount);
 
     // Customer previous balance before this invoice

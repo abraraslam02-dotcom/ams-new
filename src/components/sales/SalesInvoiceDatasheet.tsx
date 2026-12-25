@@ -103,6 +103,7 @@ import {
   MessageSquare,
   ShoppingBag,
   FileClock,
+  Package,
 } from 'lucide-react';
 import { exportSalesInvoicesToExcel } from '../../utils/invoiceExcelExport';
 import { InvoiceSmsModal } from '../common/InvoiceSmsModal';
@@ -383,10 +384,8 @@ function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRo
     tax_percent: row.tax_percent,
     further_tax_percent: row.further_tax_percent,
   });
-  // CRITICAL TAX RULE: If Customer.TaxExempted = TRUE, SalesTax = 0
-  const taxAmt = isTaxExempt
-    ? 0
-    : calculateLineTax({
+  // Customer/Party exemption applies strictly to Advance Tax u/s 236G/236H; items GST or sales tax must always be applied
+  const taxAmt = calculateLineTax({
         grossAmount: gross,
         quantity,
         bonusQuantity,
@@ -720,6 +719,19 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const [searchHighlightIdx, setSearchHighlightIdx] = useState<number>(0);
   const [showSearchDropdown, setShowSearchDropdown] = useState<boolean>(false);
   const [activeSearchRowIdx, setActiveSearchRowIdx] = useState<number | null>(null);
+  const [hoveredStockPreview, setHoveredStockPreview] = useState<{
+    itemId: number;
+    itemCode: string;
+    itemName: string;
+    packs: number;
+    units: number;
+    unitsPerPack: number;
+    batchNumber: string;
+    packing: string;
+    totalPacks?: number;
+    totalUnits?: number;
+    source: 'row' | 'search';
+  } | null>(null);
   const [editingItemCode, setEditingItemCode] = useState<{ rowIdx: number; value: string } | null>(null);
   const [editingItemName, setEditingItemName] = useState<{ rowIdx: number; value: string } | null>(null);
   const [showItemListModal, setShowItemListModal] = useState<boolean>(false);
@@ -3729,7 +3741,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <th className="px-2 py-1">Generic / Rack</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200">
+              <tbody
+                className="divide-y divide-slate-200"
+                onMouseLeave={() =>
+                  setHoveredStockPreview((prev) => (prev?.source === 'search' ? null : prev))
+                }
+              >
                 {searchResults.map((it, idx) => {
                   const isHighlighted = idx === searchHighlightIdx;
                   const salePrice =
@@ -3754,7 +3771,45 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       key={it.id}
                       data-sales-search-idx={idx}
                       tabIndex={-1}
+                      onMouseEnter={() => {
+                        const upp = Math.max(1, Number(it.units_per_pack || 1));
+                        const packs = Number(resolved.stockPacks || 0);
+                        const units = Number(
+                          it.total_available_units ?? round2(packs * upp)
+                        );
+                        setHoveredStockPreview({
+                          itemId: Number(it.id),
+                          itemCode: resolved.itemCode,
+                          itemName: resolved.itemName,
+                          packs,
+                          units,
+                          unitsPerPack: upp,
+                          batchNumber: resolved.batchNumber,
+                          packing: resolved.packing,
+                          source: 'search',
+                        });
+                      }}
                       onMouseMove={(e) => {
+                        const upp = Math.max(1, Number(it.units_per_pack || 1));
+                        const packs = Number(resolved.stockPacks || 0);
+                        const units = Number(
+                          it.total_available_units ?? round2(packs * upp)
+                        );
+                        setHoveredStockPreview((prev) =>
+                          prev?.source === 'search' && prev.itemId === Number(it.id)
+                            ? prev
+                            : {
+                                itemId: Number(it.id),
+                                itemCode: resolved.itemCode,
+                                itemName: resolved.itemName,
+                                packs,
+                                units,
+                                unitsPerPack: upp,
+                                batchNumber: resolved.batchNumber,
+                                packing: resolved.packing,
+                                source: 'search',
+                              }
+                        );
                         const last = salesSearchPointerRef.current;
                         if (last && last.x === e.clientX && last.y === e.clientY) return;
                         salesSearchPointerRef.current = { x: e.clientX, y: e.clientY };
@@ -4466,9 +4521,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
   const totalDiscount = round2(itemDiscountTotal + computedInvoiceDiscAmt);
   const taxableAmount = round2(grossAmount - totalDiscount);
-  const gstAmount = isCustomerTaxExempt
-    ? 0
-    : round2(validRows.reduce((s, r) => s + r.tax_amount, 0));
+  const gstAmount = round2(validRows.reduce((s, r) => s + r.tax_amount, 0));
 
   const effectiveAdvTaxRate = isCustomerTaxExempt
     ? 0
@@ -4490,7 +4543,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     ? round2((advanceTaxBase * effectiveAdvTaxRate) / 100)
     : 0;
 
-  const totalTax = isCustomerTaxExempt ? 0 : round2(gstAmount + advanceTaxAmount);
+  const totalTax = round2(gstAmount + advanceTaxAmount);
   const netInvoiceAmount = round2(taxableAmount + totalTax);
 
   // Fast O(1) catalog lookup for live ROI & applicable cost calculation
@@ -4790,8 +4843,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         advance_tax_applicable: !isCustomerTaxExempt && advanceTaxApplicable ? 1 : 0,
         advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
         advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
-        gst_amount: isCustomerTaxExempt ? 0 : gstAmount,
-        tax_amount: isCustomerTaxExempt ? 0 : totalTax,
+        gst_amount: gstAmount,
+        tax_amount: totalTax,
         net_total: netInvoiceAmount,
         is_tax_overridden: !isCustomerTaxExempt && isTaxOverridden ? 1 : 0,
         tax_override_reason: isCustomerTaxExempt ? null : taxOverrideReason || null,
@@ -4829,10 +4882,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           loose_rate: r.loose_rate,
           tax_mode: r.tax_mode || 'qty',
           tax_type: r.tax_type || 'percentage',
-          tax_value: isCustomerTaxExempt ? 0 : Number(r.tax_value ?? r.tax_percent ?? 0),
-          tax_percent: isCustomerTaxExempt ? 0 : r.tax_percent,
-          further_tax_percent: isCustomerTaxExempt ? 0 : Number(r.further_tax_percent ?? 0),
-          tax_amount: isCustomerTaxExempt ? 0 : r.tax_amount,
+          tax_value: Number(r.tax_value ?? r.tax_percent ?? 0),
+          tax_percent: r.tax_percent,
+          further_tax_percent: Number(r.further_tax_percent ?? 0),
+          tax_amount: r.tax_amount,
           offer_id: r.offer_removed ? null : r.offer_id ?? null,
           offer_name: r.offer_removed ? '' : r.offer_name || '',
           applied_slab_label: r.offer_removed ? '' : r.applied_slab_label || '',
@@ -5301,13 +5354,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       invoice_discount_amount: computedInvoiceDiscAmt,
       discount_amount: totalDiscount,
       taxable_amount: taxableAmount,
-      gst_amount: isCustomerTaxExempt ? 0 : gstAmount,
+      gst_amount: gstAmount,
       advance_tax_applicable: !isCustomerTaxExempt && advanceTaxApplicable ? 1 : 0,
       advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
       advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
       is_tax_overridden: !isCustomerTaxExempt && isTaxOverridden ? 1 : 0,
       tax_override_reason: isCustomerTaxExempt ? null : taxOverrideReason || null,
-      tax_amount: isCustomerTaxExempt ? 0 : totalTax,
+      tax_amount: totalTax,
       net_total: netInvoiceAmount,
       previous_customer_balance: prevCustomerBalance,
       previous_balance_type: prevBalanceType,
@@ -5433,13 +5486,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       invoice_discount_amount: computedInvoiceDiscAmt,
       discount_amount: totalDiscount,
       taxable_amount: taxableAmount,
-      gst_amount: isCustomerTaxExempt ? 0 : gstAmount,
+      gst_amount: gstAmount,
       advance_tax_applicable: !isCustomerTaxExempt && advanceTaxApplicable ? 1 : 0,
       advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
       advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
       is_tax_overridden: !isCustomerTaxExempt && isTaxOverridden ? 1 : 0,
       tax_override_reason: isCustomerTaxExempt ? null : taxOverrideReason || null,
-      tax_amount: isCustomerTaxExempt ? 0 : totalTax,
+      tax_amount: totalTax,
       net_total: netInvoiceAmount,
       previous_customer_balance: prevCustomerBalance,
       previous_balance_type: prevBalanceType,
@@ -5530,7 +5583,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       taxable_amount: taxableAmount,
       advance_tax_rate: isCustomerTaxExempt ? 0 : effectiveAdvTaxRate,
       advance_tax_amount: isCustomerTaxExempt ? 0 : advanceTaxAmount,
-      tax_amount: isCustomerTaxExempt ? 0 : totalTax,
+      tax_amount: totalTax,
       net_total: netInvoiceAmount,
       paid_amount: paidAmount,
       balance_amount: remainingBalance,
@@ -6950,6 +7003,103 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const posLooseQtySum = round2(validRows.reduce((s, r) => s + Number(r.loose_quantity || 0), 0));
   const isSalesNetReturn = netInvoiceAmount < 0;
 
+  useEffect(() => {
+    if (!showSearchDropdown) {
+      setHoveredStockPreview((prev) => (prev?.source === 'search' ? null : prev));
+    }
+  }, [showSearchDropdown]);
+
+  const resolveRowStockInfo = useCallback(
+    (row: DatasheetRow | undefined | null) => {
+      if (!row || !row.item_id || Number(row.item_id) <= 0) return null;
+      const catItem = catalogByIdMap.get(Number(row.item_id));
+      const upp = Math.max(
+        1,
+        Number(row.units_per_pack || catItem?.units_per_pack || 1)
+      );
+      const hasRowBatchStock =
+        row.available_stock_packs !== undefined ||
+        row.available_stock_units !== undefined;
+      const packs = hasRowBatchStock
+        ? Number(row.available_stock_packs ?? round2((row.available_stock_units || 0) / upp))
+        : Number(catItem?.total_available_packs ?? catItem?.consolidated_stock_packs ?? 0);
+      const units = hasRowBatchStock
+        ? Number(row.available_stock_units ?? round2(packs * upp))
+        : Number(catItem?.total_available_units ?? round2(packs * upp));
+      const totalPacks = catItem
+        ? Number(catItem.total_available_packs ?? catItem.consolidated_stock_packs ?? packs)
+        : packs;
+      const totalUnits = catItem
+        ? Number(catItem.total_available_units ?? round2(totalPacks * upp))
+        : units;
+      return {
+        itemId: Number(row.item_id),
+        itemCode: row.variant_code || row.item_code || catItem?.item_code || '—',
+        itemName: row.variant_name
+          ? `${row.item_name} (${row.variant_name})`
+          : row.item_name || catItem?.item_name || '—',
+        packs: round2(packs),
+        units: round2(units),
+        unitsPerPack: upp,
+        batchNumber: row.batch_number || '—',
+        packing: row.packing || catItem?.packing || '1x1',
+        totalPacks: round2(totalPacks),
+        totalUnits: round2(totalUnits),
+        source: 'row' as const,
+      };
+    },
+    [catalogByIdMap]
+  );
+
+  const handleMouseEnterRowStock = useCallback(
+    (row: DatasheetRow | undefined | null) => {
+      const info = resolveRowStockInfo(row);
+      setHoveredStockPreview(info);
+    },
+    [resolveRowStockInfo]
+  );
+
+  const activeRowStockInfo = useMemo(
+    () => resolveRowStockInfo(activeRow),
+    [resolveRowStockInfo, activeRow]
+  );
+
+  const displayedStockInfo = hoveredStockPreview ?? activeRowStockInfo;
+  const stockTextboxText = displayedStockInfo
+    ? `${Number(displayedStockInfo.packs.toFixed(2))} P | ${Math.round(displayedStockInfo.units)} U`
+    : '—';
+  const stockLevelTone: 'empty' | 'out' | 'low' | 'ok' = !displayedStockInfo
+    ? 'empty'
+    : displayedStockInfo.packs <= 0 && displayedStockInfo.units <= 0
+    ? 'out'
+    : displayedStockInfo.packs <= 5
+    ? 'low'
+    : 'ok';
+  const stockTextboxColorCls =
+    stockLevelTone === 'out'
+      ? 'border-rose-400 bg-rose-50 text-rose-700'
+      : stockLevelTone === 'low'
+      ? 'border-amber-400 bg-amber-50 text-amber-800'
+      : stockLevelTone === 'ok'
+      ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
+      : 'border-slate-300 bg-slate-100 text-slate-400 font-normal';
+  const stockBottomColorCls =
+    stockLevelTone === 'out'
+      ? 'border-rose-500 bg-rose-950/70 text-rose-300'
+      : stockLevelTone === 'low'
+      ? 'border-amber-500 bg-amber-950/70 text-amber-300'
+      : stockLevelTone === 'ok'
+      ? 'border-emerald-500 bg-emerald-950/70 text-emerald-300'
+      : 'border-slate-700 bg-slate-900 text-slate-500 font-normal';
+  const stockTextboxTitle = displayedStockInfo
+    ? `${displayedStockInfo.itemName} (${displayedStockInfo.itemCode}) • Stock: ${Number(displayedStockInfo.packs.toFixed(2))} Packs (${Math.round(displayedStockInfo.units)} Units)${
+        displayedStockInfo.totalPacks !== undefined &&
+        Math.abs(displayedStockInfo.totalPacks - displayedStockInfo.packs) > 0.01
+          ? ` • Total: ${Number(displayedStockInfo.totalPacks.toFixed(2))} Packs`
+          : ''
+      } • Batch: ${displayedStockInfo.batchNumber} • Pack: ${displayedStockInfo.packing}`
+    : 'Item Stock';
+
   return (
     <div
       className={`${
@@ -7014,29 +7164,30 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         className={`${
           invoiceViewMode === 'pos'
             ? 'rounded-xl px-3 py-1.5'
-            : 'ams-pos-compact-chrome rounded-md px-2 py-0.5'
-        } flex flex-wrap items-center justify-between gap-1.5 bg-slate-900 text-white border border-slate-700/80 shadow-xs shrink-0`}
+            : 'ams-pos-compact-chrome rounded-md px-2.5 py-1'
+        } flex flex-wrap items-center justify-between gap-2 bg-slate-900 text-white border border-slate-700/80 shadow-xs shrink-0`}
       >
         <div className="flex flex-wrap items-center gap-1.5">
           {onBackToDashboard && (
             <button
               type="button"
               onClick={onBackToDashboard}
-              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
               title="Return to Dashboard"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back</span>
             </button>
           )}
-          <span className="font-black uppercase tracking-wider text-xs text-emerald-400">
-            SALES INVOICE
+          <span className="font-black uppercase tracking-wider text-xs text-emerald-400 px-1">
+            Sales Invoice
           </span>
-          <div className="inline-flex rounded-lg p-0.5 bg-slate-800 border border-slate-700 text-xs">
+          <div className="h-4 w-px bg-slate-700 hidden sm:block" />
+          <div className="inline-flex rounded-md p-0.5 bg-slate-800 border border-slate-700 text-xs">
             <button
               type="button"
               onClick={() => toggleInvoiceViewMode('pos')}
-              className={`px-2.5 py-0.5 rounded-md font-bold transition-all flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-0.5 rounded font-bold transition-all flex items-center gap-1 cursor-pointer ${
                 invoiceViewMode === 'pos'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'text-slate-300 hover:text-white hover:bg-slate-700/60'
@@ -7044,12 +7195,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               title="Switch to POS View"
             >
               <ShoppingCart className="w-3.5 h-3.5" />
-              <span>1. POS View</span>
+              <span>POS View</span>
             </button>
             <button
               type="button"
               onClick={() => toggleInvoiceViewMode('access')}
-              className={`px-2.5 py-0.5 rounded-md font-bold transition-all flex items-center gap-1 cursor-pointer ${
+              className={`px-2.5 py-0.5 rounded font-bold transition-all flex items-center gap-1 cursor-pointer ${
                 invoiceViewMode === 'access'
                   ? 'bg-blue-600 text-white shadow-xs'
                   : 'text-slate-300 hover:text-white hover:bg-slate-700/60'
@@ -7057,14 +7208,17 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               title="Switch to MS Access Datasheet View"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>2. MS Access View</span>
+              <span>MS Access View</span>
             </button>
           </div>
+          {(onNavigateToSalesHistory || onOpenPurchase) && (
+            <div className="h-4 w-px bg-slate-700 hidden sm:block" />
+          )}
           {onNavigateToSalesHistory && (
             <button
               type="button"
               onClick={onNavigateToSalesHistory}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
               title="Open Sales History"
             >
               <History className="w-3.5 h-3.5 text-amber-400" />
@@ -7075,7 +7229,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             <button
               type="button"
               onClick={onOpenPurchase}
-              className="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-600 text-white border border-teal-500/60 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1 rounded-md bg-teal-700 hover:bg-teal-600 text-white border border-teal-500/60 text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
               title="Open Purchase Invoice (current sales draft stays safely saved)"
             >
               <ShoppingBag className="w-3.5 h-3.5 text-teal-100" />
@@ -7085,7 +7239,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-300">
           {/* Compact Excel Group (Excel Export, Custom Excel Export, Excel Import, All Excel) */}
-          <div className="inline-flex items-center rounded-lg bg-slate-800 border border-slate-700 p-0.5 gap-1 shrink-0">
+          <div className="inline-flex items-center rounded-md bg-slate-800 border border-slate-700 p-0.5 gap-1 shrink-0">
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400 ml-1.5 shrink-0" />
             <select
               value={selectedExcelAction}
@@ -7106,7 +7260,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               type="button"
               disabled={exportingExcel && selectedExcelAction !== 'import'}
               onClick={handleRunGroupedExcelAction}
-              className="px-2.5 py-0.5 rounded-md bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="px-2.5 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
               title="Execute selected Excel action"
             >
               {selectedExcelAction === 'import' ? (
@@ -7117,8 +7271,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <span>{exportingExcel && selectedExcelAction !== 'import' ? 'Working...' : 'Go'}</span>
             </button>
           </div>
+          <div className="h-4 w-px bg-slate-700 hidden sm:block" />
           <label
-            className={`flex items-center gap-1 px-2 py-1 rounded-lg border font-bold cursor-pointer transition-colors ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-bold cursor-pointer transition-colors ${
               allowNegativeStock
                 ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
                 : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
@@ -7138,7 +7293,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <button
                 type="button"
                 onClick={() => handleOpenCurrentInvoicePreview('a4')}
-                className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2.5 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                 title="Print English Invoice Preview (A4 & Thermal)"
               >
                 <Eye className="w-3.5 h-3.5" />
@@ -7147,7 +7302,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <button
                 type="button"
                 onClick={() => void handleOpenCurrentUrduInvoicePreview('a4')}
-                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
                 title="اردو بل پرنٹ کریں (Print Urdu Invoice - A4 & 80mm)"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -7164,7 +7319,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           <button
             type="button"
             onClick={handleOpenDsrReport}
-            className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded-md bg-emerald-700 hover:bg-emerald-600 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             title="Open DSR Report"
           >
             <ClipboardList className="w-3.5 h-3.5" />
@@ -7173,14 +7328,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           <button
             type="button"
             onClick={handleOpenSalesSms}
-            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+            className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             title="Send Customer SMS"
           >
             <MessageSquare className="w-3.5 h-3.5" />
             <span>SMS</span>
           </button>
           {invoiceViewMode === 'pos' && (
-            <span className="bg-slate-800 px-2 py-1 rounded-lg text-emerald-400 font-mono font-bold tabular-nums">
+            <span className="bg-slate-800 px-2.5 py-1 rounded-md border border-slate-700 text-emerald-400 font-mono font-bold tabular-nums">
               {validRows.length} Items
             </span>
           )}
@@ -7193,11 +7348,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           {/* LEFT WORKSPACE: SECTION A (HEADER) + SECTION B (ITEM ENTRY) + SECTION C (ITEMS TABLE) */}
           <div className="flex-1 min-w-0 flex flex-col gap-2.5 overflow-hidden">
             {/* SECTION A: INVOICE HEADER CARD */}
-            <div className="bg-white rounded-xl border border-slate-200/90 shadow-xs px-3.5 py-2.5 shrink-0 space-y-2">
+            <div className="bg-white rounded-xl border border-slate-200/90 shadow-xs px-3.5 py-2.5 shrink-0 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   {/* Retail / Wholesale Mode */}
-                  <div className="inline-flex rounded-lg p-0.5 bg-slate-100 border border-slate-200 text-xs">
+                  <div className="inline-flex rounded-lg p-0.5 bg-slate-100 border border-slate-200 text-xs h-8 items-center">
                     <button
                       type="button"
                       onClick={() => handleInvoiceTypeChange('Retail')}
@@ -7223,7 +7378,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   </div>
 
                   {/* Invoice Number */}
-                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200">
+                  <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-slate-100 border border-slate-200">
                     <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500">
                       Bill #
                     </span>
@@ -7236,7 +7391,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleStartNewInvoice()}
-                      className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold cursor-pointer"
+                      className="px-2.5 h-8 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold cursor-pointer transition-colors"
                       title="Editing Saved Invoice — Click to Save Draft & Start New Bill"
                     >
                       Edit #{editingSaleId} ✕
@@ -7244,16 +7399,25 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   ) : null}
 
                   {/* Invoice Date */}
-                  <input
-                    type="date"
-                    value={invoiceDate}
-                    onChange={(e) => setInvoiceDate(e.target.value)}
-                    className="px-2.5 py-1 font-mono text-xs font-semibold text-slate-800 bg-slate-50 border border-slate-200 rounded-lg outline-none focus:border-emerald-500 cursor-pointer"
-                    title="Invoice Date"
-                  />
+                  <div className="flex items-center gap-1.5 px-2 h-8 rounded-lg bg-slate-50 border border-slate-200 focus-within:border-emerald-500">
+                    <label
+                      htmlFor="pos_invoice_date_input"
+                      className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500"
+                    >
+                      Date
+                    </label>
+                    <input
+                      id="pos_invoice_date_input"
+                      type="date"
+                      value={invoiceDate}
+                      onChange={(e) => setInvoiceDate(e.target.value)}
+                      className="font-mono text-xs font-semibold text-slate-800 bg-transparent outline-none cursor-pointer"
+                      title="Invoice Date"
+                    />
+                  </div>
                 </div>
 
-                {/* Quick Utility Buttons */}
+                {/* Quick Utility & Document Buttons */}
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <select
                     value={isCustomerTaxExempt ? 'Exempt' : customerFilerStatus}
@@ -7266,7 +7430,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       setAdvanceTaxApplicable(!isNextExempt);
                       if (isNextExempt) setAdvanceTaxRate(0);
                     }}
-                    className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-slate-200 bg-slate-50 hover:bg-white text-slate-800 outline-none focus:border-emerald-500 cursor-pointer disabled:bg-emerald-50 disabled:text-emerald-800 disabled:border-emerald-300"
+                    className="px-2.5 h-8 text-xs font-semibold rounded-lg border border-slate-200 bg-slate-50 hover:bg-white text-slate-800 outline-none focus:border-emerald-500 cursor-pointer disabled:bg-emerald-50 disabled:text-emerald-800 disabled:border-emerald-300"
                     title={
                       normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'
                         ? 'Customer is Tax Exempted in Customer Master (0% Sales Tax & 0% Advance Tax)'
@@ -7280,7 +7444,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowAdvanceTaxModal(true)}
-                    className={`px-2 py-1 rounded-lg border text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors ${
+                    className={`px-2.5 h-8 rounded-lg border text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors ${
                       advanceTaxApplicable && effectiveAdvTaxRate > 0
                         ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
                         : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
@@ -7293,17 +7457,18 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <select
                     value={paymentMode}
                     onChange={(e) => setPaymentMode(e.target.value as SalesPaymentMode)}
-                    className="px-2.5 py-1 font-bold rounded-lg border border-slate-200 bg-slate-50 text-slate-900 outline-none focus:border-emerald-500 cursor-pointer"
+                    className="px-2.5 h-8 font-bold rounded-lg border border-slate-200 bg-slate-50 text-slate-900 outline-none focus:border-emerald-500 cursor-pointer"
                     title="Payment Mode"
                   >
                     <option value="Cash">Cash Sale</option>
                     <option value="Bank">Bank / Card</option>
                     <option value="Credit">Credit Bill</option>
                   </select>
+                  <div className="h-5 w-px bg-slate-200 mx-0.5 hidden sm:block" />
                   <button
                     type="button"
                     onClick={() => void handleStartNewInvoice()}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold flex items-center gap-1 cursor-pointer transition-colors"
                     title="Auto-save current invoice to Draft and open New Invoice (Ctrl+N)"
                   >
                     <Plus className="w-3.5 h-3.5 text-emerald-600" />
@@ -7312,7 +7477,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowEditSearchModal(true)}
-                    className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 h-8 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold flex items-center gap-1 cursor-pointer transition-colors"
                     title="Find / Edit (Ctrl+E)"
                   >
                     <Pencil className="w-3.5 h-3.5 text-amber-700" />
@@ -7321,7 +7486,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <button
                     type="button"
                     onClick={openHeldDrawer}
-                    className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold cursor-pointer"
+                    className="px-2.5 h-8 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold cursor-pointer transition-colors"
                     title="Held Invoices"
                   >
                     Held ({heldInvoices.length})
@@ -7329,7 +7494,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <button
                     type="button"
                     onClick={openPendingDrawer}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 h-8 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 font-bold flex items-center gap-1 cursor-pointer transition-colors"
                     title="Open Pending Sales Invoices (user-marked pending)"
                   >
                     <PauseCircle className="w-3.5 h-3.5 text-indigo-600" />
@@ -7338,7 +7503,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <button
                     type="button"
                     onClick={openDraftsDrawer}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold flex items-center gap-1 cursor-pointer transition-colors"
                     title="Open Unsaved / Auto-Saved Draft Invoices"
                   >
                     <FileClock className="w-3.5 h-3.5 text-slate-600" />
@@ -7517,182 +7682,198 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
 
             {/* SECTION B: ITEM SEARCH & QUICK ENTRY STRIP */}
             <div className="bg-white rounded-xl border border-slate-200/90 shadow-xs px-3.5 py-2.5 shrink-0 space-y-2.5">
-              {/* Top Barcode Search & Company Filter */}
-              <div className="flex flex-wrap items-center gap-2">
+              {/* Top Barcode Search, Company Filter, Live Stock Box & Catalog */}
+              <div className="flex flex-wrap items-end gap-2">
                 <div className="relative flex-1 min-w-[240px]">
-                  <Barcode className="w-4 h-4 text-emerald-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="pos_item_search_input"
-                    ref={posSearchInputRef}
-                    type="text"
-                    value={quickSearchQuery}
-                    onFocus={() => {
-                      setActiveSearchRowIdx(null);
-                      if (quickSearchQuery.trim().length > 0 || selectedCompanyFilter) {
-                        setShowSearchDropdown(true);
-                        runFastSearch(quickSearchQuery);
-                      } else {
-                        setShowSearchDropdown(false);
-                      }
-                    }}
-                    onBlur={() => {
-                      setTimeout(() => {
-                        setShowSearchDropdown(false);
-                      }, 160);
-                    }}
-                    onChange={(e) => {
-                      const q = e.target.value;
-                      setActiveSearchRowIdx(null);
-                      setQuickSearchQuery(q);
-                      if (q.trim().length > 0 || selectedCompanyFilter) {
-                        setShowSearchDropdown(true);
-                        runFastSearch(q);
-                      } else {
-                        setShowSearchDropdown(false);
-                        setSearchResults([]);
+                  <label
+                    htmlFor="pos_item_search_input"
+                    className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-0.5"
+                  >
+                    Item / Barcode Search (F3)
+                  </label>
+                  <div className="relative">
+                    <Barcode className="w-4 h-4 text-emerald-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="pos_item_search_input"
+                      ref={posSearchInputRef}
+                      type="text"
+                      value={quickSearchQuery}
+                      onFocus={() => {
                         setActiveSearchRowIdx(null);
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'ArrowDown') {
-                        if (quickSearchQuery.trim().length === 0 && !selectedCompanyFilter) return;
-                        e.preventDefault();
-                        if (!showSearchDropdown) {
+                        if (quickSearchQuery.trim().length > 0 || selectedCompanyFilter) {
                           setShowSearchDropdown(true);
                           runFastSearch(quickSearchQuery);
-                          return;
+                        } else {
+                          setShowSearchDropdown(false);
                         }
-                        salesSearchNavOriginRef.current = 'keyboard';
-                        setSearchHighlightIdx((prev) => {
-                          const next = Math.min(Math.max(0, searchResults.length - 1), prev + 1);
-                          scrollSalesSearchRowIntoView(next);
-                          return next;
-                        });
-                      } else if (e.key === 'ArrowUp') {
-                        if (quickSearchQuery.trim().length === 0 && !selectedCompanyFilter) return;
-                        e.preventDefault();
-                        salesSearchNavOriginRef.current = 'keyboard';
-                        setSearchHighlightIdx((prev) => {
-                          const next = Math.max(0, prev - 1);
-                          scrollSalesSearchRowIntoView(next);
-                          return next;
-                        });
-                      } else if (e.key === 'Enter') {
-                        e.preventDefault();
-                        const qTrim = quickSearchQuery.trim();
-                        if (qTrim.length > 0) {
-                          const exactLocal = findExactBarcodeOrCodeMatch(companyFilteredCatalogItems, qTrim);
-                          if (
-                            exactLocal &&
-                            (exactLocal.matchType === 'variant' ||
-                              exactLocal.item.barcode?.toLowerCase() === qTrim.toLowerCase())
-                          ) {
-                            handleSelectFromTopSearch(exactLocal.item, undefined, exactLocal.variant || null);
+                      }}
+                      onBlur={() => {
+                        setTimeout(() => {
+                          setShowSearchDropdown(false);
+                        }, 160);
+                      }}
+                      onChange={(e) => {
+                        const q = e.target.value;
+                        setActiveSearchRowIdx(null);
+                        setQuickSearchQuery(q);
+                        if (q.trim().length > 0 || selectedCompanyFilter) {
+                          setShowSearchDropdown(true);
+                          runFastSearch(q);
+                        } else {
+                          setShowSearchDropdown(false);
+                          setSearchResults([]);
+                          setActiveSearchRowIdx(null);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowDown') {
+                          if (quickSearchQuery.trim().length === 0 && !selectedCompanyFilter) return;
+                          e.preventDefault();
+                          if (!showSearchDropdown) {
+                            setShowSearchDropdown(true);
+                            runFastSearch(quickSearchQuery);
                             return;
                           }
-                          if (showSearchDropdown && searchResults.length > 0) {
-                            const chosen = searchResults[searchHighlightIdx] || searchResults[0];
-                            if (chosen) {
-                              const exactChosen = findExactBarcodeOrCodeMatch([chosen], qTrim);
-                              handleSelectFromTopSearch(chosen, undefined, exactChosen?.variant || null);
+                          salesSearchNavOriginRef.current = 'keyboard';
+                          setSearchHighlightIdx((prev) => {
+                            const next = Math.min(Math.max(0, searchResults.length - 1), prev + 1);
+                            scrollSalesSearchRowIntoView(next);
+                            return next;
+                          });
+                        } else if (e.key === 'ArrowUp') {
+                          if (quickSearchQuery.trim().length === 0 && !selectedCompanyFilter) return;
+                          e.preventDefault();
+                          salesSearchNavOriginRef.current = 'keyboard';
+                          setSearchHighlightIdx((prev) => {
+                            const next = Math.max(0, prev - 1);
+                            scrollSalesSearchRowIntoView(next);
+                            return next;
+                          });
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const qTrim = quickSearchQuery.trim();
+                          if (qTrim.length > 0) {
+                            const exactLocal = findExactBarcodeOrCodeMatch(companyFilteredCatalogItems, qTrim);
+                            if (
+                              exactLocal &&
+                              (exactLocal.matchType === 'variant' ||
+                                exactLocal.item.barcode?.toLowerCase() === qTrim.toLowerCase())
+                            ) {
+                              handleSelectFromTopSearch(exactLocal.item, undefined, exactLocal.variant || null);
                               return;
                             }
-                          }
-                          if (barcodeLookupInFlightRef.current) return;
-                          barcodeLookupInFlightRef.current = true;
-                          api
-                            .lookupBarcodeExact(qTrim)
-                            .then(async (res) => {
-                              if (res?.matched && res.item) {
-                                const freshSearch = await api
-                                  .fastSearchSalesItems(res.item.item_code || qTrim, 10)
-                                  .catch(() => null);
-                                const hydrated: FastSearchItem | undefined = (
-                                  freshSearch?.data ||
-                                  freshSearch?.items ||
-                                  []
-                                ).find((it: FastSearchItem) => Number(it.id) === Number(res.item!.id));
-                                if (hydrated) {
-                                  setCatalogItems((prev) =>
-                                    prev.some((c) => Number(c.id) === Number(hydrated.id))
-                                      ? prev
-                                      : [...prev, hydrated]
-                                  );
-                                  if (
-                                    selectedCompanyFilter &&
-                                    !matchesSelectedCompany(hydrated.company_name, selectedCompanyFilter)
-                                  ) {
-                                    setErrorMsg(
-                                      `Item "${hydrated.item_name}" belongs to "${hydrated.company_name || 'another company'}", not selected company "${selectedCompanyFilter}".`
-                                    );
-                                    return;
-                                  }
-                                  const resolvedVar = res.variant
-                                    ? hydrated.variants?.find((v) => Number(v.id) === Number(res.variant!.id)) ||
-                                      res.variant
-                                    : null;
-                                  handleSelectFromTopSearch(hydrated, undefined, resolvedVar);
-                                }
+                            if (showSearchDropdown && searchResults.length > 0) {
+                              const chosen = searchResults[searchHighlightIdx] || searchResults[0];
+                              if (chosen) {
+                                const exactChosen = findExactBarcodeOrCodeMatch([chosen], qTrim);
+                                handleSelectFromTopSearch(chosen, undefined, exactChosen?.variant || null);
+                                return;
                               }
-                            })
-                            .catch(() => null)
-                            .finally(() => {
-                              barcodeLookupInFlightRef.current = false;
-                            });
-                          return;
+                            }
+                            if (barcodeLookupInFlightRef.current) return;
+                            barcodeLookupInFlightRef.current = true;
+                            api
+                              .lookupBarcodeExact(qTrim)
+                              .then(async (res) => {
+                                if (res?.matched && res.item) {
+                                  const freshSearch = await api
+                                    .fastSearchSalesItems(res.item.item_code || qTrim, 10)
+                                    .catch(() => null);
+                                  const hydrated: FastSearchItem | undefined = (
+                                    freshSearch?.data ||
+                                    freshSearch?.items ||
+                                    []
+                                  ).find((it: FastSearchItem) => Number(it.id) === Number(res.item!.id));
+                                  if (hydrated) {
+                                    setCatalogItems((prev) =>
+                                      prev.some((c) => Number(c.id) === Number(hydrated.id))
+                                        ? prev
+                                        : [...prev, hydrated]
+                                    );
+                                    if (
+                                      selectedCompanyFilter &&
+                                      !matchesSelectedCompany(hydrated.company_name, selectedCompanyFilter)
+                                    ) {
+                                      setErrorMsg(
+                                        `Item "${hydrated.item_name}" belongs to "${hydrated.company_name || 'another company'}", not selected company "${selectedCompanyFilter}".`
+                                      );
+                                      return;
+                                    }
+                                    const resolvedVar = res.variant
+                                      ? hydrated.variants?.find((v) => Number(v.id) === Number(res.variant!.id)) ||
+                                        res.variant
+                                      : null;
+                                    handleSelectFromTopSearch(hydrated, undefined, resolvedVar);
+                                  }
+                                }
+                              })
+                              .catch(() => null)
+                              .finally(() => {
+                                barcodeLookupInFlightRef.current = false;
+                              });
+                            return;
+                          }
+                          focusCell(selectedRowIndex, 'item_name', 'pos_row');
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setShowSearchDropdown(false);
                         }
-                        focusCell(selectedRowIndex, 'item_name', 'pos_row');
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        setShowSearchDropdown(false);
+                      }}
+                      placeholder={
+                        selectedCompanyFilter
+                          ? `Scan barcode or search items in ${selectedCompanyFilter} (F3)...`
+                          : 'Scan barcode, item code, medicine name, or generic (F3)...'
                       }
-                    }}
-                    placeholder={
-                      selectedCompanyFilter
-                        ? `Scan barcode or search items in ${selectedCompanyFilter} (F3)...`
-                        : 'Scan barcode, item code, medicine name, or generic (F3)...'
-                    }
-                    className="w-full pl-9 pr-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-slate-50 focus:bg-white focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all"
-                  />
+                      className="w-full h-8 pl-9 pr-3 text-xs font-medium rounded-lg border border-slate-300 bg-slate-50 focus:bg-white focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all"
+                    />
+                  </div>
                   {renderSalesExcelItemCombobox('top')}
                 </div>
 
-                <div className="flex items-center gap-1 min-w-[165px]">
-                  <select
-                    id="pos_sales_company_filter"
-                    aria-label="Filter items by Company"
-                    value={selectedCompanyFilter}
-                    onChange={(e) => setSelectedCompanyFilter(e.target.value)}
-                    className={`w-full px-2.5 py-1.5 text-xs font-semibold rounded-lg border outline-none cursor-pointer ${
-                      selectedCompanyFilter
-                        ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
-                        : 'border-slate-200 bg-slate-50 text-slate-700'
-                    }`}
+                <div className="min-w-[165px]">
+                  <label
+                    htmlFor="pos_sales_company_filter"
+                    className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-0.5"
                   >
-                    <option value="">All Companies</option>
-                    {companyOptions.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                  {selectedCompanyFilter && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedCompanyFilter('')}
-                      title="Clear Company Filter"
-                      aria-label="Clear Company Filter"
-                      className="px-2 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-800 font-bold text-xs cursor-pointer shrink-0"
+                    Company Filter
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <select
+                      id="pos_sales_company_filter"
+                      aria-label="Filter items by Company"
+                      value={selectedCompanyFilter}
+                      onChange={(e) => setSelectedCompanyFilter(e.target.value)}
+                      className={`w-full h-8 px-2.5 text-xs font-semibold rounded-lg border outline-none cursor-pointer ${
+                        selectedCompanyFilter
+                          ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
+                          : 'border-slate-200 bg-slate-50 text-slate-700'
+                      }`}
                     >
-                      ✕
-                    </button>
-                  )}
+                      <option value="">All Companies</option>
+                      {companyOptions.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                    {selectedCompanyFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCompanyFilter('')}
+                        title="Clear Company Filter"
+                        aria-label="Clear Company Filter"
+                        className="h-8 px-2 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-800 font-bold text-xs cursor-pointer shrink-0"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <button
                   type="button"
                   onClick={() => openItemListForRow(rows[selectedRowIndex]?.item_id ? null : selectedRowIndex)}
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                  className="h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
                   title="Open Item Catalog (F2)"
                 >
                   <PackageSearch className="w-3.5 h-3.5 text-emerald-400" />
@@ -8018,11 +8199,22 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       })}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody
+                    className="divide-y divide-slate-100"
+                    onMouseLeave={() =>
+                      setHoveredStockPreview((prev) => (prev?.source === 'row' ? null : prev))
+                    }
+                  >
                     {rows.map((row, rIdx) => {
                       if (isGhostRow(rIdx)) {
                         return (
-                          <tr key={row.row_id} className="h-9 border-b border-slate-100 bg-slate-50/30 select-none">
+                          <tr
+                            key={row.row_id}
+                            onMouseEnter={() =>
+                              setHoveredStockPreview((prev) => (prev?.source === 'row' ? null : prev))
+                            }
+                            className="h-9 border-b border-slate-100 bg-slate-50/30 select-none"
+                          >
                             <td className="py-1 px-1.5 text-center font-mono text-[11px] text-slate-300 border-r border-slate-100">
                               {rIdx + 1}
                             </td>
@@ -8055,7 +8247,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                           data-sales-row-idx={rIdx}
                           data-zero-qty={isZeroQty ? 'true' : 'false'}
                           data-zero-net={isZeroNet ? 'true' : 'false'}
-                          onMouseEnter={() => handleRowSelectorMouseEnter(rIdx)}
+                          onMouseEnter={() => {
+                            handleRowSelectorMouseEnter(rIdx);
+                            handleMouseEnterRowStock(row);
+                          }}
                           onClick={(e) => {
                             if (e.shiftKey) {
                               const anchor = rowSelectionAnchorRef.current ?? selectedRowIndex;
@@ -8896,7 +9091,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     }}
                   />
                 </div>
-                <div className="flex items-center gap-3 text-[11px] font-mono text-slate-500">
+                <div className="flex items-center gap-2.5 text-[11px] font-mono text-slate-500">
                   <span>
                     Items <strong className="text-slate-900">{validRows.length}</strong>
                   </span>
@@ -8908,11 +9103,34 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   <span>
                     Loose <strong className="text-teal-700">{posLooseQtySum}</strong>
                   </span>
+                  <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono font-bold text-slate-800">
+                    <Package className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span className="text-[10px] uppercase text-slate-600">Stock:</span>
+                    <input
+                      type="text"
+                      readOnly
+                      tabIndex={-1}
+                      value={stockTextboxText}
+                      title={stockTextboxTitle}
+                      aria-label="Available Item Stock"
+                      className={`w-24 px-1.5 py-0 rounded font-mono font-bold text-[11px] text-center tabular-nums outline-none select-all ${
+                        stockLevelTone === 'out'
+                          ? 'border-rose-400 bg-rose-50 text-rose-700'
+                          : stockLevelTone === 'low'
+                          ? 'border-amber-400 bg-amber-50 text-amber-800'
+                          : stockLevelTone === 'ok'
+                          ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-300 bg-white text-slate-400'
+                      }`}
+                    />
+                  </div>
                   <input
                     type="text"
                     readOnly
                     tabIndex={-1}
                     value={formattedInvoiceProfit}
+                    title="Margin"
+                    aria-label="Margin"
                     className="w-24 px-2 py-0.5 rounded bg-white border border-slate-300 font-mono font-bold text-[11px] text-right text-slate-900 tabular-nums outline-none select-all"
                   />
                 </div>
@@ -9303,9 +9521,16 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       {/* ================= OPTION 2: MICROSOFT ACCESS-STYLE INTERFACE (THREE-SECTION COMPACT FORM) ================= */}
       {invoiceViewMode === 'access' && (
         <div className="ams-pos-compact-chrome flex-1 flex flex-col min-h-0 overflow-hidden bg-slate-200 border border-slate-400 rounded-md shadow-xs select-none">
-          {/* SECTION A (TOP): COMPACT MS ACCESS FORM HEADER */}
-          <div className="bg-slate-800 text-white px-2 py-0.5 flex flex-wrap items-center justify-between gap-1 border-b border-slate-700 shrink-0">
-            <div className="flex items-center gap-1.5 font-mono">
+          {/* SECTION A (TOP): ORGANIZED MS ACCESS FORM HEADER */}
+          <div className="bg-slate-800 text-white px-2.5 py-1 flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 shrink-0">
+            <div className="flex items-center gap-2 font-mono">
+              <span className="font-sans font-bold text-slate-200 tracking-wide">
+                Sales Form
+              </span>
+              <span className="text-slate-500">|</span>
+              <span className="text-emerald-300 font-bold tabular-nums">
+                {invoiceNumber}
+              </span>
               {editingSaleId && (
                 <button
                   type="button"
@@ -9318,11 +9543,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => void handleStartNewInvoice()}
-                className="px-1.5 py-0 rounded bg-slate-700 hover:bg-slate-600 text-white border border-slate-600 font-bold flex items-center gap-0.5 cursor-pointer"
+                className="px-2 py-0 rounded bg-slate-700 hover:bg-slate-600 text-white border border-slate-600 font-bold flex items-center gap-1 cursor-pointer"
                 title="Auto-save current invoice to Draft and start New Invoice (Ctrl+N)"
               >
                 <Plus className="w-3 h-3 text-emerald-400" />
@@ -9339,7 +9564,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     returnFocusId: activeEl?.id || '',
                   });
                 }}
-                className="px-1.5 py-0 rounded bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-500/60 font-bold flex items-center gap-0.5 cursor-pointer"
+                className="px-2 py-0 rounded bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-500/60 font-bold flex items-center gap-1 cursor-pointer"
                 title="Open Item Registration to add a new item"
               >
                 <Plus className="w-3 h-3 text-emerald-200" />
@@ -9348,42 +9573,25 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <button
                 type="button"
                 onClick={() => setShowEditSearchModal(true)}
-                className="px-1.5 py-0 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                className="px-2 py-0 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold flex items-center gap-1 cursor-pointer"
                 title="Find & Edit Existing Invoice (Ctrl+E)"
               >
                 <Pencil className="w-3 h-3" />
                 Edit
               </button>
+              <div className="h-3.5 w-px bg-slate-600 mx-0.5 hidden sm:block" />
               <button
                 type="button"
                 onClick={openHeldDrawer}
-                className="px-1.5 py-0 rounded bg-amber-700 hover:bg-amber-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                className="px-2 py-0 rounded bg-amber-700 hover:bg-amber-600 text-white font-bold flex items-center gap-1 cursor-pointer"
               >
                 <PlayCircle className="w-3 h-3" />
                 Held ({heldInvoices.length})
               </button>
               <button
                 type="button"
-                onClick={openPendingDrawer}
-                className="px-1.5 py-0 rounded bg-indigo-700 hover:bg-indigo-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
-                title="Open Pending Sales Invoices (user-marked pending)"
-              >
-                <PauseCircle className="w-3 h-3" />
-                Pending ({pendingInvoices.length})
-              </button>
-              <button
-                type="button"
-                onClick={openDraftsDrawer}
-                className="px-1.5 py-0 rounded bg-slate-600 hover:bg-slate-500 text-white font-bold flex items-center gap-0.5 cursor-pointer"
-                title="Open Unsaved / Auto-Saved Draft Invoices"
-              >
-                <FileClock className="w-3 h-3" />
-                Drafts ({localSalesDrafts.length})
-              </button>
-              <button
-                type="button"
                 onClick={() => openCustomerShortcut('ledger')}
-                className="px-1.5 py-0 rounded bg-teal-700 hover:bg-teal-600 text-white font-bold flex items-center gap-0.5 cursor-pointer"
+                className="px-2 py-0 rounded bg-teal-700 hover:bg-teal-600 text-white font-bold flex items-center gap-1 cursor-pointer"
                 title="Open selected customer ledger"
               >
                 <BookOpen className="w-3 h-3" />
@@ -9392,7 +9600,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               <button
                 type="button"
                 onClick={() => setShowAdvanceTaxModal(true)}
-                className={`px-1.5 py-0 rounded border font-bold flex items-center gap-0.5 cursor-pointer ${
+                className={`px-2 py-0 rounded border font-bold flex items-center gap-1 cursor-pointer ${
                   advanceTaxApplicable
                     ? 'bg-amber-500 border-amber-300 text-slate-950'
                     : 'bg-slate-700 hover:bg-slate-600 border-slate-600 text-slate-200'
@@ -9404,29 +9612,30 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             </div>
           </div>
 
-          {/* Dense MS Access Form Header Controls (Customer, Date, Salesman & F3 Search) */}
+          {/* Dense MS Access Form Header Controls (Row 1: Party/Invoice, Row 2: Tax/Staff/Company/Search/Tools) */}
           <div className="px-2 py-1 bg-slate-100 border-b border-slate-300 shrink-0 space-y-1">
-            <div className="grid grid-cols-12 gap-1.5 items-center">
-              <div className="col-span-2 flex items-center gap-1">
-                <label className="font-bold text-slate-600 whitespace-nowrap">Inv #:</label>
+            {/* Row 1: Invoice #, Date, Customer Account, Buyer, Type, Payment Mode */}
+            <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5">
+              <div className="w-[145px] shrink-0 flex items-center gap-1">
+                <label className="font-bold text-slate-700 whitespace-nowrap">Inv #:</label>
                 <input
                   type="text"
                   readOnly
                   value={invoiceNumber}
-                  className="w-full px-1 py-0 rounded border border-slate-300 font-mono font-bold text-slate-900 bg-slate-200 cursor-not-allowed"
+                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-mono font-bold text-slate-900 bg-slate-200 cursor-not-allowed"
                 />
               </div>
-              <div className="col-span-2 flex items-center gap-1">
-                <label className="font-bold text-slate-600 whitespace-nowrap">Date:</label>
+              <div className="w-[160px] shrink-0 flex items-center gap-1">
+                <label className="font-bold text-slate-700 whitespace-nowrap">Date:</label>
                 <input
                   type="date"
                   value={invoiceDate}
                   onChange={(e) => setInvoiceDate(e.target.value)}
-                  className="w-full px-1 py-0 rounded border border-slate-300 font-mono text-slate-900 bg-white"
+                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-mono text-slate-900 bg-white focus:border-emerald-600 outline-none"
                 />
               </div>
-              <div className="col-span-3 flex items-center gap-1">
-                <label className="font-bold text-slate-600 whitespace-nowrap">Customer:</label>
+              <div className="flex-[1.5] min-w-[240px] flex items-center gap-1">
+                <label className="font-bold text-slate-700 whitespace-nowrap">Customer:</label>
                 <input
                   type="text"
                   placeholder="Find..."
@@ -9446,7 +9655,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       focusNewRowItemSearch();
                     }
                   }}
-                  className="w-14 px-1 py-0 rounded border border-slate-300 bg-white"
+                  className="w-16 shrink-0 px-1 py-0 rounded border border-slate-300 bg-white focus:border-emerald-600 outline-none"
                 />
                 <select
                   value={customerAccountId}
@@ -9466,7 +9675,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       focusNewRowItemSearch();
                     }
                   }}
-                  className="flex-1 min-w-0 px-1 py-0 rounded border border-slate-300 font-bold text-slate-900 bg-white"
+                  className="flex-1 min-w-0 px-1 py-0 rounded border border-slate-300 font-bold text-slate-900 bg-white focus:border-emerald-600 outline-none"
                 >
                   <option value={0}>Walk-in Cash Customer</option>
                   {filteredCustomers.map((c) => (
@@ -9476,8 +9685,8 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   ))}
                 </select>
               </div>
-              <div className="col-span-2 flex items-center gap-1">
-                <label htmlFor="access_buyer_name_input" className="font-bold text-slate-600 whitespace-nowrap">
+              <div className="flex-1 min-w-[130px] flex items-center gap-1">
+                <label htmlFor="access_buyer_name_input" className="font-bold text-slate-700 whitespace-nowrap">
                   Buyer:
                 </label>
                 <input
@@ -9485,38 +9694,36 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   type="text"
                   value={buyerName}
                   onChange={(e) => setBuyerName(e.target.value)}
-                  placeholder="Buyer / Patient name..."
+                  placeholder="Buyer / Patient..."
                   className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-semibold text-slate-900 bg-white focus:border-emerald-600 outline-none"
                 />
               </div>
-              <div className="col-span-3 flex items-center gap-1.5">
-                <div className="flex-1 flex items-center gap-1 min-w-0">
-                  <label className="font-bold text-slate-600 whitespace-nowrap">Type:</label>
-                  <select
-                    value={invoiceType}
-                    onChange={(e) => handleInvoiceTypeChange(e.target.value as SalesInvoiceType)}
-                    className="w-full px-1 py-0 rounded border border-slate-300 font-bold text-slate-900 bg-white"
-                  >
-                    <option value="Retail">Retail</option>
-                    <option value="Wholesale">Wholesale</option>
-                  </select>
-                </div>
-                <div className="flex-1 flex items-center gap-1 min-w-0">
-                  <label className="font-bold text-slate-600 whitespace-nowrap">Mode:</label>
-                  <select
-                    value={paymentMode}
-                    onChange={(e) => {
-                      setPaidAmountManuallyEdited(false);
-                      setPaymentMode(e.target.value as SalesPaymentMode);
-                    }}
-                    className="w-full px-1 py-0 rounded border border-slate-300 font-bold text-slate-900 bg-white"
-                  >
-                    <option value="Cash">Cash</option>
-                    <option value="Credit">Credit</option>
-                    <option value="Partial">Partial</option>
-                    <option value="Bank">Bank</option>
-                  </select>
-                </div>
+              <div className="w-[125px] shrink-0 flex items-center gap-1">
+                <label className="font-bold text-slate-700 whitespace-nowrap">Type:</label>
+                <select
+                  value={invoiceType}
+                  onChange={(e) => handleInvoiceTypeChange(e.target.value as SalesInvoiceType)}
+                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-bold text-slate-900 bg-white focus:border-emerald-600 outline-none"
+                >
+                  <option value="Retail">Retail</option>
+                  <option value="Wholesale">Wholesale</option>
+                </select>
+              </div>
+              <div className="w-[120px] shrink-0 flex items-center gap-1">
+                <label className="font-bold text-slate-700 whitespace-nowrap">Mode:</label>
+                <select
+                  value={paymentMode}
+                  onChange={(e) => {
+                    setPaidAmountManuallyEdited(false);
+                    setPaymentMode(e.target.value as SalesPaymentMode);
+                  }}
+                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-bold text-slate-900 bg-white focus:border-emerald-600 outline-none"
+                >
+                  <option value="Cash">Cash</option>
+                  <option value="Credit">Credit</option>
+                  <option value="Partial">Partial</option>
+                  <option value="Bank">Bank</option>
+                </select>
               </div>
             </div>
 
@@ -9587,10 +9794,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             </div>
             )}
 
-            {/* Row 2: FBR, Salesman, Deliveryman, Company, Quick Search (F3) & Row Actions */}
+            {/* Row 2: FBR Status, Salesman, Delivery, Supply No, Company Filter, Item Search (F3) & Row Actions */}
             <div className="flex flex-wrap lg:flex-nowrap items-center gap-1.5 pt-1 border-t border-slate-200">
               <div className="w-[140px] shrink-0 flex items-center gap-1">
-                <label className="font-bold text-slate-600 whitespace-nowrap">FBR:</label>
+                <label className="font-bold text-slate-700 whitespace-nowrap">FBR:</label>
                 <select
                   value={isCustomerTaxExempt ? 'Exempt' : customerFilerStatus}
                   disabled={normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'}
@@ -9602,7 +9809,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     setAdvanceTaxApplicable(!isNextExempt);
                     if (isNextExempt) setAdvanceTaxRate(0);
                   }}
-                  className="w-full min-w-0 px-1 py-0 font-bold rounded border border-slate-300 bg-white text-slate-900 disabled:bg-emerald-50 disabled:text-emerald-800"
+                  className="w-full min-w-0 px-1 py-0 font-bold rounded border border-slate-300 bg-white text-slate-900 disabled:bg-emerald-50 disabled:text-emerald-800 focus:border-emerald-600 outline-none"
                   title={
                     normalizeFilerStatus(selectedCustomer?.filer_status) === 'Exempt'
                       ? 'Customer is Tax Exempted in Customer Master (0% Sales Tax & 0% Advance Tax)'
@@ -9615,7 +9822,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 </select>
               </div>
               <div className="flex-1 min-w-[120px] flex items-center gap-1">
-                <label className="font-bold text-slate-600 whitespace-nowrap">Salesman:</label>
+                <label className="font-bold text-slate-700 whitespace-nowrap">Salesman:</label>
                 <select
                   value={salesmanId || ''}
                   onChange={(e) => {
@@ -9624,7 +9831,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     const found = salesmenList.find((s) => s.id === idVal);
                     if (found) setSalesman(found.name);
                   }}
-                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-semibold text-slate-900 bg-white"
+                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-semibold text-slate-900 bg-white focus:border-emerald-600 outline-none"
                 >
                   <option value="">Counter</option>
                   {filteredSalesmen.map((sm) => (
@@ -9635,7 +9842,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 </select>
               </div>
               <div className="flex-1 min-w-[120px] flex items-center gap-1">
-                <label className="font-bold text-slate-600 whitespace-nowrap">Delivery:</label>
+                <label className="font-bold text-slate-700 whitespace-nowrap">Delivery:</label>
                 <select
                   value={deliverymanId || ''}
                   onChange={(e) => {
@@ -9649,7 +9856,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       setDeliveryStatus('Pending');
                     }
                   }}
-                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-semibold text-slate-900 bg-white"
+                  className="w-full min-w-0 px-1 py-0 rounded border border-slate-300 font-semibold text-slate-900 bg-white focus:border-emerald-600 outline-none"
                 >
                   <option value="">Pickup</option>
                   {filteredDeliverymen.map((dm) => (
@@ -9661,7 +9868,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               </div>
               <div className="w-[155px] shrink-0 flex items-center gap-1">
                 <label htmlFor="access_supply_no_input" className="font-bold text-indigo-700 whitespace-nowrap">
-                  Supply#:
+                  Supply #:
                 </label>
                 <input
                   id="access_supply_no_input"
@@ -9697,7 +9904,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 </button>
               </div>
               <div className="flex-1 min-w-[130px] flex items-center gap-1">
-                <label htmlFor="access_sales_company_filter" className="font-bold text-slate-600 whitespace-nowrap">
+                <label htmlFor="access_sales_company_filter" className="font-bold text-slate-700 whitespace-nowrap">
                   Company:
                 </label>
                 <div className="relative flex-1 flex items-center gap-0.5 min-w-0">
@@ -9709,7 +9916,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     className={`w-full px-1 py-0 rounded border font-semibold focus:outline-none ${
                       selectedCompanyFilter
                         ? 'border-emerald-500 bg-emerald-50 text-emerald-950'
-                        : 'border-slate-300 bg-white text-slate-900'
+                        : 'border-slate-300 bg-white text-slate-900 focus:border-emerald-600'
                     }`}
                   >
                     <option value="">All Companies</option>
@@ -10100,11 +10307,21 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     </th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody
+                  onMouseLeave={() =>
+                    setHoveredStockPreview((prev) => (prev?.source === 'row' ? null : prev))
+                  }
+                >
                   {rows.map((row, rIdx) => {
                     if (isGhostRow(rIdx)) {
                       return (
-                        <tr key={row.row_id} className="h-[16px] border-b border-slate-300 bg-slate-50/50 select-none">
+                        <tr
+                          key={row.row_id}
+                          onMouseEnter={() =>
+                            setHoveredStockPreview((prev) => (prev?.source === 'row' ? null : prev))
+                          }
+                          className="h-[16px] border-b border-slate-300 bg-slate-50/50 select-none"
+                        >
                           <td className="border-r border-slate-300 px-0.5 py-0 text-center bg-slate-100 font-mono text-[9.5px] text-slate-300 h-[16px] align-middle">
                             {rIdx + 1}
                           </td>
@@ -10630,7 +10847,10 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                         data-sales-row-idx={rIdx}
                         data-zero-qty={isZeroQty ? 'true' : 'false'}
                         data-zero-net={isZeroNet ? 'true' : 'false'}
-                        onMouseEnter={() => handleRowSelectorMouseEnter(rIdx)}
+                        onMouseEnter={() => {
+                          handleRowSelectorMouseEnter(rIdx);
+                          handleMouseEnterRowStock(row);
+                        }}
                         onClick={(e) => {
                           if (e.shiftKey) {
                             const anchor = rowSelectionAnchorRef.current ?? selectedRowIndex;
@@ -10978,6 +11198,11 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               </div>
 
               <div className="flex items-center gap-2.5 text-[10px] font-mono">
+                {displayedStockInfo && (
+                  <span className="px-1.5 py-0 rounded bg-emerald-100 text-emerald-900 font-bold border border-emerald-300">
+                    Stock: {stockTextboxText}
+                  </span>
+                )}
                 <span>
                   Items: <strong className="text-slate-900">{validRows.length}</strong>
                 </span>
@@ -11096,7 +11321,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   title="Configure / Override Advance Tax"
                 >
                   <span className="text-slate-300 font-bold">
-                    Tax ({effectiveAdvTaxRate}%):
+                    Tax ({gstAmount > 0 ? 'GST + ' : ''}{effectiveAdvTaxRate}% Adv):
                   </span>
                   <span className="font-mono font-bold text-amber-300">
                     +{formatPKR(totalTax)}
@@ -11298,12 +11523,27 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   </button>
                 </div>
 
+                <div className="flex items-center gap-1.5 bg-slate-800 px-2 py-0.5 rounded border border-slate-700">
+                  <Package className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-slate-300 font-bold whitespace-nowrap">Stock:</span>
+                  <input
+                    type="text"
+                    readOnly
+                    tabIndex={-1}
+                    value={stockTextboxText}
+                    title={stockTextboxTitle}
+                    aria-label="Available Item Stock"
+                    className={`w-28 px-1.5 py-0 rounded font-mono font-bold text-[11px] text-center tabular-nums outline-none select-all ${stockBottomColorCls}`}
+                  />
+                </div>
                 <input
                   type="text"
                   readOnly
                   tabIndex={-1}
                   value={formattedInvoiceProfit}
-                  className="w-24 px-1.5 py-0.5 rounded bg-slate-800 border border-slate-600 font-mono font-bold text-[11px] text-right text-white tabular-nums outline-none select-all"
+                  title="Margin"
+                  aria-label="Margin"
+                  className="w-24 px-1.5 py-0 rounded bg-slate-900 border border-slate-700 font-mono font-bold text-[11px] text-right text-emerald-300 tabular-nums outline-none select-all"
                 />
                 <button
                   type="button"

@@ -259,6 +259,7 @@ interface SidebarProps {
   activeTab: NavTabId;
   onSelectTab: (tab: NavTabId) => void;
   permissions?: UserPermissions | null;
+  canAccessTab?: (tab: NavTabId) => boolean;
   roleName?: string;
   databaseConnected?: boolean;
   totalTables?: number;
@@ -1096,6 +1097,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   onSelectTab,
   permissions,
+  canAccessTab,
   roleName,
   databaseConnected,
   totalTables,
@@ -1128,6 +1130,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const permittedMenu = useMemo<MenuNode[]>(
     () =>
       MENU.filter((node) => {
+        if (canAccessTab && node.tabId) {
+          return canAccessTab(node.tabId);
+        }
         if (!permissions) return true;
         return node.canSee ? node.canSee(permissions, isAdmin) : true;
       })
@@ -1137,12 +1142,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             ...node,
             children: node.children.filter((leaf) => {
               if (leaf.id === 'sales-hand-carry' && !enableHandCarry) return false;
+              if (canAccessTab) {
+                return canAccessTab(leaf.id);
+              }
               return !permissions || !leaf.canSee || leaf.canSee(permissions, isAdmin);
             }),
           };
         })
         .filter((node) => !node.children || node.children.length > 0),
-    [permissions, isAdmin, enableHandCarry]
+    [permissions, canAccessTab, isAdmin, enableHandCarry]
   );
 
   const leafIndex = useMemo(() => {

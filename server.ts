@@ -571,7 +571,7 @@ self.addEventListener('fetch', (event) => {
   app.use('/api/accounting', authenticateToken, enforceModulePermissions('accounting'), accountingRouter);
   app.use('/api/whatsapp', authenticateToken, enforceModulePermissions('sales'), whatsappRouter);
   app.use('/api/sync', syncRouter);
-  app.use('/api/cash-book', cashBookRouter);
+  app.use('/api/cash-book', authenticateToken, enforceModulePermissions('cashbook'), cashBookRouter);
   app.use('/api/supply', authenticateToken, enforceModulePermissions('supply'), supplyRouter);
   app.use('/api/closing', authenticateToken, enforceModulePermissions('closing'), closingRouter);
   app.use('/api/payroll', authenticateToken, enforceModulePermissions('payroll'), payrollRouter);
@@ -580,7 +580,7 @@ self.addEventListener('fetch', (event) => {
   app.use('/api/crosstab-analytics', authenticateToken, crosstabAnalyticsRouter);
   app.use('/api/committees', authenticateToken, enforceModulePermissions('accounting'), committeesRouter);
   app.use('/api/cheques', authenticateToken, enforceModulePermissions('accounting'), chequesRouter);
-  app.use('/api/mr', authenticateToken, medicalRepresentativesRouter);
+  app.use('/api/mr', authenticateToken, enforceModulePermissions('mr'), medicalRepresentativesRouter);
   app.use('/api/loans-investments', authenticateToken, enforceModulePermissions('accounting'), loansInvestmentsRouter);
   app.use('/api/financial-position', authenticateToken, enforceModulePermissions('closing'), financialPositionRouter);
 

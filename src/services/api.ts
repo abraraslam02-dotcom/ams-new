@@ -4416,7 +4416,11 @@ export const api = {
           activeLocalSales.reduce((acc, s) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
         ),
         totalBalance: round2Local(
-          activeLocalSales.reduce((acc, s) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
+          activeLocalSales.reduce(
+            (acc, s) =>
+              acc + (Number(s.net_total ?? s.total_amount ?? 0) - Number(s.paid_amount ?? s.received_amount ?? 0)),
+            0
+          )
         ),
         totalNetPayable: round2Local(
           activeLocalSales.reduce((acc, s) => acc + Number(s.net_total ?? s.total_amount ?? 0), 0)
@@ -4425,7 +4429,11 @@ export const api = {
           activeLocalSales.reduce((acc, s) => acc + Number(s.paid_amount ?? s.received_amount ?? 0), 0)
         ),
         totalBalanceDue: round2Local(
-          activeLocalSales.reduce((acc, s) => acc + Number(s.balance_amount ?? s.balance_due ?? 0), 0)
+          activeLocalSales.reduce(
+            (acc, s) =>
+              acc + (Number(s.net_total ?? s.total_amount ?? 0) - Number(s.paid_amount ?? s.received_amount ?? 0)),
+            0
+          )
         ),
         totalProfitAmount: round2Local(
           activeLocalSales.reduce((acc, s) => acc + Number(s.total_profit ?? s.invoice_profit ?? 0), 0)

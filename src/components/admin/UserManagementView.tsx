@@ -29,22 +29,127 @@ import { api } from '../../services/api';
 import { User, ModulePermission } from '../../types/auth';
 import { useAuth } from '../../context/AuthContext';
 
-const MODULES_LIST = [
-  { key: 'dashboard', label: 'Dashboard', desc: 'Store executive dashboard and KPIs' },
-  { key: 'items', label: 'Items / Inventory', desc: 'Item master catalog, batches, and stock management' },
-  { key: 'accounts', label: 'Accounts', desc: 'Customer & supplier chart of accounts and ledgers' },
-  { key: 'sales', label: 'Sales', desc: 'Sales invoices and sales register' },
-  { key: 'purchases', label: 'Purchases', desc: 'Purchase bills and supplier invoices' },
-  { key: 'sale_returns', label: 'Sales Return', desc: 'Customer sales returns and credit notes' },
-  { key: 'purchase_returns', label: 'Purchase Return', desc: 'Supplier purchase returns and debit notes' },
-  { key: 'cashbook', label: 'Cashbook', desc: 'Daily cash book receipts and payments' },
-  { key: 'expenses', label: 'Expenses', desc: 'Operational expense vouchers' },
-  { key: 'reports', label: 'Reports', desc: 'Financial statements, sales, and inventory analytics' },
-  { key: 'closing', label: 'Closing Management', desc: 'Daily, Monthly, Yearly & Stock Closing, Carry-Forward, and Period Reports' },
-  { key: 'backup', label: 'Backup & Restore', desc: 'Database backup creation and recovery' },
-  { key: 'settings', label: 'Application Settings', desc: 'Store settings, printer setup, and more options' },
-  { key: 'users', label: 'User Management', desc: 'Super Admin user accounts and individual permissions' },
+interface PermissionModuleMeta {
+  key: string;
+  category: string;
+  label: string;
+  desc: string;
+}
+
+const MODULES_LIST: PermissionModuleMeta[] = [
+  // General
+  { key: 'dashboard', category: 'General', label: 'Dashboard Overview', desc: 'Store executive dashboard, KPIs, and summary charts' },
+  { key: 'quick_access', category: 'General', label: 'Quick Access / Shortcuts', desc: 'Personalized Quick Access shortcut hub' },
+
+  // Items
+  { key: 'items', category: 'Items', label: 'Item Master & Categories', desc: 'Item master catalog, categories, groups, search, and import/export' },
+  { key: 'item_variants', category: 'Items', label: 'Variant Management', desc: 'Item variants setup and variant stock reports' },
+  { key: 'item_barcode', category: 'Items', label: 'Item Barcode Generator', desc: 'Generate and print item barcode stickers' },
+  { key: 'item_offers', category: 'Items', label: 'Trade Deals & Gift Items', desc: 'Trade offers, bonus schemes, gift items, and offer reports' },
+  { key: 'item_claims', category: 'Items', label: 'Item Claims', desc: 'Damaged/expired supplier item claims' },
+
+  // Inventory
+  { key: 'inventory', category: 'Inventory', label: 'Stock Overview & Valuation', desc: 'Current stock datasheet, stock statement, valuation, and physical verification' },
+  { key: 'batch_expiry', category: 'Inventory', label: 'Batch, Expiry & FIFO Queue', desc: 'Batch & expiry management, near expiry, expired items, and FIFO queue' },
+  { key: 'stock_adjustment', category: 'Inventory', label: 'Stock Adjustment', desc: 'Manual stock quantity adjustments and variance entries' },
+  { key: 'stock_transfer', category: 'Inventory', label: 'Stock Transfer & Warehouses', desc: 'Inter-warehouse stock transfers and warehouse master' },
+  { key: 'item_ledger', category: 'Inventory', label: 'Item Ledger & Movement Log', desc: 'Item-wise stock ledger, item log, and movement history' },
+  { key: 'low_stock', category: 'Inventory', label: 'Low Stock & Demand Orders', desc: '45-day demand alerts and company product order sheets' },
+
+  // Party & Accounts
+  { key: 'accounts', category: 'Party & Accounts', label: 'Accounts Master & COA', desc: 'Chart of accounts, account groups, and general account management' },
+  { key: 'party_customers', category: 'Party & Accounts', label: 'Customers & Receivables', desc: 'Customer directory and customer outstanding aging' },
+  { key: 'party_suppliers', category: 'Party & Accounts', label: 'Suppliers & Payables', desc: 'Supplier directory and supplier outstanding aging' },
+  { key: 'party_ledger', category: 'Party & Accounts', label: 'Party & Account Ledgers', desc: 'Customer ledger, supplier ledger, general ledger, and account statements' },
+  { key: 'recovery_payments', category: 'Party & Accounts', label: 'Recovery & Supplier Payments', desc: 'Customer recovery receipts and supplier payment settlements' },
+  { key: 'party_special_discounts', category: 'Party & Accounts', label: 'Party Special Discounts', desc: 'Customer-specific item discount rules' },
+  { key: 'staff_salesmen', category: 'Party & Accounts', label: 'Salesman Management', desc: 'Salesman directory and area assignments' },
+
+  // Sales
+  { key: 'sales', category: 'Sales', label: 'Sales Invoice (POS / Access)', desc: 'Create/edit sales invoices and invoice lookup' },
+  { key: 'sales_register', category: 'Sales', label: 'Sales History / Register', desc: 'View, filter, and reprint posted sales invoices' },
+  { key: 'sale_returns', category: 'Sales', label: 'Sales Return & Return Register', desc: 'Customer sales returns, credit notes, and return history' },
+  { key: 'sales_held', category: 'Sales', label: 'Held / Draft Invoices', desc: 'Manage held, pending, and draft sales invoices' },
+  { key: 'sales_availability', category: 'Sales', label: 'Availability Bills', desc: 'Availability estimates and quotation bills' },
+  { key: 'sales_hand_carry', category: 'Sales', label: 'Hand Carry Register', desc: 'Hand carry cash sales slips and settlement register' },
+  { key: 'delivery_dispatch', category: 'Sales', label: 'Deliveryman & Dispatch', desc: 'Deliveryman directory and delivery tracking' },
+
+  // Purchases
+  { key: 'purchases', category: 'Purchases', label: 'Purchase Invoice & Lookup', desc: 'Create/edit purchase bills and purchase lookup' },
+  { key: 'purchase_register', category: 'Purchases', label: 'Purchase History & Reports', desc: 'Purchase register, supplier purchase reports, and analysis' },
+  { key: 'purchase_returns', category: 'Purchases', label: 'Purchase Return', desc: 'Supplier purchase returns and debit notes' },
+
+  // Financial & Cash
+  { key: 'cashbook', category: 'Financial & Cash', label: 'Cashbook & Cash Drawer', desc: 'Daily cash book receipts/payments and cash drawer ledger' },
+  { key: 'local_udhar', category: 'Financial & Cash', label: 'Local Udhar Register', desc: 'Local credit/udhar khata register' },
+  { key: 'bank_book', category: 'Financial & Cash', label: 'Bank Book & Bank Ledger', desc: 'Bank accounts ledger, deposits, and withdrawals' },
+  { key: 'expenses', category: 'Financial & Cash', label: 'Expenses & Income', desc: 'Operational expense vouchers and other income summaries' },
+  { key: 'vouchers', category: 'Financial & Cash', label: 'Accounting Vouchers', desc: 'CRV, CPV, BRV, BPV, JV, and Contra vouchers' },
+  { key: 'cheque_management', category: 'Financial & Cash', label: 'Cheque & PDC Register', desc: 'Post-dated cheques (PDC) and cheque clearing management' },
+  { key: 'committees', category: 'Financial & Cash', label: 'Committee (BC) Management', desc: 'Committee (BC) pools, installments, and payouts' },
+  { key: 'loans_investments', category: 'Financial & Cash', label: 'Loans & Investments', desc: 'Loans, RF advances, and investment tracking' },
+  { key: 'tax_management', category: 'Financial & Cash', label: 'Advance Tax & Tax Reports', desc: 'Advance tax accounting, tax summary, and invoice tax history' },
+  { key: 'tax_settings', category: 'Financial & Cash', label: 'Advance Tax Rate Settings', desc: 'Configure Filer/Non-Filer/Exempt advance tax rates' },
+
+  // Reports & Analytics
+  { key: 'reports', category: 'Reports & Analytics', label: 'Sales & Financial Reports', desc: 'Sales summaries, trial balance, balance sheet, cash flow, and statements' },
+  { key: 'profit_reports', category: 'Reports & Analytics', label: 'Profit & Margin Reports', desc: 'Item-wise, invoice-wise, detailed, and account profit & P&L reports' },
+  { key: 'crosstab_analytics', category: 'Reports & Analytics', label: 'Crosstab & Top Performance', desc: 'Pivot crosstab analytics and top performance reports' },
+
+  // Supply & Distribution
+  { key: 'supply_booking', category: 'Supply & Distribution', label: 'Supply: Order Booking & Towns', desc: 'Order forms, order booking, import bookings, towns, and mobile app' },
+  { key: 'supply_packing', category: 'Supply & Distribution', label: 'Supply: Town Supply & Packing', desc: 'Town-wise supply creation and packing management' },
+  { key: 'supply_dispatch', category: 'Supply & Distribution', label: 'Supply: Dispatch & Delivery', desc: 'Supply dispatch challans and stock deduction' },
+  { key: 'supply_returns', category: 'Supply & Distribution', label: 'Supply: Salesman Returns', desc: 'Salesman stock returns, saleable & damaged stock' },
+  { key: 'supply_billing', category: 'Supply & Distribution', label: 'Supply: Final Billing (SUP)', desc: 'Final sales invoice generation from delivered supplies' },
+  { key: 'supply_recovery', category: 'Supply & Distribution', label: 'Supply: Recovery & Settlement', desc: 'Party/Town/Supply recovery receipts and salesman settlement' },
+  { key: 'supply_reports', category: 'Supply & Distribution', label: 'Supply: Distribution Reports', desc: 'Booking, supply, return, billing, and recovery reports' },
+
+  // Closing & Growth
+  { key: 'closing', category: 'Closing & Growth', label: 'Closing Management', desc: 'Daily, Monthly, Yearly & Stock closing, carry-forward, and history' },
+  { key: 'closing_reopen', category: 'Closing & Growth', label: 'Reopen Closed Period', desc: 'Unlock and reopen closed accounting periods' },
+  { key: 'financial_position', category: 'Closing & Growth', label: 'Financial Position & Growth', desc: 'Assets, liabilities, daily position, growth, and financial audit' },
+
+  // Payroll & HR
+  { key: 'payroll', category: 'Payroll & HR', label: 'Payroll Dashboard & Structure', desc: 'Payroll & HR dashboard and salary structures' },
+  { key: 'payroll_employees', category: 'Payroll & HR', label: 'Payroll: Employee Management', desc: 'Add, edit, view, and manage employees' },
+  { key: 'payroll_attendance', category: 'Payroll & HR', label: 'Payroll: Attendance Management', desc: 'Daily attendance, check-in/out, and overtime' },
+  { key: 'payroll_leave', category: 'Payroll & HR', label: 'Payroll: Leave Management', desc: 'Employee leave requests, approvals, and annual quotas' },
+  { key: 'payroll_process', category: 'Payroll & HR', label: 'Payroll: Process Payroll', desc: 'Calculate, preview, and process monthly payroll sheets' },
+  { key: 'payroll_approve', category: 'Payroll & HR', label: 'Payroll: Approve & Reopen', desc: 'Finalize monthly payrolls, post journals, and reopen payrolls' },
+  { key: 'payroll_payments', category: 'Payroll & HR', label: 'Payroll: Salary Payments & Slips', desc: 'Record salary payments and print salary slips' },
+  { key: 'payroll_advances_loans', category: 'Payroll & HR', label: 'Payroll: Advances & Loans', desc: 'Disburse employee salary advances/loans and recoveries' },
+  { key: 'payroll_reports', category: 'Payroll & HR', label: 'Payroll: HR & Payroll Reports', desc: 'View, print, and export Employee, Attendance, and Payroll reports' },
+
+  // MR Management
+  { key: 'mr', category: 'MR Management', label: 'MR Dashboard & Performance', desc: 'MR registration, principals, groups, hierarchy, and performance reports' },
+  { key: 'mr_targets_closing', category: 'MR Management', label: 'MR Targets, Closing & WhatsApp', desc: 'Monthly targets, MR monthly closing, and WhatsApp reports' },
+  { key: 'mr_settings', category: 'MR Management', label: 'MR Settings', desc: 'Configure Medical Representative module rules' },
+
+  // System & Admin
+  { key: 'settings', category: 'System & Admin', label: 'Store & Printer Settings', desc: 'Company profile, store preferences, and printer setup' },
+  { key: 'more_options', category: 'System & Admin', label: 'Sales Invoice More Options', desc: 'Advanced invoice behavior and customization options' },
+  { key: 'backup', category: 'System & Admin', label: 'Backup & Restore', desc: 'Database backup creation, verification, and recovery' },
+  { key: 'audit_logs', category: 'System & Admin', label: 'System & Security Logs', desc: 'View user login history and security audit logs' },
+  { key: 'database_tools', category: 'System & Admin', label: 'Database Status & System Info', desc: 'Database health, diagnostics, and system information' },
+  { key: 'master_reset', category: 'System & Admin', label: 'Master Reset (Restricted)', desc: 'Reset demo or transaction data (Super Admin recommended)' },
+  { key: 'users', category: 'System & Admin', label: 'User Management', desc: 'Manage user accounts, passwords, and individual permissions' },
 ];
+
+const PERMISSION_CATEGORIES = ['All', ...Array.from(new Set(MODULES_LIST.map((m) => m.category)))];
+
+const SENSITIVE_MODULE_KEYS = new Set([
+  'users',
+  'settings',
+  'backup',
+  'more_options',
+  'master_reset',
+  'audit_logs',
+  'closing_reopen',
+  'tax_settings',
+  'database_tools',
+  'mr_settings',
+]);
 
 const ACTION_KEYS = [
   { key: 'can_view', label: 'View' },
@@ -56,7 +161,7 @@ const ACTION_KEYS = [
 ] as const;
 
 export const UserManagementView: React.FC = () => {
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, refreshAuth } = useAuth();
 
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -101,6 +206,8 @@ export const UserManagementView: React.FC = () => {
   const [permissionsMap, setPermissionsMap] = useState<Record<string, ModulePermission>>({});
   const [permsSaving, setPermsSaving] = useState(false);
   const [permsError, setPermsError] = useState<string | null>(null);
+  const [permSearch, setPermSearch] = useState('');
+  const [permCategory, setPermCategory] = useState('All');
 
   const fetchUsers = async () => {
     try {
@@ -184,6 +291,8 @@ export const UserManagementView: React.FC = () => {
   const handleOpenPermissionsModal = (u: User) => {
     setPermissionsUser(u);
     setPermsError(null);
+    setPermSearch('');
+    setPermCategory('All');
 
     // Deep clone user's permissions or populate default matrix
     const current = u.permissions || {};
@@ -191,19 +300,34 @@ export const UserManagementView: React.FC = () => {
 
     MODULES_LIST.forEach((m) => {
       const existing = current[m.key];
+      const isSensitive = SENSITIVE_MODULE_KEYS.has(m.key);
       populated[m.key] = {
         module_key: m.key,
-        can_view: existing?.can_view !== undefined ? existing.can_view : (m.key === 'users' ? false : true),
-        can_create: existing?.can_create !== undefined ? existing.can_create : (m.key === 'users' ? false : true),
-        can_edit: existing?.can_edit !== undefined ? existing.can_edit : (m.key === 'users' ? false : true),
-        can_delete: existing?.can_delete !== undefined ? existing.can_delete : false,
-        can_print: existing?.can_print !== undefined ? existing.can_print : true,
-        can_export: existing?.can_export !== undefined ? existing.can_export : (m.key === 'users' ? false : true),
+        can_view: existing?.can_view !== undefined ? Boolean(existing.can_view) : !isSensitive,
+        can_create: existing?.can_create !== undefined ? Boolean(existing.can_create) : !isSensitive,
+        can_edit: existing?.can_edit !== undefined ? Boolean(existing.can_edit) : !isSensitive,
+        can_delete: existing?.can_delete !== undefined ? Boolean(existing.can_delete) : false,
+        can_print: existing?.can_print !== undefined ? Boolean(existing.can_print) : !isSensitive,
+        can_export: existing?.can_export !== undefined ? Boolean(existing.can_export) : !isSensitive,
       };
     });
 
     setPermissionsMap(populated);
   };
+
+  const filteredPermModules = useMemo(() => {
+    const q = permSearch.trim().toLowerCase();
+    return MODULES_LIST.filter((m) => {
+      const matchesCat = permCategory === 'All' || m.category === permCategory;
+      const matchesSearch =
+        !q ||
+        m.label.toLowerCase().includes(q) ||
+        m.desc.toLowerCase().includes(q) ||
+        m.category.toLowerCase().includes(q) ||
+        m.key.toLowerCase().includes(q);
+      return matchesCat && matchesSearch;
+    });
+  }, [permSearch, permCategory]);
 
   const handleTogglePerm = (moduleKey: string, actionKey: keyof ModulePermission) => {
     if (permissionsUser?.role === 'Super Admin') return; // Super admin always full
@@ -241,11 +365,12 @@ export const UserManagementView: React.FC = () => {
     });
   };
 
-  const handleSelectAllPerms = (enableAll: boolean) => {
+  const handleSelectAllPerms = (enableAll: boolean, targetModules?: PermissionModuleMeta[]) => {
     if (permissionsUser?.role === 'Super Admin') return;
+    const list = targetModules || MODULES_LIST;
     setPermissionsMap((prev) => {
-      const updated: Record<string, ModulePermission> = {};
-      MODULES_LIST.forEach((m) => {
+      const updated: Record<string, ModulePermission> = { ...prev };
+      list.forEach((m) => {
         updated[m.key] = {
           module_key: m.key,
           can_view: enableAll,
@@ -273,6 +398,7 @@ export const UserManagementView: React.FC = () => {
       setTimeout(() => setSuccess(null), 3500);
       setPermissionsUser(null);
       fetchUsers();
+      refreshAuth().catch(() => {});
     } catch (err: any) {
       setPermsError(err?.message || 'Failed to save individual permissions.');
     } finally {
@@ -967,25 +1093,57 @@ export const UserManagementView: React.FC = () => {
               </button>
             </div>
 
-            <div className="bg-slate-50 border-b border-slate-200 px-6 py-2.5 flex items-center justify-between">
-              <div className="text-xs text-slate-600 font-medium">
-                Changes apply immediately after saving. Unauthorized actions are hidden or disabled in UI.
+            <div className="bg-slate-50 border-b border-slate-200 px-6 py-3 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="relative flex-1 max-w-sm">
+                  <input
+                    type="text"
+                    value={permSearch}
+                    onChange={(e) => setPermSearch(e.target.value)}
+                    placeholder="Search modules (e.g. Cashbook, Supply, Payroll, Tax)..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
+                  />
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[11px] text-slate-500 font-medium">
+                    Showing <strong>{filteredPermModules.length}</strong> of <strong>{MODULES_LIST.length}</strong> items
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAllPerms(true, filteredPermModules)}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    {permCategory === 'All' && !permSearch ? 'Select All' : 'Select Shown'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAllPerms(false, filteredPermModules)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    {permCategory === 'All' && !permSearch ? 'Clear All' : 'Clear Shown'}
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleSelectAllPerms(true)}
-                  className="px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[11px] font-bold transition-colors cursor-pointer"
-                >
-                  Select All
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSelectAllPerms(false)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-bold transition-colors cursor-pointer"
-                >
-                  Clear All
-                </button>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {PERMISSION_CATEGORIES.map((cat) => {
+                  const active = permCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setPermCategory(cat)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap transition-colors cursor-pointer border ${
+                        active
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -996,11 +1154,11 @@ export const UserManagementView: React.FC = () => {
               </div>
             )}
 
-            <div className="p-6 overflow-y-auto space-y-3">
+            <div className="p-4 sm:p-6 overflow-y-auto space-y-3">
               <table className="w-full text-left text-xs border-collapse">
-                <thead>
+                <thead className="sticky top-0 z-10">
                   <tr className="bg-slate-100 text-slate-600 font-bold uppercase tracking-wider text-[11px] border-b border-slate-200">
-                    <th className="py-2.5 px-4 w-1/3">Module Name</th>
+                    <th className="py-2.5 px-4 w-2/5">Module Name</th>
                     {ACTION_KEYS.map((act) => (
                       <th key={act.key} className="py-2.5 px-3 text-center">
                         {act.label}
@@ -1009,42 +1167,63 @@ export const UserManagementView: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {MODULES_LIST.map((mod) => {
-                    const rowPerm = permissionsMap[mod.key] || {
-                      module_key: mod.key,
-                      can_view: false,
-                      can_create: false,
-                      can_edit: false,
-                      can_delete: false,
-                      can_print: false,
-                      can_export: false,
-                    };
+                  {filteredPermModules.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-400">
+                        No permission modules matched your filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredPermModules.map((mod, idx) => {
+                      const prevCat = idx > 0 ? filteredPermModules[idx - 1].category : null;
+                      const showCategoryHeader = mod.category !== prevCat;
+                      const rowPerm = permissionsMap[mod.key] || {
+                        module_key: mod.key,
+                        can_view: false,
+                        can_create: false,
+                        can_edit: false,
+                        can_delete: false,
+                        can_print: false,
+                        can_export: false,
+                      };
 
-                    return (
-                      <tr key={mod.key} className="hover:bg-slate-50 transition-colors">
-                        <td className="py-3 px-4">
-                          <div className="font-bold text-slate-800">{mod.label}</div>
-                          <div className="text-[11px] text-slate-400">{mod.desc}</div>
-                        </td>
-
-                        {ACTION_KEYS.map((act) => {
-                          const checked = Boolean(rowPerm[act.key]);
-                          return (
-                            <td key={act.key} className="py-3 px-3 text-center">
-                              <label className="inline-flex items-center justify-center p-1 rounded hover:bg-slate-200/50 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => handleTogglePerm(mod.key, act.key)}
-                                  className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500 cursor-pointer"
-                                />
-                              </label>
+                      return (
+                        <React.Fragment key={mod.key}>
+                          {showCategoryHeader && (
+                            <tr className="bg-slate-50/90 border-y border-slate-200">
+                              <td colSpan={7} className="py-1.5 px-4">
+                                <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-emerald-700">
+                                  {mod.category}
+                                </span>
+                              </td>
+                            </tr>
+                          )}
+                          <tr className="hover:bg-slate-50 transition-colors">
+                            <td className="py-2.5 px-4">
+                              <div className="font-bold text-slate-800">{mod.label}</div>
+                              <div className="text-[11px] text-slate-400">{mod.desc}</div>
                             </td>
-                          );
-                        })}
-                      </tr>
-                    );
-                  })}
+
+                            {ACTION_KEYS.map((act) => {
+                              const checked = Boolean(rowPerm[act.key]);
+                              return (
+                                <td key={act.key} className="py-2.5 px-3 text-center">
+                                  <label className="inline-flex items-center justify-center p-1 rounded hover:bg-slate-200/50 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => handleTogglePerm(mod.key, act.key)}
+                                      className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500 cursor-pointer"
+                                    />
+                                  </label>
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        </React.Fragment>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
