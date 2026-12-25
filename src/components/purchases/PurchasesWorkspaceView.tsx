@@ -1872,6 +1872,46 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
     focusNewEmptyPurchaseRowItemSearch();
   };
 
+  const handleSupplierSearchInputChange = (value: string) => {
+    const formattedSelected = selectedSupplier
+      ? `[${selectedSupplier.account_code}] ${selectedSupplier.account_name}${
+          selectedSupplier.phone ? ` (${selectedSupplier.phone})` : ''
+        }`
+      : '';
+    if (selectedSupplier && value !== formattedSelected) {
+      setSupplierId('');
+      setSupplierFilerStatus('Filer');
+      if (
+        value.length === 0 ||
+        (formattedSelected.includes(value) && value.length < formattedSelected.length)
+      ) {
+        setSupplierSearchQuery('');
+        setIsSupplierDropdownOpen(false);
+        setSupplierHighlightIndex(0);
+        return;
+      }
+      if (value.startsWith(formattedSelected) && value.length > formattedSelected.length) {
+        const newlyTyped = value.slice(formattedSelected.length);
+        setSupplierSearchQuery(newlyTyped);
+        setIsSupplierDropdownOpen(newlyTyped.trim().length > 0);
+        setSupplierHighlightIndex(0);
+        return;
+      }
+    }
+    setSupplierSearchQuery(value);
+    setIsSupplierDropdownOpen(value.trim().length > 0);
+    setSupplierHighlightIndex(0);
+  };
+
+  const handleClearSupplierSearch = () => {
+    setSupplierId('');
+    setSupplierFilerStatus('Filer');
+    setSupplierSearchQuery('');
+    setIsSupplierDropdownOpen(false);
+    setSupplierHighlightIndex(0);
+    supplierSearchInputRef.current?.focus();
+  };
+
   const handleSupplierSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -6670,15 +6710,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                           ref={purchaseViewMode === 'pos' ? supplierSearchInputRef : undefined}
                           type="text"
                           value={supplierSearchQuery}
-                          onFocus={() => {
+                          onFocus={(e) => {
                             setIsSupplierDropdownOpen(false);
+                            e.currentTarget.select();
                           }}
-                          onChange={(e) => {
-                            const value = e.target.value;
-                            setSupplierSearchQuery(value);
-                            setIsSupplierDropdownOpen(value.trim().length > 0);
-                            setSupplierHighlightIndex(0);
-                          }}
+                          onChange={(e) => handleSupplierSearchInputChange(e.target.value)}
                           onKeyDown={handleSupplierSearchKeyDown}
                           placeholder="Search Supplier Name, Code or Mobile #..."
                           className="w-full pl-8 pr-11 py-1.5 text-xs font-bold rounded-lg border border-slate-300 focus:border-emerald-600 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 transition-all"
@@ -6689,10 +6725,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                               type="button"
                               onMouseDown={(e) => {
                                 e.preventDefault();
-                                setSupplierSearchQuery('');
-                                setIsSupplierDropdownOpen(true);
-                                setSupplierHighlightIndex(0);
-                                supplierSearchInputRef.current?.focus();
+                                handleClearSupplierSearch();
                               }}
                               className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
                               title="Clear supplier search"
@@ -8607,15 +8640,11 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                           ref={purchaseViewMode === 'access' ? supplierSearchInputRef : undefined}
                           type="text"
                           value={supplierSearchQuery}
-                          onFocus={() => {
+                          onFocus={(e) => {
                             setIsSupplierDropdownOpen(false);
+                            e.currentTarget.select();
                           }}
-                          onChange={(e) => {
-                            const value = e.target.value;
-                            setSupplierSearchQuery(value);
-                            setIsSupplierDropdownOpen(value.trim().length > 0);
-                            setSupplierHighlightIndex(0);
-                          }}
+                          onChange={(e) => handleSupplierSearchInputChange(e.target.value)}
                           onKeyDown={handleSupplierSearchKeyDown}
                           placeholder="Search Supplier Name / Code / Mobile..."
                           className="w-full pl-1.5 pr-9 py-0 font-bold rounded border border-emerald-500 bg-white text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
@@ -8626,10 +8655,7 @@ export const PurchasesWorkspaceView: React.FC<PurchasesWorkspaceViewProps> = ({
                               type="button"
                               onMouseDown={(e) => {
                                 e.preventDefault();
-                                setSupplierSearchQuery('');
-                                setIsSupplierDropdownOpen(true);
-                                setSupplierHighlightIndex(0);
-                                supplierSearchInputRef.current?.focus();
+                                handleClearSupplierSearch();
                               }}
                               className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
                             >

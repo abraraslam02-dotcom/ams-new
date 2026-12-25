@@ -30,6 +30,9 @@ import {
   BookOpen,
   Phone,
   FileText,
+  Paperclip,
+  Upload,
+  FileImage,
 } from 'lucide-react';
 
 const ACTIVE_CASHBOOK_DRAFT_KEY = 'ams_active_cashbook_draft_v1';
@@ -43,6 +46,8 @@ import {
   CashBookSummaryResponse,
   CashBookBreakdownResponse,
   CashBookAccountsResponse,
+  CashBookAttachment,
+  CashBookPendingSlipUpload,
 } from '../../types/cashBook';
 import {
   formatPKR,
@@ -53,6 +58,8 @@ import {
 } from '../../utils/formatters';
 import { executePrintElement } from '../../utils/printEngine';
 import { normalizeWhatsAppNumber } from '../../utils/whatsapp';
+import { compressSlipImageForUpload } from '../../utils/imageCompression';
+import { CashBookSlipModal } from './CashBookSlipModal';
 import {
   buildCashbookVoucherPdfFilename,
   generatePdfFromPrintElement,
@@ -200,6 +207,18 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
   const [selectedRegisterVoucherId, setSelectedRegisterVoucherId] = useState<number | null>(null);
   const ledgerNavLockRef = useRef<number>(0);
   const draftRestoredRef = useRef<boolean>(false);
+
+  // Bank / Deposit Slip Attachments state
+  const [pendingSlips, setPendingSlips] = useState<CashBookPendingSlipUpload[]>([]);
+  const [editingExistingSlips, setEditingExistingSlips] = useState<CashBookAttachment[]>([]);
+  const [removedExistingSlipIds, setRemovedExistingSlipIds] = useState<number[]>([]);
+  const [compressingSlips, setCompressingSlips] = useState<boolean>(false);
+  const slipFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [slipModalState, setSlipModalState] = useState<{
+    voucher: CashBookVoucher;
+    initialAttachmentId?: number | null;
+  } | null>(null);
+  const [includeSlipsInPrint, setIncludeSlipsInPrint] = useState<boolean>(true);
 
   const hasUnsavedDraft =
     Boolean(editingVoucherId) ||
@@ -660,6 +679,103 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
   const cbNextBal = Math.abs(cbNextSigned);
   const cbNextType = cbNextSigned >= 0 ? 'Debit' : 'Credit';
 
+  const handleAddSlipFiles = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    const fileArr = Array.from(files).filter(
+      (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|heic)$/i.test(f.name)
+    );
+    if (fileArr.length === 0) {
+      setErrorMsg('Please select valid image files (JPG, PNG, or WebP) for the bank/deposit slip.');
+      return;
+    }
+
+    const activeExistingCount = editingExistingSlips.filter(
+      (s) => !removedExistingSlipIds.includes(s.id)
+    ).length;
+    const availableSlots = Math.max(0, 10 - (pendingSlips.length + activeExistingCount));
+    if (availableSlots === 0) {
+      setErrorMsg('Maximum 10 bank slip images can be attached to a single voucher.');
+      return;
+    }
+
+    try {
+      setCompressingSlips(true);
+      setErrorMsg(null);
+      const nextUploads: CashBookPendingSlipUpload[] = [];
+      for (const file of fileArr.slice(0, availableSlots)) {
+        const compressed = await compressSlipImageForUpload(file);
+        nextUploads.push({
+          tempId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          imageDataUrl: compressed.dataUrl,
+          thumbnailDataUrl: compressed.thumbnailDataUrl,
+          fileName: compressed.fileName,
+          mimeType: compressed.mimeType,
+          caption: '',
+        });
+      }
+      if (nextUploads.length > 0) {
+        setPendingSlips((prev) => [...prev, ...nextUploads]);
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to process slip image.');
+    } finally {
+      setCompressingSlips(false);
+      if (slipFileInputRef.current) {
+        slipFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleFormPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageFiles = items
+      .filter((item) => item.type.startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void handleAddSlipFiles(imageFiles);
+    }
+  };
+
+  const handleSyncVoucherAttachments = useCallback(
+    (voucherId: number, attachments: CashBookAttachment[]) => {
+      setVouchers((prev) =>
+        prev.map((row) =>
+          row.id === voucherId
+            ? { ...row, attachments, attachment_count: attachments.length }
+            : row
+        )
+      );
+      setViewVoucher((prev) =>
+        prev && prev.voucher?.id === voucherId
+          ? {
+              ...prev,
+              voucher: {
+                ...prev.voucher,
+                attachments,
+                attachment_count: attachments.length,
+              },
+            }
+          : prev
+      );
+      setPrintVoucher((prev: any) =>
+        prev && prev.id === voucherId
+          ? { ...prev, attachments, attachment_count: attachments.length }
+          : prev
+      );
+      setLastSavedVoucher((prev: any) =>
+        prev && prev.id === voucherId
+          ? { ...prev, attachments, attachment_count: attachments.length }
+          : prev
+      );
+      if (editingVoucherId === voucherId) {
+        setEditingExistingSlips(attachments);
+      }
+    },
+    [editingVoucherId]
+  );
+
   // Reset Form
   const handleResetForm = () => {
     setEditingVoucherId(null);
@@ -670,6 +786,10 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
     setHeadAccountId(0);
     setHeadAccountSearch('');
     setIsHeadSearchOpen(false);
+    setPendingSlips([]);
+    setEditingExistingSlips([]);
+    setRemovedExistingSlipIds([]);
+    if (slipFileInputRef.current) slipFileInputRef.current.value = '';
     try {
       localStorage.removeItem(ACTIVE_CASHBOOK_DRAFT_KEY);
     } catch {
@@ -734,7 +854,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
           ? 'Expense'
           : 'Payment';
 
-      const payload = {
+      const payload: any = {
         voucher_date: voucherDate,
         transaction_type: derivedType,
         category,
@@ -747,6 +867,18 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         reference_number: referenceNumber.trim(),
         status: targetStatus,
       };
+
+      if (pendingSlips.length > 0) {
+        payload.attachments = pendingSlips.map((s) => ({
+          imageDataUrl: s.imageDataUrl,
+          thumbnailDataUrl: s.thumbnailDataUrl,
+          fileName: s.fileName,
+          caption: s.caption,
+        }));
+      }
+      if (editingVoucherId && removedExistingSlipIds.length > 0) {
+        payload.remove_attachment_ids = removedExistingSlipIds;
+      }
 
       if (editingVoucherId) {
         const res = await api.updateCashBookVoucher(editingVoucherId, payload);
@@ -818,6 +950,21 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
 
     setNarration(v.narration || '');
     setReferenceNumber(v.reference_number || '');
+    setPendingSlips([]);
+    setRemovedExistingSlipIds([]);
+    if (Array.isArray(v.attachments)) {
+      setEditingExistingSlips(v.attachments);
+    } else {
+      setEditingExistingSlips([]);
+      api
+        .getCashBookAttachments(v.id)
+        .then((res) => {
+          setEditingExistingSlips(Array.isArray(res?.attachments) ? res.attachments : []);
+        })
+        .catch(() => {
+          // ignore
+        });
+    }
     setViewVoucher(null); // Close modal if editing from view
     window.scrollTo({ top: 0, behavior: 'smooth' });
     setSuccessMsg(`Loaded Voucher #${v.voucher_number} for editing. Make modifications and click Update Voucher.`);
@@ -951,6 +1098,22 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
         head_previous_balance_type: existingSaved?.head_previous_balance_type ?? headPrevType,
         head_current_balance: existingSaved?.head_current_balance ?? nextBal,
         head_current_balance_type: existingSaved?.head_current_balance_type ?? nextType,
+        attachments: [
+          ...(editingExistingSlips.filter((s) => !removedExistingSlipIds.includes(s.id))),
+          ...pendingSlips.map((s, idx) => ({
+            id: -(idx + 1),
+            voucher_id: editingVoucherId || 0,
+            attachment_key: `pending-${s.tempId}`,
+            file_name: s.fileName,
+            mime_type: s.mimeType || 'image/jpeg',
+            size_bytes: Math.round((s.imageDataUrl.length * 3) / 4),
+            caption: s.caption,
+            uploaded_by: user?.username || 'Accountant',
+            created_at: new Date().toISOString(),
+            image_url: s.imageDataUrl,
+            thumbnail_url: s.thumbnailDataUrl,
+          })),
+        ],
       };
       handleOpenPrintPreview(previewObj, docType);
       return;
@@ -1369,7 +1532,10 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
       )}
 
       {/* ================= 2. UNIFIED RECEIPT / PAYMENT ENTRY SCREEN ================= */}
-      <div className={`bg-white rounded-2xl border ${editingVoucherId ? 'border-amber-400 ring-2 ring-amber-400/20' : 'border-slate-200'} shadow-sm p-4 text-xs space-y-4`}>
+      <div
+        onPaste={handleFormPaste}
+        className={`bg-white rounded-2xl border ${editingVoucherId ? 'border-amber-400 ring-2 ring-amber-400/20' : 'border-slate-200'} shadow-sm p-4 text-xs space-y-4`}
+      >
         {/* Top Header of Form */}
         <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
           <div className="flex items-center gap-2">
@@ -1715,6 +1881,132 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
               className="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono text-slate-800 focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
             />
           </div>
+        </div>
+
+        {/* Bank / Deposit Slip Attachments Strip */}
+        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Paperclip className="w-3.5 h-3.5 text-slate-600" />
+              <span className="font-bold text-slate-800 text-[11px] uppercase tracking-wide">
+                Bank / Deposit Slip Attachments
+              </span>
+              <span className="text-[11px] text-slate-500">
+                Attach deposit slip photo, cheque scan, or transfer screenshot (Ctrl+V paste supported)
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                ref={slipFileInputRef}
+                type="file"
+                accept="image/jpeg,image/jpg,image/png,image/webp"
+                multiple
+                className="hidden"
+                onChange={(e) => void handleAddSlipFiles(e.target.files)}
+              />
+              <button
+                type="button"
+                disabled={compressingSlips}
+                onClick={() => slipFileInputRef.current?.click()}
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-900 hover:text-white text-slate-800 border border-slate-300 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {compressingSlips ? 'Preparing Image...' : 'Attach Slip Photo'}
+              </button>
+            </div>
+          </div>
+
+          {(editingExistingSlips.length > 0 || pendingSlips.length > 0) && (
+            <div className="flex flex-wrap gap-2.5 pt-1">
+              {editingExistingSlips.map((att) => {
+                const markedRemoved = removedExistingSlipIds.includes(att.id);
+                return (
+                  <div
+                    key={`existing-${att.id}`}
+                    className={`flex items-center gap-2 p-1.5 rounded-lg border bg-white ${
+                      markedRemoved ? 'border-rose-300 bg-rose-50/50 opacity-65' : 'border-slate-200'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const voucherObj = vouchers.find((v) => v.id === editingVoucherId);
+                        if (voucherObj) {
+                          setSlipModalState({ voucher: voucherObj, initialAttachmentId: att.id });
+                        }
+                      }}
+                      className="w-12 h-10 rounded overflow-hidden border border-slate-200 shrink-0 cursor-pointer"
+                      title="Click to view, print, or share slip"
+                    >
+                      <img
+                        src={att.thumbnail_url}
+                        alt={att.file_name}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                    <div className="min-w-[110px] max-w-[160px]">
+                      <div className="text-[10px] font-bold text-slate-800 truncate">{att.file_name}</div>
+                      <div className="text-[9px] text-slate-500">
+                        {markedRemoved ? 'Will remove on save' : 'Saved slip'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRemovedExistingSlipIds((prev) =>
+                          prev.includes(att.id) ? prev.filter((id) => id !== att.id) : [...prev, att.id]
+                        )
+                      }
+                      className={`px-2 py-1 rounded text-[10px] font-bold cursor-pointer ${
+                        markedRemoved
+                          ? 'bg-slate-200 text-slate-700 hover:bg-slate-300'
+                          : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+                      }`}
+                    >
+                      {markedRemoved ? 'Undo' : 'Remove'}
+                    </button>
+                  </div>
+                );
+              })}
+
+              {pendingSlips.map((slip) => (
+                <div
+                  key={slip.tempId}
+                  className="flex items-center gap-2 p-1.5 rounded-lg border border-emerald-300 bg-emerald-50/40"
+                >
+                  <img
+                    src={slip.thumbnailDataUrl}
+                    alt={slip.fileName}
+                    className="w-12 h-10 rounded object-cover border border-emerald-200 shrink-0"
+                  />
+                  <div className="space-y-1 min-w-[130px] max-w-[180px]">
+                    <div className="text-[10px] font-bold text-slate-800 truncate">{slip.fileName}</div>
+                    <input
+                      type="text"
+                      value={slip.caption}
+                      onChange={(e) =>
+                        setPendingSlips((prev) =>
+                          prev.map((p) => (p.tempId === slip.tempId ? { ...p, caption: e.target.value } : p))
+                        )
+                      }
+                      placeholder="Slip note (optional)"
+                      className="w-full px-1.5 py-0.5 text-[10px] bg-white border border-slate-300 rounded"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingSlips((prev) => prev.filter((p) => p.tempId !== slip.tempId))
+                    }
+                    className="p-1 text-rose-600 hover:bg-rose-100 rounded cursor-pointer"
+                    title="Remove attached slip"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Live Balance Preview Strip */}
@@ -2070,6 +2362,7 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                     <th className="px-3 py-2.5">Narration / Details</th>
                     <th className="px-3 py-2.5 text-right text-emerald-300">Receipt (Dr)</th>
                     <th className="px-3 py-2.5 text-right text-rose-300">Payment (Cr)</th>
+                    <th className="px-3 py-2.5 text-center">Slips</th>
                     <th className="px-3 py-2.5 text-center">Status</th>
                     <th className="px-3 py-2.5 text-right">Actions</th>
                   </tr>
@@ -2077,13 +2370,13 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                 <tbody>
                   {loading ? (
                     <tr>
-                      <td colSpan={10} className="p-8 text-center text-slate-400">
+                      <td colSpan={11} className="p-8 text-center text-slate-400">
                         Loading Cash Book vouchers...
                       </td>
                     </tr>
                   ) : vouchers.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="p-8 text-center text-slate-400">
+                      <td colSpan={11} className="p-8 text-center text-slate-400">
                         No cash book vouchers found matching your filters.
                       </td>
                     </tr>
@@ -2171,6 +2464,37 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                           </td>
                           <td className="px-3 py-2 text-right font-mono font-bold text-rose-700">
                             {v.payment_amount > 0 ? formatPKR(v.payment_amount) : '—'}
+                          </td>
+                          <td
+                            className="px-3 py-2 text-center"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {(() => {
+                              const slipCount = Array.isArray(v.attachments)
+                                ? v.attachments.length
+                                : Number(v.attachment_count || 0);
+                              return slipCount > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setSlipModalState({ voucher: v })}
+                                  className="px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                                  title="View, print, or share attached bank/deposit slips"
+                                >
+                                  <Paperclip className="w-3 h-3" />
+                                  {slipCount} {slipCount === 1 ? 'Slip' : 'Slips'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setSlipModalState({ voucher: v })}
+                                  className="px-2 py-1 rounded bg-white hover:bg-slate-100 text-slate-500 hover:text-slate-900 border border-slate-200 font-semibold text-[10px] inline-flex items-center gap-1 cursor-pointer"
+                                  title="Attach bank / deposit slip photo"
+                                >
+                                  <Paperclip className="w-3 h-3" />
+                                  + Slip
+                                </button>
+                              );
+                            })()}
                           </td>
                           <td className="px-3 py-2 text-center">
                             <span
@@ -2962,6 +3286,67 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
               )}
             </div>
 
+            {/* Attached Bank / Deposit Slips */}
+            <div className="border border-slate-200 p-3 rounded-xl space-y-2 bg-slate-50/70">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-bold text-slate-900 text-xs uppercase flex items-center gap-1.5">
+                  <FileImage className="w-3.5 h-3.5 text-emerald-600" />
+                  Attached Bank / Deposit Slips (
+                  {Array.isArray(viewVoucher.voucher.attachments)
+                    ? viewVoucher.voucher.attachments.length
+                    : 0}
+                  )
+                </h4>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSlipModalState({
+                      voucher: viewVoucher.voucher,
+                      initialAttachmentId: viewVoucher.voucher.attachments?.[0]?.id || null,
+                    })
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Paperclip className="w-3 h-3" />
+                  {Array.isArray(viewVoucher.voucher.attachments) && viewVoucher.voucher.attachments.length > 0
+                    ? 'View / Print / Share Slips'
+                    : 'Attach Bank Slip'}
+                </button>
+              </div>
+              {Array.isArray(viewVoucher.voucher.attachments) &&
+              viewVoucher.voucher.attachments.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {viewVoucher.voucher.attachments.map((att: CashBookAttachment, idx: number) => (
+                    <button
+                      key={att.id}
+                      type="button"
+                      onClick={() =>
+                        setSlipModalState({
+                          voucher: viewVoucher.voucher,
+                          initialAttachmentId: att.id,
+                        })
+                      }
+                      className="group relative rounded-lg overflow-hidden border border-slate-300 bg-white hover:border-slate-900 cursor-pointer"
+                      title={`${att.file_name} — Click to view, print, or share`}
+                    >
+                      <img
+                        src={att.thumbnail_url}
+                        alt={`Bank slip ${idx + 1}`}
+                        className="w-24 h-16 object-cover"
+                      />
+                      <div className="px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-white border-t border-slate-200 truncate max-w-[96px]">
+                        Slip #{idx + 1}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500">
+                  No bank or deposit slip image attached to this voucher yet.
+                </p>
+              )}
+            </div>
+
             {/* Double-Entry Journal Lines Breakdown */}
             {viewVoucher.journalLines && viewVoucher.journalLines.length > 0 && (
               <div className="space-y-1.5">
@@ -3623,6 +4008,40 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* Optional Supporting Bank / Deposit Slips in A5 Print / PDF */}
+                {includeSlipsInPrint &&
+                  Array.isArray(printVoucher.attachments) &&
+                  printVoucher.attachments.length > 0 && (
+                    <div className="border-t-2 border-dashed border-black pt-3 mt-3 space-y-2">
+                      <div className="text-[10px] font-black uppercase tracking-wider">
+                        Supporting Bank / Deposit Slip ({printVoucher.attachments.length})
+                      </div>
+                      <div
+                        className={`grid gap-2 ${
+                          printVoucher.attachments.length > 1 ? 'grid-cols-2' : 'grid-cols-1'
+                        }`}
+                      >
+                        {printVoucher.attachments.map((att: CashBookAttachment, idx: number) => (
+                          <div key={att.id || idx} className="border border-black p-1 text-center bg-white">
+                            <img
+                              src={att.image_url}
+                              alt={att.caption || att.file_name || `Slip ${idx + 1}`}
+                              style={{
+                                maxWidth: '100%',
+                                maxHeight: printVoucher.attachments.length > 1 ? '55mm' : '82mm',
+                                margin: '0 auto',
+                                objectFit: 'contain',
+                              }}
+                            />
+                            <div className="text-[9px] font-mono pt-0.5 truncate">
+                              Slip #{idx + 1}{att.caption ? ` • ${att.caption}` : ''}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
               </div>
             )}
           </div>
@@ -3741,6 +4160,19 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
                       </option>
                     ))}
                   </select>
+                  {printFormat === 'a5' &&
+                    Array.isArray(printVoucher.attachments) &&
+                    printVoucher.attachments.length > 0 && (
+                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-slate-800 font-semibold cursor-pointer whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={includeSlipsInPrint}
+                          onChange={(e) => setIncludeSlipsInPrint(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        Include Slip ({printVoucher.attachments.length})
+                      </label>
+                    )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -3855,6 +4287,17 @@ export const CashBookModuleView: React.FC<CashBookModuleViewProps> = ({
           </div>
         );
       })()}
+
+      {/* ================= MODAL: BANK / DEPOSIT SLIP VIEWER, PRINT & SHARE ================= */}
+      {slipModalState && (
+        <CashBookSlipModal
+          voucher={slipModalState.voucher}
+          initialAttachmentId={slipModalState.initialAttachmentId}
+          partyPhone={resolveVoucherPartyPhone(slipModalState.voucher)}
+          onClose={() => setSlipModalState(null)}
+          onAttachmentsChanged={handleSyncVoucherAttachments}
+        />
+      )}
     </div>
   );
 };

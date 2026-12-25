@@ -436,6 +436,7 @@ function recalcRow(row: DatasheetRow, isTaxExempt: boolean = false): DatasheetRo
 }
 
 interface SalesInvoiceDatasheetProps {
+  isActive?: boolean;
   resumeInvoiceId?: number | null;
   onClearResume?: () => void;
   onDraftItemsStateChange?: (hasItems: boolean) => void;
@@ -447,6 +448,7 @@ interface SalesInvoiceDatasheetProps {
 }
 
 export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
+  isActive = true,
   resumeInvoiceId,
   onClearResume,
   onDraftItemsStateChange,
@@ -768,6 +770,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const draftRestoredRef = useRef<boolean>(false);
   const cancelledCodeEditRef = useRef<boolean>(false);
   const committedCodeEditRef = useRef<boolean>(false);
+  const accessCustomerSelectArrowRef = useRef<number>(0);
+  const isActiveRef = useRef<boolean>(isActive);
+  isActiveRef.current = isActive;
   const [priceHistoryModalState, setPriceHistoryModalState] = useState<{
     isOpen: boolean;
     rowIndex: number;
@@ -1170,6 +1175,19 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         setPaymentAccountId(Number(defaultCash.id));
       }
       draftRestoredRef.current = true;
+      if (isActiveRef.current && invoiceViewModeRef.current === 'access') {
+        pendingFocusTargetRef.current = 'cell_0_item_name';
+        window.requestAnimationFrame(() => {
+          setTimeout(() => {
+            const el = document.getElementById('cell_0_item_name') as HTMLInputElement | null;
+            if (el) {
+              el.focus();
+              el.select?.();
+              el.closest('tr')?.scrollIntoView({ block: 'nearest' });
+            }
+          }, 40);
+        });
+      }
     } catch (err: unknown) {
       draftRestoredRef.current = true;
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -4707,7 +4725,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
   const remainingBalance = round2(totalReceivable - paidAmount);
 
   // Reset Invoice to Blank
-  const resetToNewInvoice = async () => {
+  const resetToNewInvoice = async (opts?: { skipAutoFocus?: boolean }) => {
     const todayIso = getPakistanDateISO();
     localStorage.removeItem(ACTIVE_DRAFT_STORAGE_KEY);
     editingSaleIdRef.current = null;
@@ -4761,6 +4779,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     setLastSavedWhatsappPayload(null);
     setShowSalesSmsModal(false);
     setSalesSmsText('');
+    if (!opts?.skipAutoFocus && invoiceViewMode === 'access') {
+      focusAccessFirstRowItemName();
+    }
     try {
       const nextNums = await api.getNextSalesNumbers(todayIso);
       setInvoiceNumber(nextNums.nextInvoiceNumber);
@@ -4768,8 +4789,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     } catch {
       // ignore
     }
-    if (invoiceViewMode === 'pos') {
-      focusSalesItemSearch();
+    if (!opts?.skipAutoFocus) {
+      if (invoiceViewMode === 'pos') {
+        focusSalesItemSearch();
+      } else {
+        focusAccessFirstRowItemName();
+      }
     }
   };
 
@@ -5211,7 +5236,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
         });
       }
 
-      await resetToNewInvoice();
+      await resetToNewInvoice({ skipAutoFocus: Boolean(autoPrintFormat) });
       void refreshHeldInvoices();
       api.getSalesSupplyReferences().then((supRefRes: any) => {
         if (supRefRes?.nextSupplyNo) {
@@ -5825,6 +5850,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
       }
       setActiveCustomerShortcut(null);
       setSuccessMsg(`Customer "${newCustName}" created and selected for this invoice.`);
+      if (invoiceViewMode === 'access') {
+        focusNewRowItemSearch();
+      }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -5970,7 +5998,49 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
     }
   };
 
-  // Focus the Item Search field inside a NEW empty invoice row (used after selecting Customer + pressing Enter)
+  const invoiceViewModeRef = useRef(invoiceViewMode);
+  invoiceViewModeRef.current = invoiceViewMode;
+
+  const focusAccessFirstRowItemName = useCallback(() => {
+    setSelectedRowIndex(0);
+    setRecordJumpInput('1');
+    setShowSearchDropdown(false);
+    setActiveSearchRowIdx(null);
+    pendingFocusTargetRef.current = 'cell_0_item_name';
+    window.requestAnimationFrame(() => {
+      setTimeout(() => {
+        const el = document.getElementById('cell_0_item_name') as HTMLInputElement | null;
+        if (el) {
+          el.focus();
+          el.select?.();
+          el.closest('tr')?.scrollIntoView({ block: 'nearest' });
+        }
+      }, 30);
+    });
+  }, []);
+
+  // Auto-focus 1st row Item Name when entering MS Access view on a clean Walk-in Cash Customer invoice
+  useEffect(() => {
+    if (
+      isActive &&
+      invoiceViewMode === 'access' &&
+      !editingSaleId &&
+      customerAccountId === 0 &&
+      !rows.some((r) => r.item_id !== null) &&
+      !printInvoice &&
+      !urduPrintInvoice &&
+      !showDiscardConfirm &&
+      !showItemListModal &&
+      !activeCustomerShortcut &&
+      !f9ItemMasterState.isOpen &&
+      !itemLogModalState.isOpen &&
+      !pendingDatasheetDeleteConfirm
+    ) {
+      focusAccessFirstRowItemName();
+    }
+  }, [isActive, invoiceViewMode]);
+
+  // Focus the Item Search field inside a NEW empty invoice row (used after selecting Customer or pressing Enter)
   const focusNewRowItemSearch = () => {
     const now = Date.now();
     if (now - customerEnterFocusTimestampRef.current < 120) return;
@@ -9659,12 +9729,32 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                 />
                 <select
                   value={customerAccountId}
+                  onMouseDown={() => {
+                    accessCustomerSelectArrowRef.current = 0;
+                  }}
                   onChange={(e) => {
                     const id = Number(e.target.value);
                     handleSelectCustomerAccount(id);
+                    const wasKeyboardArrowBrowse =
+                      Date.now() - accessCustomerSelectArrowRef.current < 180;
+                    if (!wasKeyboardArrowBrowse) {
+                      focusNewRowItemSearch();
+                    }
                   }}
                   onKeyDown={(e) => {
+                    if (
+                      e.key === 'ArrowDown' ||
+                      e.key === 'ArrowUp' ||
+                      e.key === 'Home' ||
+                      e.key === 'End' ||
+                      e.key === 'PageDown' ||
+                      e.key === 'PageUp'
+                    ) {
+                      accessCustomerSelectArrowRef.current = Date.now();
+                      return;
+                    }
                     if (e.key === 'Enter') {
+                      accessCustomerSelectArrowRef.current = 0;
                       setTimeout(() => {
                         focusNewRowItemSearch();
                       }, 25);
@@ -9672,6 +9762,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   }}
                   onKeyUp={(e) => {
                     if (e.key === 'Enter') {
+                      accessCustomerSelectArrowRef.current = 0;
                       focusNewRowItemSearch();
                     }
                   }}
@@ -11253,17 +11344,17 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
             />
           )}
 
-          {/* ================= SECTION C (BOTTOM): COMPACT MS ACCESS CALCULATION & ACTION FOOTER ================= */}
-          <div className="ams-pos-compact-chrome px-3 py-2 bg-slate-900 text-white border-t border-slate-700 flex flex-col gap-1.5 shrink-0">
-            {/* Row 1: Slightly Larger & Clearer Payment & Total Settlement Section */}
-            <div className="ams-access-payment-totals flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-800 pb-1.5 tabular-nums">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <div className="flex items-center gap-1">
-                  <span className="text-slate-300 font-semibold">A/C:</span>
+          {/* ================= SECTION C (BOTTOM): ENTERPRISE POS SETTLEMENT & ACTION DOCK ================= */}
+          <div className="ams-sales-settlement-dock bg-slate-900 text-slate-100 border-t border-slate-700/90 flex flex-col shrink-0">
+            {/* Tier 1: Adjustments & Live Context Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-3.5 py-2 border-b border-slate-800 bg-slate-900 tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400 font-medium whitespace-nowrap">A/C</span>
                   <select
                     value={paymentAccountId || ''}
                     onChange={(e) => setPaymentAccountId(Number(e.target.value))}
-                    className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-white font-semibold"
+                    className="w-[210px] max-w-[230px] px-2 rounded bg-slate-800/90 border border-slate-700 text-slate-100 font-medium outline-none focus:border-emerald-500 transition-colors cursor-pointer truncate"
                   >
                     {financialAccounts.map((fa) => (
                       <option key={fa.id} value={fa.id}>
@@ -11272,135 +11363,221 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     ))}
                   </select>
                 </div>
-                <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800/90 border border-slate-700">
-                  <span className="text-slate-300 font-bold">Grand Total ({validRows.length}):</span>
-                  <span className="font-mono font-black text-white ams-payment-amount-lg">
-                    {formatPKR(grossAmount)}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-rose-950/35 border border-rose-500/40">
-                  <span className="text-rose-300 font-bold">Discount:</span>
-                  <span className="font-mono font-black text-rose-300 ams-payment-amount-lg">
+
+                <span className="hidden xl:block h-4 w-px bg-slate-800" aria-hidden="true" />
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-400 font-medium whitespace-nowrap">Discount</span>
+                  <div className="inline-flex items-center rounded bg-slate-800/90 border border-slate-700 overflow-hidden focus-within:border-emerald-500 transition-colors">
+                    <NumericInput
+                      value={invoiceDiscountPercent}
+                      onChange={(e) => {
+                        const pct = Math.max(0, Math.min(100, Number(e.target.value || 0)));
+                        setInvoiceDiscountPercent(pct);
+                        setInvoiceDiscountAmount(round2((subtotalAfterItemDisc * pct) / 100));
+                      }}
+                      className="ams-dock-inner-input w-12 px-1.5 bg-transparent font-mono font-semibold text-right text-slate-100 outline-none placeholder:text-slate-500"
+                      placeholder="%"
+                      title="Invoice Discount %"
+                    />
+                    <span className="text-slate-600 px-0.5 select-none" aria-hidden="true">
+                      %
+                    </span>
+                    <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+                    <NumericInput
+                      value={invoiceDiscountAmount}
+                      onChange={(e) => {
+                        setInvoiceDiscountPercent(0);
+                        setInvoiceDiscountAmount(Math.max(0, Number(e.target.value || 0)));
+                      }}
+                      className="ams-dock-inner-input w-[72px] px-1.5 bg-transparent font-mono font-semibold text-right text-slate-100 outline-none placeholder:text-slate-500"
+                      placeholder="PKR"
+                      title="Invoice Discount Amount"
+                    />
+                  </div>
+                  <span
+                    className={`font-mono font-semibold whitespace-nowrap ${
+                      totalDiscount > 0 ? 'text-rose-400' : 'text-slate-500'
+                    }`}
+                  >
                     -{formatPKR(totalDiscount)}
                   </span>
-                  <NumericInput
-                    value={invoiceDiscountPercent}
-                    onChange={(e) => {
-                      const pct = Math.max(0, Math.min(100, Number(e.target.value || 0)));
-                      setInvoiceDiscountPercent(pct);
-                      setInvoiceDiscountAmount(round2((subtotalAfterItemDisc * pct) / 100));
-                    }}
-                    className="w-14 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-600 font-mono font-bold text-right text-white"
-                    placeholder="%"
-                    title="Invoice Discount %"
-                  />
-                  <NumericInput
-                    value={invoiceDiscountAmount}
-                    onChange={(e) => {
-                      setInvoiceDiscountPercent(0);
-                      setInvoiceDiscountAmount(Math.max(0, Number(e.target.value || 0)));
-                    }}
-                    className="w-20 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-600 font-mono font-bold text-right text-white"
-                    placeholder="PKR"
-                    title="Invoice Discount Amount"
-                  />
                 </div>
-                <div className="flex items-center gap-1">
-                  <span className="text-slate-300 font-semibold">Cash Load:</span>
+
+                <span className="hidden xl:block h-4 w-px bg-slate-800" aria-hidden="true" />
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-400 font-medium whitespace-nowrap">Cash Load</span>
                   <NumericInput
                     value={deliveryCharges}
                     onChange={(e) => setDeliveryCharges(Math.max(0, Number(e.target.value || 0)))}
-                    className="w-18 px-1.5 py-0.5 rounded bg-slate-800 border border-slate-600 font-mono font-bold text-amber-300 text-right"
+                    className="w-[76px] px-2 rounded bg-slate-800/90 border border-slate-700 font-mono font-semibold text-slate-100 text-right outline-none focus:border-emerald-500 transition-colors"
                     title="Delivery / Cash Load Charges"
                   />
                 </div>
+
+                <span className="hidden xl:block h-4 w-px bg-slate-800" aria-hidden="true" />
+
                 <button
                   type="button"
                   onClick={() => setShowAdvanceTaxModal(true)}
-                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800/90 border border-amber-500/40 hover:border-amber-400 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2 rounded bg-slate-800/60 hover:bg-slate-800 border border-slate-700/80 text-slate-300 transition-colors cursor-pointer whitespace-nowrap"
                   title="Configure / Override Advance Tax"
                 >
-                  <span className="text-slate-300 font-bold">
-                    Tax ({gstAmount > 0 ? 'GST + ' : ''}{effectiveAdvTaxRate}% Adv):
+                  <span className="text-slate-400 font-medium">
+                    Tax ({gstAmount > 0 ? 'GST + ' : ''}
+                    {effectiveAdvTaxRate}% Adv)
                   </span>
-                  <span className="font-mono font-bold text-amber-300">
+                  <span
+                    className={`font-mono font-semibold ${
+                      totalTax > 0 ? 'text-amber-400' : 'text-slate-300'
+                    }`}
+                  >
                     +{formatPKR(totalTax)}
                   </span>
                 </button>
-                <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-slate-800/90 border border-amber-500/40">
-                  <span className="text-slate-300 font-bold">Prev Bal:</span>
-                  <span className="font-mono font-black text-amber-300 ams-payment-amount-lg">
+              </div>
+
+              <div className="flex items-center gap-x-4 gap-y-1 ml-auto">
+                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                  <span className="text-slate-400 font-medium">Prev Bal</span>
+                  <span className="font-mono font-semibold text-slate-200">
                     {formatPKR(prevCustomerBalance)}
                   </span>
                 </div>
-              </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="px-3 py-1 rounded-md bg-emerald-500/20 border-2 border-emerald-400/60 flex items-center gap-1.5 shadow-xs">
-                  <span className="uppercase font-extrabold text-emerald-200">Net Amount:</span>
-                  <span className="font-mono font-black text-emerald-300 ams-total-highlight">
-                    {formatPKR(netInvoiceAmount)}
-                  </span>
-                </div>
-                <div className="px-3 py-1 rounded-md bg-sky-500/20 border-2 border-sky-400/60 flex items-center gap-1.5 shadow-xs">
-                  <span className="uppercase font-extrabold text-sky-200">Receivable:</span>
-                  <span className="font-mono font-black text-sky-300 ams-total-highlight">
-                    {formatPKR(totalReceivable)}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 bg-slate-800 px-2.5 py-1 rounded-md border-2 border-emerald-500 shadow-xs">
-                  <span className="uppercase font-extrabold text-emerald-300">Cash Rec:</span>
-                  <NumericInput
-                    value={paidAmountInput}
-                    displayZero={Boolean(editingSaleId) || paidAmountInput.trim() === '0'}
-                    onChange={(e) => {
-                      setPaidAmountManuallyEdited(true);
-                      setPaidAmountInput(e.target.value);
-                    }}
-                    className="ams-cash-received-input w-32 px-2 py-0.5 rounded bg-slate-950 border border-emerald-500/60 text-right font-mono font-black text-emerald-300 outline-none focus:border-emerald-400"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleExactCash}
-                    className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-mono font-bold cursor-pointer"
+                <span className="h-3.5 w-px bg-slate-800" aria-hidden="true" />
+
+                <div
+                  className="flex items-center gap-1.5 whitespace-nowrap"
+                  title={stockTextboxTitle}
+                >
+                  <Package className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="text-slate-400 font-medium">Stock</span>
+                  <span
+                    className={`font-mono font-semibold select-all ${
+                      stockLevelTone === 'out'
+                        ? 'text-rose-400'
+                        : stockLevelTone === 'low'
+                        ? 'text-amber-400'
+                        : stockLevelTone === 'ok'
+                        ? 'text-emerald-400'
+                        : 'text-slate-500'
+                    }`}
                   >
-                    Exact
-                  </button>
-                </div>
-                <div className="px-3 py-1 rounded-md bg-amber-500/20 border-2 border-amber-400/60 flex items-center gap-1.5 shadow-xs">
-                  <span className="uppercase font-extrabold text-amber-200">
-                    {paidAmount >= totalReceivable ? 'Change:' : 'Remaining:'}
+                    {stockTextboxText || '—'}
                   </span>
-                  <span className="font-mono font-black text-amber-300 ams-total-highlight">
-                    {formatPKR(paidAmount >= totalReceivable ? round2(paidAmount - totalReceivable) : remainingBalance)}
+                </div>
+
+                <span className="h-3.5 w-px bg-slate-800" aria-hidden="true" />
+
+                <div className="flex items-center gap-1.5 whitespace-nowrap" title="Margin">
+                  <span className="text-slate-400 font-medium">Margin</span>
+                  <span className="font-mono font-semibold text-emerald-400/90 select-all">
+                    {formattedInvoiceProfit}
                   </span>
                 </div>
               </div>
             </div>
 
-            {/* Row 2: Compact Action Buttons Bar (Primary Save/Hold on Left, Grouped Printer & Document Controls on Right) */}
-            <div className="flex flex-wrap items-center justify-between gap-1.5">
+            {/* Tier 2: Aligned 5-Column Settlement Summary Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-[1fr_1fr_1.15fr_1.45fr_1.15fr] divide-y lg:divide-y-0 divide-x divide-slate-800 bg-slate-950/60 border-b border-slate-800 tabular-nums">
+              <div className="px-3.5 py-2 flex flex-col justify-center gap-0.5 min-w-0">
+                <span className="text-slate-400 font-medium whitespace-nowrap truncate">
+                  Grand Total · {validRows.length} {validRows.length === 1 ? 'item' : 'items'}
+                </span>
+                <span className="ams-dock-value font-mono font-semibold text-slate-200 whitespace-nowrap truncate">
+                  {formatPKR(grossAmount)}
+                </span>
+              </div>
+
+              <div className="px-3.5 py-2 flex flex-col justify-center gap-0.5 min-w-0">
+                <span className="text-slate-400 font-medium whitespace-nowrap">Net Amount</span>
+                <span className="ams-dock-value-lg font-mono font-bold text-emerald-400 whitespace-nowrap truncate">
+                  {formatPKR(netInvoiceAmount)}
+                </span>
+              </div>
+
+              <div className="px-3.5 py-2 flex flex-col justify-center gap-0.5 min-w-0">
+                <span className="text-slate-400 font-medium whitespace-nowrap">Receivable</span>
+                <span className="ams-dock-value-lg font-mono font-bold text-white whitespace-nowrap truncate">
+                  {formatPKR(totalReceivable)}
+                </span>
+              </div>
+
+              <div className="px-3.5 py-1.5 flex items-center justify-between gap-2 bg-slate-900/70 min-w-0">
+                <div className="flex flex-col gap-0.5 flex-1 min-w-0">
+                  <span className="text-emerald-400/90 font-medium whitespace-nowrap">
+                    Cash Received
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <NumericInput
+                      value={paidAmountInput}
+                      displayZero={Boolean(editingSaleId) || paidAmountInput.trim() === '0'}
+                      onChange={(e) => {
+                        setPaidAmountManuallyEdited(true);
+                        setPaidAmountInput(e.target.value);
+                      }}
+                      placeholder="0.00"
+                      className="ams-dock-cash-input w-full min-w-[96px] px-2 rounded bg-slate-950 border border-slate-700 text-right font-mono font-bold text-white outline-none focus:border-emerald-500 transition-colors"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleExactCash}
+                      className="ams-dock-exact-btn px-2.5 rounded bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Exact
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="px-3.5 py-2 flex flex-col justify-center gap-0.5 min-w-0 col-span-2 sm:col-span-1">
+                <span className="text-slate-400 font-medium whitespace-nowrap">
+                  {paidAmount >= totalReceivable ? 'Change Return' : 'Remaining Balance'}
+                </span>
+                <span
+                  className={`ams-dock-value-lg font-mono font-bold whitespace-nowrap truncate ${
+                    paidAmount >= totalReceivable ? 'text-emerald-400' : 'text-amber-400'
+                  }`}
+                >
+                  {formatPKR(
+                    paidAmount >= totalReceivable
+                      ? round2(paidAmount - totalReceivable)
+                      : remainingBalance
+                  )}
+                </span>
+              </div>
+            </div>
+
+            {/* Tier 3: Unified Single-Row Action Command Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-slate-950">
+              {/* Primary Invoice Workflow */}
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   disabled={submitting}
                   onClick={() => handleSaveInvoice('completed')}
-                  className={`px-3 py-0.5 rounded ${
-                    editingSaleId ? 'bg-amber-600 hover:bg-amber-500' : 'bg-emerald-600 hover:bg-emerald-500'
-                  } text-white font-black flex items-center gap-1 cursor-pointer`}
+                  className={`px-3.5 rounded font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                    editingSaleId
+                      ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  }`}
                 >
-                  <Save className="w-3.5 h-3.5" />
+                  <Save className="w-3.5 h-3.5 shrink-0" />
                   {editingSaleId ? 'Update (Ctrl+S)' : 'Save (Ctrl+S)'}
                 </button>
+
                 <button
                   type="button"
                   disabled={submitting}
                   onClick={() => handleSaveInvoice('held')}
-                  className="px-2.5 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold flex items-center gap-1 cursor-pointer"
+                  className="px-3 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <PauseCircle className="w-3.5 h-3.5" />
+                  <PauseCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   Hold (F9)
                 </button>
+
                 <button
                   type="button"
                   disabled={submitting}
@@ -11413,9 +11590,9 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                     }
                   }}
                   title="Put current invoice in Pending, or click when empty (or click count) to open Pending Invoices list"
-                  className="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold flex items-center gap-1 cursor-pointer"
+                  className="px-3 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <PauseCircle className="w-3.5 h-3.5" />
+                  <PauseCircle className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                   <span>Pending</span>
                   <span
                     onClick={(e) => {
@@ -11423,19 +11600,20 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       void openPendingDrawer();
                     }}
                     title="Open Pending Invoices List"
-                    className="ml-0.5 px-1 py-0 rounded bg-indigo-800/90 hover:bg-indigo-950 text-indigo-100 text-[10px] font-mono"
+                    className="ml-0.5 font-mono font-semibold text-sky-300 hover:text-sky-200"
                   >
-                    ({pendingInvoices.length})
+                    {pendingInvoices.length}
                   </span>
                 </button>
+
                 <button
                   type="button"
                   disabled={submitting}
                   onClick={() => void saveCurrentToDraftsAndNew()}
                   title="Save current unsaved invoice to Drafts, or click when empty (or click count) to open Drafts list"
-                  className="px-2.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-white border border-slate-500/70 font-bold flex items-center gap-1 cursor-pointer"
+                  className="px-3 rounded bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <FileClock className="w-3.5 h-3.5 text-slate-200" />
+                  <FileClock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span>Drafts</span>
                   <span
                     onClick={(e) => {
@@ -11443,64 +11621,79 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                       openDraftsDrawer();
                     }}
                     title="Open Unsaved / Auto-Saved Draft Invoices List"
-                    className="ml-0.5 px-1 py-0 rounded bg-slate-900/90 hover:bg-slate-950 text-slate-200 text-[10px] font-mono"
+                    className="ml-0.5 font-mono font-semibold text-slate-300 hover:text-white"
                   >
-                    ({localSalesDrafts.length})
+                    {localSalesDrafts.length}
                   </span>
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center justify-end gap-1.5">
-                {/* Printer Group: Format Combo Box (A4 / Thermal 80mm / Thermal 58mm) + Print / Preview / PDF / Reprint */}
-                <div className="inline-flex items-center gap-1 bg-slate-800/90 border border-slate-700 rounded px-1.5 py-0.5">
-                  <Printer className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  <select
-                    value={selectedPrintFormat}
-                    onChange={(e) => setSelectedPrintFormat(e.target.value as 'a4' | '80mm' | '58mm')}
-                    aria-label="Printer Format"
-                    className="px-1.5 py-0 rounded bg-slate-900 border border-slate-600 text-white font-bold cursor-pointer"
-                  >
-                    <option value="a4">A4</option>
-                    <option value="80mm">Thermal 80mm</option>
-                    <option value="58mm">Thermal 58mm</option>
-                  </select>
+              {/* Unified Output & Print Toolbar + Quiet Destructive Action */}
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <div className="inline-flex items-center rounded bg-slate-900 border border-slate-700/90 overflow-hidden divide-x divide-slate-800">
+                  <div className="flex items-center gap-1.5 pl-2.5 pr-1 bg-slate-900">
+                    <Printer className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <select
+                      value={selectedPrintFormat}
+                      onChange={(e) =>
+                        setSelectedPrintFormat(e.target.value as 'a4' | '80mm' | '58mm')
+                      }
+                      aria-label="Printer Format"
+                      className="bg-transparent text-slate-200 font-medium outline-none cursor-pointer pr-1"
+                    >
+                      <option value="a4" className="bg-slate-900 text-slate-100">
+                        A4
+                      </option>
+                      <option value="80mm" className="bg-slate-900 text-slate-100">
+                        Thermal 80mm
+                      </option>
+                      <option value="58mm" className="bg-slate-900 text-slate-100">
+                        Thermal 58mm
+                      </option>
+                    </select>
+                  </div>
+
                   <button
                     type="button"
                     disabled={submitting}
                     onClick={() => handleSaveInvoice('completed', selectedPrintFormat)}
-                    className="px-2.5 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-3 bg-emerald-600/15 hover:bg-emerald-600/30 text-emerald-300 font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                     title="Save and Print in selected format"
                   >
-                    <Printer className="w-3 h-3" />
+                    <Printer className="w-3.5 h-3.5 shrink-0" />
                     Print
                   </button>
+
                   <button
                     type="button"
                     onClick={() => handleOpenCurrentInvoicePreview(selectedPrintFormat)}
-                    className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 text-white font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 hover:bg-slate-800 text-slate-200 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                     title="Print Preview in selected format"
                   >
-                    <Eye className="w-3 h-3" />
+                    <Eye className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     Preview
                   </button>
+
                   <button
                     type="button"
                     onClick={handleExportCurrentInvoicePdf}
-                    className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-sky-200 border border-slate-600 font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 hover:bg-slate-800 text-slate-200 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                     title="Export this invoice in 80mm thermal PDF format"
                   >
-                    <Download className="w-3 h-3" />
+                    <Download className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     PDF
                   </button>
+
                   <button
                     type="button"
                     onClick={handleReprintLastInvoice}
-                    className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-blue-300 border border-slate-600 font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 hover:bg-slate-800 text-slate-200 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                     title="Reprint last saved invoice"
                   >
-                    <Printer className="w-3 h-3" />
+                    <Printer className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     Reprint
                   </button>
+
                   <button
                     type="button"
                     onClick={() =>
@@ -11508,11 +11701,12 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                         selectedPrintFormat === '80mm' ? '80mm' : 'a4'
                       )
                     }
-                    className="px-2.5 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-500 font-bold flex items-center gap-1 cursor-pointer"
+                    className="px-3 hover:bg-slate-800 text-emerald-300 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                     title="اردو بل پرنٹ کریں (Print Complete Urdu Invoice)"
                   >
-                    <Printer className="w-3 h-3" />
+                    <Printer className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     <span
+                      className="ams-dock-urdu"
                       style={{
                         fontFamily:
                           "'Noto Nastaliq Urdu', 'Noto Naskh Arabic', 'Jameel Noori Nastaleeq', serif",
@@ -11523,34 +11717,14 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
                   </button>
                 </div>
 
-                <div className="flex items-center gap-1.5 bg-slate-800 px-2 py-0.5 rounded border border-slate-700">
-                  <Package className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  <span className="text-slate-300 font-bold whitespace-nowrap">Stock:</span>
-                  <input
-                    type="text"
-                    readOnly
-                    tabIndex={-1}
-                    value={stockTextboxText}
-                    title={stockTextboxTitle}
-                    aria-label="Available Item Stock"
-                    className={`w-28 px-1.5 py-0 rounded font-mono font-bold text-[11px] text-center tabular-nums outline-none select-all ${stockBottomColorCls}`}
-                  />
-                </div>
-                <input
-                  type="text"
-                  readOnly
-                  tabIndex={-1}
-                  value={formattedInvoiceProfit}
-                  title="Margin"
-                  aria-label="Margin"
-                  className="w-24 px-1.5 py-0 rounded bg-slate-900 border border-slate-700 font-mono font-bold text-[11px] text-right text-emerald-300 tabular-nums outline-none select-all"
-                />
+                <span className="hidden sm:block h-5 w-px bg-slate-800" aria-hidden="true" />
+
                 <button
                   type="button"
                   onClick={() => setShowDiscardConfirm(true)}
-                  className="px-2 py-0.5 rounded bg-rose-900/80 hover:bg-rose-800 text-rose-200 border border-rose-700 font-bold flex items-center gap-1 cursor-pointer"
+                  className="px-2.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-950/50 border border-transparent hover:border-rose-800/60 font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <RotateCcw className="w-3 h-3" />
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                   Discard
                 </button>
               </div>
@@ -12503,7 +12677,7 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
               </button>
               <button
                 type="button"
-                onClick={resetToNewInvoice}
+                onClick={() => void resetToNewInvoice()}
                 className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
               >
                 Yes, Discard Invoice
@@ -12575,6 +12749,13 @@ export const SalesInvoiceDatasheet: React.FC<SalesInvoiceDatasheetProps> = ({
           onClose={() => {
             setPrintInvoice(null);
             setAutoExportPdfOnOpen(false);
+            if (
+              invoiceViewMode === 'access' &&
+              !editingSaleId &&
+              !rows.some((r) => r.item_id !== null)
+            ) {
+              focusAccessFirstRowItemName();
+            }
           }}
         />
       )}

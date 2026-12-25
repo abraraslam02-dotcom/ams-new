@@ -2270,6 +2270,10 @@ export function restoreBusinessTransactionsFromFirebase(params: {
               }
             }
 
+            if (tableName === 'journal_entries' && row.reference_type === 'LOCAL_UDHAR') {
+              row.reference_type = 'ADJUSTMENT';
+            }
+
             const presentCols = colNames.filter((c) => row[c] !== undefined);
             if (presentCols.length === 0) continue;
 

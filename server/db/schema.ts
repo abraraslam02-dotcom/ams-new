@@ -1018,6 +1018,23 @@ CREATE INDEX IF NOT EXISTS idx_cb_vouchers_head ON cash_book_vouchers(head_accou
 CREATE INDEX IF NOT EXISTS idx_cb_vouchers_cb_acc ON cash_book_vouchers(cash_bank_account_id);
 CREATE INDEX IF NOT EXISTS idx_cb_vouchers_status ON cash_book_vouchers(status);
 
+CREATE TABLE IF NOT EXISTS cash_book_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_id INTEGER NOT NULL,
+    attachment_key TEXT NOT NULL UNIQUE,
+    file_name TEXT NOT NULL DEFAULT 'slip.jpg',
+    mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+    caption TEXT DEFAULT '',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    image_data_url TEXT NOT NULL,
+    thumbnail_data_url TEXT NOT NULL DEFAULT '',
+    uploaded_by TEXT NOT NULL DEFAULT 'Super Admin',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (voucher_id) REFERENCES cash_book_vouchers(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cb_attachments_voucher ON cash_book_attachments(voucher_id);
+CREATE INDEX IF NOT EXISTS idx_cb_attachments_key ON cash_book_attachments(attachment_key);
+
 -- 35. Financial & Stock Period Closings (Daily, Monthly, Yearly, Stock)
 CREATE TABLE IF NOT EXISTS financial_closings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -126,3 +126,42 @@ export async function compressCanvasVideoFrame(video: HTMLVideoElement): Promise
     fileName: `camera_capture_${Date.now()}.jpg`,
   };
 }
+
+/**
+ * Higher-resolution compression tailored for bank deposit slips, cheque photos, and transfer receipts
+ * so stamped dates, bank branch names, and handwritten amounts remain sharp when zoomed or printed.
+ */
+export async function compressSlipImageForUpload(file: File): Promise<CompressedProductImage> {
+  validateImageFile(file);
+
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read the selected bank slip image.'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await loadHtmlImage(rawDataUrl);
+  const rawMime = String(file.type || '').toLowerCase();
+  const outputMime =
+    rawMime === 'image/png'
+      ? 'image/png'
+      : rawMime === 'image/webp'
+      ? 'image/webp'
+      : 'image/jpeg';
+
+  const dataUrl = renderResizedDataUrl(img, 1400, outputMime, 0.88);
+  const thumbnailDataUrl = renderResizedDataUrl(
+    img,
+    200,
+    outputMime === 'image/png' ? 'image/png' : 'image/webp',
+    0.82
+  );
+
+  return {
+    dataUrl,
+    thumbnailDataUrl,
+    mimeType: outputMime,
+    fileName: file.name || 'bank_slip.jpg',
+  };
+}

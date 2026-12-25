@@ -17,6 +17,29 @@ export type CashBookCategory =
   | 'other_receipt'
   | 'other_payment';
 
+export interface CashBookAttachment {
+  id: number;
+  voucher_id: number;
+  attachment_key: string;
+  file_name: string;
+  mime_type: string;
+  caption: string;
+  size_bytes: number;
+  uploaded_by: string;
+  created_at: string;
+  image_url: string;
+  thumbnail_url: string;
+}
+
+export interface CashBookPendingSlipUpload {
+  tempId: string;
+  imageDataUrl: string;
+  thumbnailDataUrl: string;
+  fileName: string;
+  mimeType: string;
+  caption: string;
+}
+
 export interface CashBookVoucher {
   id: number;
   voucher_number: string;
@@ -50,6 +73,8 @@ export interface CashBookVoucher {
   created_by: string;
   created_at: string;
   updated_at: string;
+  attachments?: CashBookAttachment[];
+  attachment_count?: number;
 }
 
 export interface DailyCashBookRegisterRow {

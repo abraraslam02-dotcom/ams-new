@@ -7518,6 +7518,47 @@ export const api = {
     return data;
   },
 
+  async getCashBookAttachments(voucherId: number | string) {
+    const res = await authFetch(`/api/cash-book/vouchers/${voucherId}/attachments`);
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to load bank slip attachments.');
+    }
+    return data;
+  },
+
+  async uploadCashBookAttachments(
+    voucherId: number | string,
+    attachments: Array<{
+      imageDataUrl: string;
+      thumbnailDataUrl?: string;
+      fileName?: string;
+      caption?: string;
+    }>
+  ) {
+    const res = await authFetch(`/api/cash-book/vouchers/${voucherId}/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ attachments }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to upload bank slip image(s).');
+    }
+    return data;
+  },
+
+  async deleteCashBookAttachment(attachmentId: number | string) {
+    const res = await authFetch(`/api/cash-book/attachments/${attachmentId}`, {
+      method: 'DELETE',
+    });
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to delete bank slip attachment.');
+    }
+    return data;
+  },
+
   // ==========================================================================
   // SUPPLY & DISTRIBUTION MANAGEMENT SYSTEM
   // ==========================================================================

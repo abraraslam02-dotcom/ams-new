@@ -6,6 +6,14 @@ import { recalculateAccountBalance, POSTED_INVOICE_JE_FILTER_SQL } from './accou
 import { authenticateToken } from '../middleware/authMiddleware.ts';
 import { assertPeriodOpen } from '../utils/periodLock.ts';
 import { flagAffectedSnapshotsForBackdatedDate } from '../services/financialPositionService.ts';
+import {
+  ensureCashBookAttachmentTable,
+  saveCashBookAttachment,
+  listCashBookAttachments,
+  listCashBookAttachmentsByVoucherIds,
+  deleteCashBookAttachment,
+  deleteAllAttachmentsForVoucher,
+} from '../services/cashBookMediaService.ts';
 
 export const cashBookRouter = Router();
 
@@ -379,6 +387,7 @@ function ensureCashBookSchema() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
   `);
+  ensureCashBookAttachmentTable(db);
 }
 
 /**
@@ -863,7 +872,16 @@ cashBookRouter.get('/vouchers', authenticateToken, (req: Request, res: Response)
     params.push(Number(pageSize), offset);
 
     const rawRows = db.prepare(sql).all(...params) as Array<Record<string, any>>;
-    const rows = rawRows.map((r) => enrichVoucherWithHeadBalances(db, r) || r);
+    const attMap = listCashBookAttachmentsByVoucherIds(rawRows.map((r) => Number(r.id)));
+    const rows = rawRows.map((r) => {
+      const enriched = enrichVoucherWithHeadBalances(db, r) || r;
+      const attachments = attMap.get(Number(r.id)) || [];
+      return {
+        ...enriched,
+        attachments,
+        attachment_count: attachments.length,
+      };
+    });
 
     return res.json({
       success: true,
@@ -916,10 +934,16 @@ cashBookRouter.get('/vouchers/:id', authenticateToken, (req: Request, res: Respo
         .all(voucher.journal_entry_id);
     }
 
+    const attachments = listCashBookAttachments(id);
+    const enrichedVoucher = enrichVoucherWithHeadBalances(db, voucher);
+
     return res.json({
       success: true,
-      voucher: enrichVoucherWithHeadBalances(db, voucher),
+      voucher: enrichedVoucher
+        ? { ...enrichedVoucher, attachments, attachment_count: attachments.length }
+        : enrichedVoucher,
       journalLines,
+      attachments,
     });
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -1116,10 +1140,28 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       };
     })();
 
+    const incomingAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    for (const att of incomingAttachments.slice(0, 10)) {
+      if (att && typeof att.imageDataUrl === 'string' && att.imageDataUrl.startsWith('data:')) {
+        saveCashBookAttachment({
+          voucherId: result.id,
+          imageDataUrl: att.imageDataUrl,
+          thumbnailDataUrl: att.thumbnailDataUrl,
+          fileName: att.fileName,
+          caption: att.caption,
+          uploadedBy: created_by,
+        });
+      }
+    }
+
+    const savedAttachments = listCashBookAttachments(result.id);
     const rawCreatedRecord = db
       .prepare('SELECT * FROM cash_book_vouchers WHERE id = ?')
       .get(result.id) as Record<string, any> | undefined;
-    const createdRecord = enrichVoucherWithHeadBalances(db, rawCreatedRecord) || rawCreatedRecord;
+    const enrichedCreated = enrichVoucherWithHeadBalances(db, rawCreatedRecord) || rawCreatedRecord;
+    const createdRecord: Record<string, any> | undefined = enrichedCreated
+      ? { ...enrichedCreated, attachments: savedAttachments, attachment_count: savedAttachments.length }
+      : enrichedCreated;
 
     recordCashBookAudit({
       voucher_id: result.id,
@@ -1127,8 +1169,8 @@ cashBookRouter.post('/vouchers', authenticateToken, (req: Request, res: Response
       action: targetStatus === 'draft' ? 'CREATED_DRAFT' : 'CREATED',
       details:
         targetStatus === 'draft'
-          ? `Saved Draft Cash Book Voucher #${result.voucher_number} (${cleanType} - Net Rs. ${netAmt})`
-          : `Created Cash Book Voucher #${result.voucher_number} (${cleanType} - Net Rs. ${netAmt})`,
+          ? `Saved Draft Cash Book Voucher #${result.voucher_number} (${cleanType} - Net Rs. ${netAmt})${savedAttachments.length ? ` with ${savedAttachments.length} slip(s)` : ''}`
+          : `Created Cash Book Voucher #${result.voucher_number} (${cleanType} - Net Rs. ${netAmt})${savedAttachments.length ? ` with ${savedAttachments.length} slip(s)` : ''}`,
       new_values: createdRecord,
       performed_by: created_by,
       performed_by_role: (req as any).user?.role || 'Staff',
@@ -1392,8 +1434,36 @@ cashBookRouter.put('/vouchers/:id', authenticateToken, (req: Request, res: Respo
       }
     })();
 
+    const removeIds = Array.isArray(req.body?.remove_attachment_ids)
+      ? req.body.remove_attachment_ids
+      : [];
+    for (const remId of removeIds) {
+      const nId = Number(remId);
+      if (Number.isFinite(nId) && nId > 0) {
+        deleteCashBookAttachment(nId);
+      }
+    }
+
+    const incomingAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    for (const att of incomingAttachments.slice(0, 10)) {
+      if (att && typeof att.imageDataUrl === 'string' && att.imageDataUrl.startsWith('data:')) {
+        saveCashBookAttachment({
+          voucherId: id,
+          imageDataUrl: att.imageDataUrl,
+          thumbnailDataUrl: att.thumbnailDataUrl,
+          fileName: att.fileName,
+          caption: att.caption,
+          uploadedBy: actorName,
+        });
+      }
+    }
+
+    const updatedAttachments = listCashBookAttachments(id);
     const rawUpdated = db.prepare('SELECT * FROM cash_book_vouchers WHERE id = ?').get(id) as Record<string, any> | undefined;
-    const updated = enrichVoucherWithHeadBalances(db, rawUpdated) || rawUpdated;
+    const enrichedUpdated = enrichVoucherWithHeadBalances(db, rawUpdated) || rawUpdated;
+    const updated: Record<string, any> | undefined = enrichedUpdated
+      ? { ...enrichedUpdated, attachments: updatedAttachments, attachment_count: updatedAttachments.length }
+      : enrichedUpdated;
 
     recordCashBookAudit({
       voucher_id: id,
@@ -1660,6 +1730,7 @@ cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Re
       }
 
       if (hardDelete) {
+        deleteAllAttachmentsForVoucher(id);
         db.prepare('DELETE FROM cash_book_vouchers WHERE id = ?').run(id);
       } else {
         db.prepare("UPDATE cash_book_vouchers SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(
@@ -1709,6 +1780,103 @@ cashBookRouter.delete('/vouchers/:id', authenticateToken, (req: Request, res: Re
     const msg = error instanceof Error ? error.message : String(error);
     const status = (error as any)?.status === 423 || msg.includes('Period Locked') ? 423 : 500;
     return res.status(status).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * GET /api/cash-book/vouchers/:id/attachments
+ * List all bank / deposit slip images attached to a Cash Book voucher
+ */
+cashBookRouter.get('/vouchers/:id/attachments', authenticateToken, (req: Request, res: Response) => {
+  try {
+    const voucherId = Number(req.params.id);
+    const attachments = listCashBookAttachments(voucherId);
+    return res.json({ success: true, attachments });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return res.status(500).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * POST /api/cash-book/vouchers/:id/attachments
+ * Attach one or more bank / deposit slip images to an existing Cash Book voucher (draft or posted)
+ */
+cashBookRouter.post('/vouchers/:id/attachments', authenticateToken, (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureCashBookSchema();
+    const voucherId = Number(req.params.id);
+
+    const existing = db
+      .prepare('SELECT id, voucher_number FROM cash_book_vouchers WHERE id = ?')
+      .get(voucherId) as { id: number; voucher_number: string } | undefined;
+
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Cash Book Voucher not found.' });
+    }
+
+    const incoming = Array.isArray(req.body?.attachments)
+      ? req.body.attachments
+      : req.body?.imageDataUrl
+      ? [req.body]
+      : [];
+
+    if (incoming.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please select at least one bank slip image.' });
+    }
+
+    const actorName = (req as any).user?.username || 'Super Admin';
+    const created: any[] = [];
+    for (const item of incoming.slice(0, 10)) {
+      if (item && typeof item.imageDataUrl === 'string' && item.imageDataUrl.startsWith('data:')) {
+        created.push(
+          saveCashBookAttachment({
+            voucherId,
+            imageDataUrl: item.imageDataUrl,
+            thumbnailDataUrl: item.thumbnailDataUrl,
+            fileName: item.fileName,
+            caption: item.caption,
+            uploadedBy: actorName,
+          })
+        );
+      }
+    }
+
+    const allAttachments = listCashBookAttachments(voucherId);
+    return res.json({
+      success: true,
+      message: `Attached ${created.length} slip image(s) to Voucher #${existing.voucher_number}.`,
+      added: created,
+      attachments: allAttachments,
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return res.status(400).json({ success: false, error: msg });
+  }
+});
+
+/**
+ * DELETE /api/cash-book/attachments/:attachmentId
+ * Remove a specific bank / deposit slip image from a Cash Book voucher
+ */
+cashBookRouter.delete('/attachments/:attachmentId', authenticateToken, (req: Request, res: Response) => {
+  try {
+    const attachmentId = Number(req.params.attachmentId);
+    const removed = deleteCashBookAttachment(attachmentId);
+    if (!removed) {
+      return res.status(404).json({ success: false, error: 'Attachment not found.' });
+    }
+    const remaining = listCashBookAttachments(removed.voucher_id);
+    return res.json({
+      success: true,
+      message: 'Bank slip attachment removed.',
+      removed,
+      attachments: remaining,
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return res.status(500).json({ success: false, error: msg });
   }
 });
 

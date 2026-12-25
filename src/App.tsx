@@ -1751,6 +1751,7 @@ function AppContent() {
               {hasPermission('sales') && hasVisitedSales && (
                 <div className={isSalesInvoiceTab ? 'flex-1 w-full h-full flex flex-col min-h-0 overflow-hidden' : 'hidden'}>
                   <SalesInvoiceDatasheet
+                    isActive={isSalesInvoiceTab}
                     resumeInvoiceId={resumeInvoiceId}
                     onClearResume={() => setResumeInvoiceId(null)}
                     onDraftItemsStateChange={setHasUnsavedInvoiceItems}

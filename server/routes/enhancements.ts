@@ -6445,6 +6445,7 @@ function reconcileLinkedLocalUdharLedger(db = getDatabase()): void {
           ? `Local Udhar - ${remarks}`
           : `Local Udhar (${partyName})`;
         const existingJeId = Number(tx.journal_entry_id || 0);
+        const jeNumber = `JE-LU-${String(tx.id).padStart(4, '0')}`;
         const existingJe =
           existingJeId > 0
             ? (db
@@ -6452,9 +6453,9 @@ function reconcileLinkedLocalUdharLedger(db = getDatabase()): void {
                 .get(existingJeId) as { id: number } | undefined)
             : (db
                 .prepare(
-                  "SELECT id FROM journal_entries WHERE reference_type = 'LOCAL_UDHAR' AND reference_id = ? LIMIT 1"
+                  "SELECT id FROM journal_entries WHERE entry_number = ? OR (reference_type IN ('ADJUSTMENT', 'LOCAL_UDHAR') AND reference_id = ? AND entry_number LIKE 'JE-LU-%') LIMIT 1"
                 )
-                .get(tx.id) as { id: number } | undefined);
+                .get(jeNumber, tx.id) as { id: number } | undefined);
 
         if (existingJe) {
           if (existingJeId !== existingJe.id) {
@@ -6466,13 +6467,12 @@ function reconcileLinkedLocalUdharLedger(db = getDatabase()): void {
           continue;
         }
 
-        const jeNumber = `JE-LU-${String(tx.id).padStart(4, '0')}`;
         const jeRes = db
           .prepare(`
             INSERT INTO journal_entries (
               entry_number, entry_date, reference_type, reference_id, description,
               total_debit, total_credit, is_balanced, status
-            ) VALUES (?, ?, 'LOCAL_UDHAR', ?, ?, ?, ?, 1, 'posted')
+            ) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, 1, 'posted')
           `)
           .run(jeNumber, entryDate, tx.id, narration, udharAmt, udharAmt);
         const newJeId = Number(jeRes.lastInsertRowid);
@@ -6776,7 +6776,7 @@ export function executeAddLocalUdharEntry(
           INSERT INTO journal_entries (
             entry_number, entry_date, reference_type, reference_id, description,
             total_debit, total_credit, is_balanced, status
-          ) VALUES (?, ?, 'LOCAL_UDHAR', ?, ?, ?, ?, 1, 'posted')
+          ) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, 1, 'posted')
         `)
         .run(jeNumber, entryDate, insertedTxId, narration, udharAmount, udharAmount);
       const jeId = Number(jeRes.lastInsertRowid);
@@ -7344,7 +7344,10 @@ enhancementsRouter.get('/local-udhar/persons/:id/ledger', authenticateToken, (re
         const cr = round2(Number(l.credit_amount || 0));
         runningBalance = round2(runningBalance + dr - cr);
         const linkedLu = luByJeId.get(Number(l.journal_entry_id));
-        const refLabel = l.reference_type && l.reference_type !== 'LOCAL_UDHAR' ? `[${l.entry_number}] ` : '';
+        const isLuJe =
+          l.reference_type === 'LOCAL_UDHAR' ||
+          String(l.entry_number || '').startsWith('JE-LU-');
+        const refLabel = l.reference_type && !isLuJe ? `[${l.entry_number}] ` : '';
         ledger.push({
           id: linkedLu ? Number(linkedLu.id) : 0,
           row_key: linkedLu ? `lu-${linkedLu.id}` : `je-${l.jl_id}`,
@@ -7605,12 +7608,13 @@ export function executeUpdateLocalUdharTransaction(
           ? `Local Udhar - ${nextRemarks}`
           : `Local Udhar (${linkedPartyAcc.account_name || person.person_name})`;
         let jeId = Number(existing!.journal_entry_id || 0);
+        const jeNumber = `JE-LU-${String(existing!.id).padStart(4, '0')}`;
         if (jeId <= 0) {
           const byRef = db
             .prepare(
-              "SELECT id FROM journal_entries WHERE reference_type = 'LOCAL_UDHAR' AND reference_id = ? LIMIT 1"
+              "SELECT id FROM journal_entries WHERE entry_number = ? OR (reference_type IN ('ADJUSTMENT', 'LOCAL_UDHAR') AND reference_id = ? AND entry_number LIKE 'JE-LU-%') LIMIT 1"
             )
-            .get(existing!.id) as { id: number } | undefined;
+            .get(jeNumber, existing!.id) as { id: number } | undefined;
           jeId = Number(byRef?.id || 0);
         }
 
@@ -7622,13 +7626,12 @@ export function executeUpdateLocalUdharTransaction(
           `).run(narration, nextAmount, nextAmount, jeId);
           db.prepare('DELETE FROM journal_entry_lines WHERE journal_entry_id = ?').run(jeId);
         } else {
-          const jeNumber = `JE-LU-${String(existing!.id).padStart(4, '0')}`;
           const jeRes = db
             .prepare(`
               INSERT INTO journal_entries (
                 entry_number, entry_date, reference_type, reference_id, description,
                 total_debit, total_credit, is_balanced, status
-              ) VALUES (?, ?, 'LOCAL_UDHAR', ?, ?, ?, ?, 1, 'posted')
+              ) VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, 1, 'posted')
             `)
             .run(
               jeNumber,

@@ -48,6 +48,7 @@ import {
 import { isOfflineOperatingMode, getSystemOperatingMode } from './server/services/operatingModeStore.ts';
 import { syncModeMetadataToDb } from './server/services/operatingModeService.ts';
 import { handleServeProductImage } from './server/services/productMediaService.ts';
+import { handleServeCashBookSlip } from './server/services/cashBookMediaService.ts';
 import { getBuildMetadata } from './server/utils/buildInfo.ts';
 import { startHourlyBackupScheduler } from './server/services/hourlyBackupScheduler.ts';
 
@@ -557,6 +558,8 @@ self.addEventListener('fetch', (event) => {
 
   // Serve uploaded Product & Variant pictures cleanly for <img> tags & print previews
   app.get('/api/product-images/:imageKey', handleServeProductImage);
+  // Serve uploaded Cash Book bank/deposit slip pictures cleanly for <img> tags & print previews
+  app.get('/api/cash-book/slips/:attachmentKey', handleServeCashBookSlip);
 
   // Mount API routes with server-side authentication and module RBAC enforcement
   app.use('/api/auth', authRouter);
